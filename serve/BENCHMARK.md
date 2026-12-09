@@ -1,11 +1,23 @@
-# Serving benchmark — bf16 NPU beats CPU 2.2–3.2× (Phase 1, v2)
+# Serving benchmark — v2 (SUPERSEDED: unfair CPU baseline; see #24)
 
-> **Verdict (v2):** Phase-1 optimization (bf16 throughout) dropped the crossover
-> from batch 32 → batch 8, and nearly doubled the win. The Phoenix NPU now beats
-> torch-on-CPU by **2.2–3.2×** for batched embeddings. Auto-router delivers
-> **2.77–2.80×** on real serving workloads.
+> **Read this first.** The `torch-CPU` column below is **fp32**. bf16 GEMM is
+> roughly half the work of fp32, so "NPU beats CPU 2.2–3.2×" measured the NPU
+> against a slower-than-it-should-have-been opponent. The same-precision
+> (bf16 vs bf16) re-measurement reverses it:
 >
-> v1 (int16) was 1.2–1.37×. v2 (bf16) is 2.2–3.2× — a ~2× per-path improvement.
+> | model | torch CPU bf16 | bf16 NPU | verdict |
+> |---|---|---|---|
+> | MiniLM-L6-v2 (batch 64) | **1.23** ms/txt | 3.34 | CPU **2.72×** faster |
+> | Qwen3-Embedding-0.6B (batch 64) | **49.1** ms/txt | 92.3 | CPU **1.88×** faster |
+>
+> Full method and reasoning: wiki
+> https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks
+>
+> What still stands from this page: the NPU-path improvements themselves —
+> 922 GOPS bf16 GEMMs, no quant/dequant tax, cos(npu, fp32-ref) 0.9994, the
+> 4-context driver limit, and the QKV fusion. Only the *comparison* was wrong.
+
+## Definitive result (MiniLM-L6-v2, seq=64, 7840HS, bf16 NPU vs **fp32** CPU)
 
 ## Definitive result (MiniLM-L6-v2, seq=64, 7840HS, bf16 NPU)
 
@@ -49,7 +61,7 @@ Each compiled (M, shape) kernel needs its own context. Consequences:
 - **Fusion (O3/O4/O9) is not just a perf win but a NECESSITY**: a fused design is
   one xclbin = one context, freeing budget for richer pipelines.
 
-## Why the NPU wins at batch ≥ 16 (bf16)
+## Why the NPU wins at batch ≥ 16 **(against an fp32 CPU baseline — superseded)**
 Per-dispatch fixed overhead ~0.5ms. At batch 64 (M=4096) the bf16 GEMMs hit 922
 GOPS with no quant tax, so the 24 dispatches' overhead is dwarfed by compute.
 The crossover dropped to batch ~8 (was ~24 with int16). The win grows with batch.
@@ -67,7 +79,9 @@ The crossover dropped to batch ~8 (was ~24 with int16). The win grows with batch
 - `verify_bf16.py` — correctness (cos 0.9994, PASS)
 - `bench_bf16.py` — the benchmark behind this table
 
-## Open (Phase 1+)
+## Open (Phase 1+) — note: #19/#20/#21/#22 are closed; see their results
 - **O6 tiling sweep (#18)**: push 922→~1300 GOPS per GEMM (currently ~45% of peak)
-- **O3 FFN fusion (#20)**: bf16 dissolves the requant wall → first real fusion
-- **O4 attention fusion (#21)**, **O9 full-layer xclbin (#22)**
+- **O5 resident weight BOs (#19)** — closed: pooled BOs + pipelined `run_many()`
+  gave 2.1× / 4.0× on dispatch (iron/results/npu-dispatch-optimization.md)
+- **O3/O4/O9 fusion (#20/#21/#22)** — closed: the requant+layout wall means
+  on-device fusion does not pay off at this scale (iron/results/fusion-experiment.md)
