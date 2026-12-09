@@ -3,7 +3,7 @@
 The canonical Llama-style decoder forward. If cos(this, transformers) > 0.999,
 the architecture is correct and I port this EXACT logic to the NPU bf16 path.
 """
-import torch, numpy as np
+import torch
 from glob import glob
 from transformers import AutoTokenizer, AutoModel
 from safetensors import safe_open

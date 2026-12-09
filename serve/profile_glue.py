@@ -3,9 +3,10 @@
 If attention matmuls are a fat target, moving them to NPU is the lever.
 If glue is spread thin, the forward is genuinely compute-bound and Phase 1 was the win.
 """
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve")
-import numpy as np, torch
+import torch
 from forward_bf16 import _ln
 
 B, S, H, NH, HD, FFN = 64, 64, 384, 12, 32, 1536

@@ -1,4 +1,4 @@
-import sys, time; sys.path.insert(0, ".")
+import sys; import time; sys.path.insert(0, ".")
 from embed import Embedder
 e_cpu = Embedder(backend="torch")
 e_auto = Embedder(backend="auto")

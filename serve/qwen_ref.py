@@ -2,7 +2,8 @@
 
 Confirms GEMM shapes for the NPU plan and verifies the embedding recipe.
 """
-import torch, numpy as np, time
+import torch
+import time
 from transformers import AutoTokenizer, AutoModel
 from torch.nn import functional as F
 

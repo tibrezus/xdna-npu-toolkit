@@ -3,7 +3,7 @@
 Isolates architecture (RoPE/GQA/SwiGLU/norm) from bf16 plumbing. If this matches
 transformers but bf16 path doesn't -> bf16 issue. If this doesn't match -> arch bug.
 """
-import torch, numpy as np
+import torch
 from glob import glob
 from transformers import AutoTokenizer, AutoModel
 from safetensors import safe_open
@@ -34,7 +34,6 @@ ids=enc["input_ids"]; mask=enc["attention_mask"]
 def fwd():
     B,S=ids.shape
     h=W["embed_tokens.weight"][ids]
-    ext=mask[:,None,None,:].float()
     for i in range(NL):
         p=f"layers.{i}."
         hin=rms(h,W[p+"input_layernorm.weight"])

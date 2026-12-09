@@ -3,7 +3,9 @@
 How long does it take to move the [M,1536] intermediate host->NPU and back?
 The fusion win = eliminating 2x that transfer per layer (×6 layers).
 """
-import sys, time, numpy as np
+import sys
+import time
+import numpy as np
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 import pyxrt
 from ml_dtypes import bfloat16
@@ -35,7 +37,7 @@ for kbytes, kname in [(1536, "intermediate [M,1536]"), (384, "activation [M,384]
     gbps_h2d = sz/h2d/1e6; gbps_d2h = sz/d2h/1e6
     print(f"  {kname}: {sz/1e6:.1f}MB  H->D {h2d:.3f}ms ({gbps_h2d:.1f}GB/s)  D->H {d2h:.3f}ms ({gbps_d2h:.1f}GB/s)")
 
-print(f"\n=== fusion prize (FFN1->gelu->FFN2 keeps [M,1536] on-chip) ===")
+print("\n=== fusion prize (FFN1->gelu->FFN2 keeps [M,1536] on-chip) ===")
 # re-measure intermediate precisely
 sz = M*1536*2
 bo = pyxrt.bo(dev, sz, HO, 0); arr = np.frombuffer(bo.map(), bfloat16)

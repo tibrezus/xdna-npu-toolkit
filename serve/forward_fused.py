@@ -7,7 +7,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 from safetensors.numpy import load_file
-from forward_fast import FastLinear, _ln, N_LAYERS, HIDDEN, N_HEADS, HEAD_DIM, EPS
+from forward_fast import FastLinear, _ln, N_LAYERS, HIDDEN, N_HEADS, HEAD_DIM
 
 
 class QKVFusedLinear:

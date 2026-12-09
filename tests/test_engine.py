@@ -1,0 +1,373 @@
+"""Hardware-independent tests for the embedding engine (`xdna-embed`).
+
+Nothing here touches /dev/accel, the XRT runtime, or downloads weights: the
+backends are fakes. What they protect is the machinery that every future
+backend change touches — pooling, the backend factory, `auto`'s measured
+choice, the compiled-kernel/weights contract, and the server's single-worker
+micro-batcher.
+"""
+import importlib
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+
+import numpy as np
+import pytest
+import torch
+
+from engine import backends, models, server
+from engine.models import ModelSpec
+
+
+# ─── fakes ──────────────────────────────────────────────────────────────────
+
+class FakeBackend:
+    """Records every batch it is asked to embed."""
+    name = "fake"
+
+    def __init__(self, spec, batch_log=None, sleep=0.0, fail=False):
+        self.spec = spec
+        self.batch_log = batch_log if batch_log is not None else []
+        self.sleep = sleep
+        self.fail = fail
+
+    def embed(self, texts):
+        if self.fail:
+            raise RuntimeError("backend exploded")
+        self.batch_log.append(len(texts))
+        if self.sleep:
+            time.sleep(self.sleep)
+        return np.zeros((len(texts), self.spec.dim or 384), np.float32)
+
+    def warmup(self):
+        self.embed(["warmup"])
+
+    @property
+    def dim(self):
+        return self.spec.dim or 384
+
+
+def make_backend_fake(sleep=0.0, fail=False, log=None):
+    """Stand-in for backends.CpuBackend/NpuBackend (factory: backend name, spec)."""
+    def factory(_backend, spec):
+        return FakeBackend(spec, batch_log=log, sleep=sleep, fail=fail)
+    return factory
+
+
+# ─── registry / paths ────────────────────────────────────────────────────────
+
+def test_registry_invariants():
+    for s in models.REGISTRY.values():
+        assert s.pooling in ("mean", "cls", "last_token"), s.alias
+        assert s.normalize is True, s.alias
+        assert s.dim > 0 and s.max_seq > 0, s.alias
+        if s.npu:
+            assert s.npu in backends._NPU_ADAPTERS, (s.alias, s.npu)
+
+
+def test_bert384_family_declares_shared_kernels():
+    """The whole point of the family: one compiled kernel set, so the spec must
+    carry the adapter id that pins them."""
+    fam = [s for s in models.REGISTRY.values() if s.npu == "bert384"]
+    assert {"minilm", "bge-small", "e5-small"} <= {s.alias for s in fam}
+    assert all(s.dim == 384 for s in fam)
+
+
+def test_resolve_registered_vs_arbitrary():
+    spec, arbitrary = models.resolve("minilm")
+    assert not arbitrary and spec.npu == "bert384"
+    spec, arbitrary = models.resolve("intfloat/multilingual-e5-small")
+    assert arbitrary and spec.npu is None and spec.hf_id == spec.alias
+
+
+def test_xdna_home_drives_weight_paths(monkeypatch, tmp_path):
+    """XDNA_HOME is the single source of truth for compiled-kernel + weights
+    locations (the toolkit must not hardcode a machine-specific tree)."""
+    monkeypatch.setenv("XDNA_HOME", str(tmp_path))
+    reloaded = importlib.reload(models)
+    try:
+        assert reloaded.XDNA_HOME == str(tmp_path)
+        assert reloaded.REGISTRY["minilm"].weights_dir == str(tmp_path / "weights" / "minilm")
+    finally:
+        monkeypatch.delenv("XDNA_HOME", raising=False)
+        importlib.reload(models)
+
+
+def test_weights_resolution_precedence(monkeypatch, tmp_path):
+    adapter = backends._Bert384Adapter(ModelSpec(
+        alias="minilm", hf_id="x", dim=384, max_seq=64,
+        pooling="mean", normalize=True, npu="bert384"))
+    # 1. spec.weights_dir wins when the safetensors file is really there
+    local = tmp_path / "local"
+    (local).mkdir()
+    (local / "model.safetensors").write_text("x")
+    assert adapter._resolve_weights(ModelSpec(
+        alias="minilm", hf_id="x", dim=384, max_seq=64, pooling="mean",
+        normalize=True, npu="bert384", weights_dir=str(local))) == str(local)
+    # 2. no local dir -> XDNA_WEIGHTS_<ALIAS>
+    envdir = tmp_path / "env"
+    envdir.mkdir()
+    (envdir / "model.safetensors").write_text("x")
+    monkeypatch.setenv("XDNA_WEIGHTS_MINILM", str(envdir))
+    assert adapter._resolve_weights(_spec_without_weights("minilm")) == str(envdir)
+    # 3. no local dir, no env -> HF cache (no network in tests)
+    monkeypatch.delenv("XDNA_WEIGHTS_MINILM", raising=False)
+    import huggingface_hub
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **kw: "HF-CACHE", raising=False)
+    assert adapter._resolve_weights(_spec_without_weights("minilm")) == "HF-CACHE"
+
+
+# ─── pooling ──────────────────────────────────────────────────────────────────
+
+def _spec_without_weights(alias, npu="bert384"):
+    s = models.REGISTRY[alias]
+    return ModelSpec(alias=s.alias, hf_id=s.hf_id, dim=s.dim, max_seq=s.max_seq,
+                     pooling=s.pooling, normalize=s.normalize, npu=npu)
+
+
+def _spec(pooling):
+    return ModelSpec(alias="t", hf_id="t", dim=2, max_seq=4, pooling=pooling,
+                     normalize=False, npu=None)
+
+
+def test_pool_mean_ignores_padding():
+    hid = torch.tensor([[[1.0, 1.0], [2.0, 2.0], [9.0, 9.0]]])
+    mask = torch.tensor([[1, 1, 0]])
+    out = backends.pool(hid, mask, _spec("mean"))
+    assert torch.allclose(out, torch.tensor([[1.5, 1.5]]), atol=1e-6)
+
+
+def test_pool_cls_is_position_zero():
+    hid = torch.tensor([[[7.0, 8.0], [1.0, 1.0]]])
+    assert torch.equal(backends.pool(hid, torch.tensor([[1, 1]]), _spec("cls")),
+                       torch.tensor([[7.0, 8.0]]))
+
+
+def test_pool_last_token_tracks_mask_length():
+    hid = torch.tensor([[[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
+                        [[9.0, 9.0], [0.0, 0.0], [0.0, 0.0]]])
+    mask = torch.tensor([[1, 1, 1], [1, 0, 0]])
+    out = backends.pool(hid, mask, _spec("last_token"))
+    assert torch.equal(out, torch.tensor([[3.0, 3.0], [9.0, 9.0]]))
+
+
+def test_pool_rejects_unknown_pooling():
+    with pytest.raises(ValueError):
+        backends.pool(torch.zeros(1, 1, 2), torch.ones(1, 1, dtype=int),
+                      ModelSpec(alias="t", hf_id="t", dim=2, max_seq=4,
+                                pooling="max", normalize=False, npu=None))
+
+
+# ─── backend factory ────────────────────────────────────────────────────────
+
+def test_make_backend_dispatch(monkeypatch):
+    spec = models.REGISTRY["minilm"]
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec))
+    assert isinstance(backends.make_backend("cpu", spec), FakeBackend)
+    assert isinstance(backends.make_backend("auto", spec), backends.AutoBackend)
+    with pytest.raises(ValueError):
+        backends.make_backend("gpu", spec)
+
+
+def test_npu_backend_refuses_model_without_kernels():
+    """The NPU is not a universal JIT: an unregistered model must fail loudly
+    with the CPU suggestion, never silently return CPU numbers."""
+    spec = models.resolve("some/org-random-model")[0]
+    with pytest.raises(RuntimeError, match="no compiled NPU kernels"):
+        backends.NpuBackend(spec)
+
+
+def test_auto_picks_the_measured_winner(monkeypatch):
+    spec = models.REGISTRY["minilm"]
+    monkeypatch.setattr(backends, "CpuBackend",
+                        lambda spec: FakeBackend(spec, sleep=0.02))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    auto = backends.AutoBackend(spec)
+    auto.warmup()
+    assert auto._choice == "npu", "calibration should pick the faster backend"
+
+
+def test_auto_falls_back_to_cpu_when_npu_breaks(monkeypatch, capsys):
+    spec = models.REGISTRY["minilm"]
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+
+    def boom(spec_arg):
+        raise RuntimeError("Allocate AIE resource failed")
+    monkeypatch.setattr(backends, "NpuBackend", boom)
+    auto = backends.AutoBackend(spec)
+    auto.warmup()
+    assert auto._choice == "cpu"
+    assert "NPU unavailable" in capsys.readouterr().err
+    assert auto.embed(["hello"]).shape == (1, 384)
+
+
+def test_auto_defaults_to_cpu_without_warmup(monkeypatch):
+    spec = models.REGISTRY["minilm"]
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    assert backends.AutoBackend(spec).embed(["hi"]) is not None
+
+
+# ─── server: single worker + micro-batching ─────────────────────────────────
+
+def test_batchworker_coalesces_concurrent_requests():
+    log = []
+    eng = FakeBackend(models.REGISTRY["minilm"], batch_log=log, sleep=0.02)
+    w = server.BatchWorker(eng, server.Metrics(), max_batch=64, window_ms=50.0,
+                           name="t")
+    try:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            vecs = [ex.submit(w.submit, ["text"]) for _ in range(12)]
+            got = [f.result()[0] for f in vecs]   # submit -> (vecs, wall_ms, batch_size)
+    finally:
+        w.stop()
+    assert len(log) < 12, f"expected coalescing, got {len(log)} embed() calls"
+    assert sum(log) == 12, "every request's text must be embedded exactly once"
+    assert all(len(v) == 1 for v in got), "results must split back per request"
+
+
+def test_batchworker_window_is_milliseconds():
+    """The coalesce window is expressed in ms against a monotonic clock in
+    seconds; a missed conversion turns a 20 ms window into 20 s and silently
+    turns every serial request into one giant batch (the units bug that made a
+    single submit report 8009 ms)."""
+    log = []
+    eng = FakeBackend(models.REGISTRY["minilm"], batch_log=log)
+    w = server.BatchWorker(eng, server.Metrics(), max_batch=8, window_ms=20.0,
+                           name="t")
+    try:
+        futs = []
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs.append(ex.submit(w.submit, ["a"]))
+            time.sleep(0.15)                       # 150 ms > 20 ms window
+            futs.append(ex.submit(w.submit, ["b"]))
+        for f in futs:
+            f.result()
+    finally:
+        w.stop()
+    assert log == [1, 1], f"window must expire between the submits: {log}"
+
+
+def test_batchworker_batches_stay_within_max_batch():
+    log = []
+    eng = FakeBackend(models.REGISTRY["minilm"], batch_log=log, sleep=0.005)
+    w = server.BatchWorker(eng, server.Metrics(), max_batch=4, window_ms=50.0,
+                           name="t")
+    try:
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            list(ex.map(lambda _: w.submit(["x"]), range(16)))
+    finally:
+        w.stop()
+    assert log and max(log) <= 4, f"batches must respect max_batch: {log}"
+    assert sum(log) == 16
+
+
+def test_batchworker_propagates_backend_errors():
+    eng = FakeBackend(models.REGISTRY["minilm"], fail=True)
+    m = server.Metrics()
+    w = server.BatchWorker(eng, m, max_batch=8, window_ms=1.0, name="t")
+    try:
+        with pytest.raises(RuntimeError, match="backend exploded"):
+            w.submit(["x"])
+    finally:
+        w.stop()
+    assert m.snapshot()["errors"] == 1
+
+
+def test_metrics_observe_shape():
+    m = server.Metrics()
+    m.observe(4, 10.0, ok=True)
+    m.observe(1, 2.0, ok=False)
+    snap = m.snapshot()
+    assert snap["requests"] == 2 and snap["texts"] == 5 and snap["errors"] == 1
+    assert snap["batches"] == 1 and snap["avg_texts_per_batch"] == 4.0
+
+
+# ─── server: HTTP surface against a fake engine ─────────────────────────────
+
+@pytest.fixture
+def http_server(monkeypatch):
+    """Real HTTP server, fake backend — exercises routing + validation."""
+    monkeypatch.setattr(server, "make_backend", make_backend_fake())
+    monkeypatch.setattr(server, "npu_available", lambda: False)
+    pool = server.EnginePool("minilm", "cpu", max_batch=8, window_ms=0.0)
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                       server.make_handler(pool, 4096, 1024))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    yield conn
+    conn.close()                          # else the keep-alive socket is reset in teardown
+    httpd.shutdown()
+    httpd.server_close()
+    pool.stop_all()
+
+
+def _post(conn, body):
+    conn.request("POST", "/v1/embeddings", json.dumps(body),
+                 {"Content-Type": "application/json"})
+    r = conn.getresponse()
+    return r.status, json.loads(r.read())
+
+
+def test_embeddings_roundtrip(http_server):
+    status, out = _post(http_server, {"model": "minilm", "input": "hello"})
+    assert status == 200
+    assert len(out["data"]) == 1 and out["data"][0]["index"] == 0
+    assert out["model"] == "minilm" and out["xdna_meta"]["dim"] == 384
+
+
+def test_embeddings_base64_and_dimensions(http_server):
+    status, out = _post(http_server, {"input": ["one", "two"], "encoding_format": "base64",
+                                      "dimensions": 8})
+    assert status == 200 and len(out["data"]) == 2
+    import base64
+    vec = base64.b64decode(out["data"][0]["embedding"])
+    assert len(vec) == 8 * 4  # float32, truncated to `dimensions`
+
+
+@pytest.mark.parametrize("body,status", [
+    ({"model": "minilm"}, 400),                 # missing input
+    ({"input": []}, 400),                        # empty input
+    ({"input": [1, 2]}, 400),                     # non-string item
+    ({"input": "x" * 2000}, 413),                 # over the char cap
+    ({"input": ["x"], "encoding_format": "msgpack"}, 400),
+])
+def test_request_validation(http_server, body, status):
+    assert _post(http_server, body)[0] == status
+
+
+def test_unknown_backend_rejected(http_server):
+    assert _post(http_server, {"input": "x", "backend": "mps"})[0] == 400
+
+
+def test_unloadable_model_returns_503(http_server, monkeypatch):
+    monkeypatch.setattr(server, "make_backend",
+                        lambda b, spec: (_ for _ in ()).throw(RuntimeError("no kernels")))
+    assert _post(http_server, {"input": "x"})[0] == 503
+
+
+def test_models_endpoint(http_server):
+    http_server.request("GET", "/v1/models")
+    out = json.loads(http_server.getresponse().read())
+    assert {m["id"] for m in out["data"]} >= {"minilm", "qwen3-0.6b"}
+    assert all(m["npu"] is False for m in out["data"]), "device faked absent"
+
+
+def test_health_and_metrics(http_server):
+    http_server.request("GET", "/health")
+    assert json.loads(http_server.getresponse().read())["status"] == "ok"
+    http_server.request("GET", "/health?deep=1")
+    assert json.loads(http_server.getresponse().read())["status"] == "ok"
+    http_server.request("GET", "/metrics")
+    assert "requests" in json.loads(http_server.getresponse().read())
+
+
+def test_unknown_path_is_404(http_server):
+    http_server.request("GET", "/nope")
+    assert http_server.getresponse().status == 404

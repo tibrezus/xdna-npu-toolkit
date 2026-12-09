@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Benchmark: int16 GEMM on Phoenix NPU vs numpy CPU. Multiple shapes."""
-import sys, os, time
+import sys
+import os
+import time
 import numpy as np
 import pyxrt
 
@@ -63,10 +65,8 @@ for _ in range(CPU_ITERS):
 cpu_ms = (time.time()-t0)/CPU_ITERS*1000
 
 # single-thread CPU baseline too
-import os
 saved = os.environ.get("OMP_NUM_THREADS")
 os.environ["OMP_NUM_THREADS"]="1"
-import importlib
 Ai = Ai32.copy()
 t0=time.time()
 for _ in range(CPU_ITERS):

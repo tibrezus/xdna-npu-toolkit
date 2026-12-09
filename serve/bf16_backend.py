@@ -6,7 +6,6 @@ activations stay bf16 end to end.
 """
 from __future__ import annotations
 import os
-import numpy as np
 from ml_dtypes import bfloat16
 from fast_kernel import FastNpuKernel
 

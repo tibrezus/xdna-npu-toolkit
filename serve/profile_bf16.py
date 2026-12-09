@@ -3,9 +3,10 @@
 After Phase 1 (bf16+tiled+pooled), what's the real bottleneck? If GEMMs are
 only ~10ms of ~210ms, fusion won't help and we need to find the real cost.
 """
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve"); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
-import numpy as np, torch
+import numpy as np
 from transformers import AutoTokenizer
 from forward_bf16 import build_bf16_model, forward_bf16
 from bf16_backend import Bf16Backend

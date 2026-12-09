@@ -3,9 +3,11 @@
 backend="cpu"  -> numpy f32 matmul (architecture correctness)
 backend="npu"  -> NPU bf16 GEMMs (perf + accuracy within bf16)
 """
-import sys, os, time
+import sys
+import os
 sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
-import numpy as np, torch
+import numpy as np
+import torch
 from glob import glob
 from transformers import AutoTokenizer, AutoModel
 from torch.nn import functional as F

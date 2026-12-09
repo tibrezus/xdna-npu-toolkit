@@ -1,5 +1,6 @@
 """profile2.py — clean targeted measurements (no lambda-instrumentation bug)."""
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve")
 import numpy as np

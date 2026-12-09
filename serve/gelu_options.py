@@ -1,5 +1,6 @@
 """gelu_options.py — find a fast, correct GELU."""
-import time, numpy as np
+import time
+import numpy as np
 x = np.random.randn(8,64,1536).astype(np.float32)
 
 def bench(name, fn):

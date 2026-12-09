@@ -3,7 +3,8 @@
 Hypothesis (from profile_dispatch.py): the NPU GEMMs are only ~32ms of the 226ms
 forward. The rest is CPU glue. Find the real bottleneck.
 """
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve")
 import numpy as np
@@ -20,7 +21,6 @@ ids = enc["input_ids"].astype(np.int64); mask = enc["attention_mask"].astype(np.
 mnpu = build_model(WDIR, backend=NpuGemmPool.run)
 
 # instrumented forward
-from safetensors.numpy import load_file
 B, S = ids.shape
 x = mnpu["word_emb"][ids] + mnpu["pos_emb"][np.arange(S)[None,:]] + mnpu["tok_emb"][np.zeros_like(ids)]
 x = layernorm(x, mnpu["emb_ln_w"], mnpu["emb_ln_b"])
