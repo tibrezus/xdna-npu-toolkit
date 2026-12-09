@@ -58,6 +58,10 @@ def _xrt_plugin_present() -> bool:
 
 
 XRT_PLUGIN = "/usr/lib/libxrt_driver_xdna.so.2"
+# One of the remedies for an ABI-mismatched plugin needs no root: the mismatch
+# is a user-space problem, so the repo ships a container-local stack. Named
+# in the hint because it is the only remedy runnable on the spot.
+NPU_STACK_SH = "containers/npu-stack/run.sh"
 
 
 def _xrt_plugin_loadable(xrt_smi: str | None = None,
@@ -116,7 +120,7 @@ def _xrt_plugin_loadable(xrt_smi: str | None = None,
             "the amdxdna XRT plugin was built against a different xrt core "
             f"({versions}). Reinstall a matching pair, or rebuild the plugin "
             "against the installed xrt core -- or run device work inside the "
-            "container-local stack (containers/npu-stack/run.sh), which owns a "
+            f"container-local stack ({NPU_STACK_SH}), which owns a "
             "consistent core+plugin+boost set and needs no host changes: only "
             "the kernel module and /dev/accel stay host-side.")
     return True, "accepted by the XRT runtime", ""

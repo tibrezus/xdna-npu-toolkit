@@ -19,9 +19,10 @@ REPO=${REPO:-"$(cd "$(dirname "$0")/../.." && pwd)"}
 # The engine derives every NPU path from XDNA_HOME (weights/, iron/gemms/), so
 # the host tree is mounted at the same shape the code already expects.
 XDNA=${XDNA:-"$HOME/source/NPU"}
-# A venv under /venv is reused across runs so the torch/transformers install is
-# paid once instead of on every invocation.
-VENV_CACHE=${VENV_CACHE:-"$HOME/.cache/xdna-npu-container/venv"}
+# The venv is reused across runs so the torch/transformers install is paid once
+# per host, not per invocation. A named docker volume (not a host dir) so no
+# root-owned files land in $HOME -- the container runs as root.
+VENV_VOL=${VENV_VOL:-xdna-npu-venv}
 
 if [[ ! -e /dev/accel/accel0 ]]; then
   echo "no /dev/accel/accel0 on the host -- the NPU is not present/enabled;" >&2
@@ -47,7 +48,7 @@ exec docker run --rm -i \
   --ulimit memlock=-1:-1 \
   -v "$REPO:/repo:ro" \
   -v "$XDNA:/xdna:ro" \
-  -v "$VENV_CACHE:/venv" \
+  -v "$VENV_VOL:/venv" \
   -e XDNA_HOME=/xdna \
   -e PYTHONPATH=/repo \
   -w /repo \
