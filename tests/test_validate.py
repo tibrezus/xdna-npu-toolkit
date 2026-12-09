@@ -11,6 +11,9 @@ from xdna_npu import validate
 
 GOOD_VERSION = ("XRT build version: 2.25.0\nPID: 1\n"
                 "  Version              : 2.25.0\n  Branch               : makepkg\n")
+UNDEF_SYMBOL = ("undefined symbol: "
+                "_ZN8xrt_core7elf_int18get_partition_sizeERKN3xrt3elfE"
+                "\t(/usr/lib/libxrt_driver_xdna.so.2)")
 ABI_BREAK = GOOD_VERSION + (
     "[WARNING] ERROR: Failed to open library "
     "'/usr/lib/libxrt_driver_xdna.so.2'\n"
@@ -57,32 +60,60 @@ def test_other_plugin_failures_do_not_colour_this_check(tmp_path):
     assert ok and "accepted" in detail
 
 
-def test_missing_cli_is_not_a_failure(tmp_path):
-    """A machine without xrt-smi gets a pass with an honest detail, not a
-    false negative and not an exception."""
+def test_unusable_cli_is_not_a_false_negative(tmp_path):
+    """A CLI that cannot run must report "could not conclude", never flip the
+    check to FAIL and never raise."""
     ok, detail, _ = validate._xrt_plugin_loadable("/nonexistent/xrt-smi")
     assert ok and "not probed" in detail
 
 
+def _fake_ldd(tmp_path, body):
+    """Stand in for `ldd` on PATH (the probe runs it by name, no shell)."""
+    fake = tmp_path / "ldd"
+    # /bin/cat, absolute: PATH is replaced by these tests, so a bare `cat`
+    # inside the stub would not resolve.
+    fake.write_text(f'#!/bin/sh\n/bin/cat "{tmp_path / "ldd.out"}"\n')
+    (tmp_path / "ldd.out").write_text("\n".join(body) + "\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return str(tmp_path)
+
+
+def test_ldd_fallback_catches_the_abi_break_without_xrt_smi(tmp_path, monkeypatch):
+    """No xrt-smi on PATH (a plain CI runner): the ABI question is still
+    answerable statically with `ldd -r`, which resolves symbols without
+    powering on any NPU worker."""
+    monkeypatch.setattr(validate.shutil, "which", lambda _n: None)
+    monkeypatch.setenv("PATH", _fake_ldd(tmp_path, [UNDEF_SYMBOL]))
+    ok, detail, hint = validate._xrt_plugin_loadable()
+    assert ok is False and "undefined symbol" in detail and "rebuild" in hint.lower()
+
+
+def test_ldd_fallback_passes_a_clean_plugin(tmp_path, monkeypatch):
+    monkeypatch.setattr(validate.shutil, "which", lambda _n: None)
+    monkeypatch.setenv("PATH", _fake_ldd(tmp_path, ["\tlibxrt_core.so.2 => /usr/lib/libxrt_core.so.2"]))
+    ok, detail, _ = validate._xrt_plugin_loadable()
+    assert ok and "accepted" in detail
+
+
 def test_hanging_cli_does_not_hang_the_doctor(tmp_path):
-    # a CLI that never answers must be bounded, not hang the doctor
-    stub_path = tmp_path / "hang.sh"
-    stub_path.write_text("#!/bin/sh\nsleep 30\n")
-    stub_path.chmod(stub_path.stat().st_mode | stat.S_IEXEC)
-    ok, detail, _ = validate._xrt_plugin_loadable(stub_path, timeout=1)
+    """A CLI that never answers must be bounded -- the doctor runs on every
+    invocation, so an unbounded probe is a hang for the whole tool."""
+    hang = tmp_path / "hang.sh"
+    hang.write_text("#!/bin/sh\nsleep 30\n")
+    hang.chmod(hang.stat().st_mode | stat.S_IEXEC)
+    ok, detail, _ = validate._xrt_plugin_loadable(str(hang), timeout=1)
     assert ok and "TimeoutExpired" in detail
 
 
-def test_core_version_parsed():
+def test_core_version_parsed_from_the_cli_banner():
     assert validate._xrt_core_version(GOOD_VERSION) == "2.25.0"
     assert validate._xrt_core_version("nothing here") == "?"
 
 
 def test_plugin_version_reads_the_soname(monkeypatch):
     """The plugin version comes from the file on disk, not from a package
-    manager, so it is pinned here: a machine without the plugin (a plain CI
-    runner) must yield "?" rather than invent one, and a versioned soname
-    must parse to the package version."""
+    manager, so it is pinned rather than inherited from the host: a machine
+    without the plugin must yield "?" instead of inventing one."""
     monkeypatch.setattr(validate.glob, "glob",
                         lambda _p: ["/usr/lib/libxrt_driver_xdna.so.2.21.75"])
     assert validate._xrt_plugin_version() == "2.21.75"
@@ -90,7 +121,7 @@ def test_plugin_version_reads_the_soname(monkeypatch):
     assert validate._xrt_plugin_version() == "?"
 
 
-def test_hint_stays_useful_without_a_plugin_version(tmp_path, monkeypatch):
+def test_hint_stays_useful_when_plugin_version_is_unknown(tmp_path, monkeypatch):
     monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "?")
     ok, _detail, hint = validate._xrt_plugin_loadable(stub(tmp_path, [ABI_BREAK]))
     assert ok is False and "version unknown" in hint and "2.25.0" in hint

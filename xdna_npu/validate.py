@@ -74,25 +74,43 @@ def _xrt_plugin_loadable(xrt_smi: str | None = None,
     is reported, not thrown.
     """
     cli = xrt_smi or shutil.which("xrt-smi")
-    if not cli:
-        return True, "xrt-smi not on PATH (plugin load not probed)", ""
+    if cli:
+        probe = [cli, "--version"]
+    else:
+        # No CLI: resolve the ABI question without starting any NPU worker.
+        # `xrt-smi validate` would probe devices but also power the hardware on
+        # (and can wedge the SMU on a cold chip), so it is never used here.
+        probe = ["ldd", "-r", XRT_PLUGIN]
     try:
-        r = subprocess.run([cli, "--version"], capture_output=True,
+        r = subprocess.run(probe, capture_output=True,
                            text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
-        return True, f"xrt-smi --version {type(e).__name__} (plugin load not probed)", ""
+        # "could not conclude" must stay distinguishable from "concluded ok":
+        # the exception name says whether the tool is missing or hung.
+        return True, f"plugin load not probed ({type(e).__name__})", ""
     blob = (r.stderr or "") + (r.stdout or "")
     # Only fail when the refusal names the amdxdna plugin itself: other plugins
     # (FPGA, or an absent optional lib) must not colour this check.
     if not any(XRT_PLUGIN in ln for ln in blob.splitlines()):
         return True, "accepted by the XRT runtime", ""
-    if "Failed to open library" in blob or "symbol lookup error" in blob:
+    if "Failed to open library" in blob or "symbol lookup error" in blob \
+            or "undefined symbol" in blob:
         sym = [ln.strip() for ln in blob.splitlines()
                if "undefined symbol" in ln or "symbol lookup error" in ln]
         core = _xrt_core_version(blob)
         plug = _xrt_plugin_version()
-        versions = (f"core {core} vs plugin {plug}" if plug != "?"
-                    else f"core {core}, plugin version unknown")
+        # Either side can be unknown: with no xrt-smi there is no core banner
+        # to read; without a versioned soname there is no plugin version. Neither
+        # may print as a bare "?" mid-sentence -- the hint has to stay readable
+        # enough to act on.
+        if plug != "?" and core != "?":
+            versions = f"core {core} vs plugin {plug}"
+        elif plug != "?":
+            versions = f"plugin {plug} (xrt core version not read)"
+        elif core != "?":
+            versions = f"core {core}, plugin version unknown"
+        else:
+            versions = "versions not resolved"
         return False, (f"XRT refuses to load {XRT_PLUGIN}: "
                        f"{sym[0] if sym else blob.strip().splitlines()[-1]}"), (
             "the amdxdna XRT plugin was built against a different xrt core "
