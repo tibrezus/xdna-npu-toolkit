@@ -49,6 +49,10 @@ def test_abi_mismatch_is_loud_and_actionable(tmp_path, monkeypatch):
     assert "undefined symbol" in detail and validate.XRT_PLUGIN in detail
     # the operator must be able to act on it: both versions named, remedy given
     assert "2.25.0" in hint and "2.21.75" in hint and "rebuild" in hint.lower()
+    # ...and one remedy must be runnable without root: the plugin mismatch is
+    # a user-space problem, so the hint has to offer the container-local stack
+    # (only the kernel module and the device node are host-side).
+    assert validate.NPU_STACK_SH in hint
 
 
 def test_other_plugin_failures_do_not_colour_this_check(tmp_path):

@@ -222,6 +222,28 @@ xdna-npu embed-check            # re-probe anytime
   [iron/bootstrap.sh](iron/bootstrap.sh). Compiled kernels and weights live under
   `$XDNA_HOME` (default `~/source/NPU`).
 
+### When the host XRT stack is broken (no root needed)
+
+`xrt` and `xrt-plugin-amdxdna` are separate packages, and after an `xrt` upgrade
+the two can share the `.2` ABI filename tag while being built against different
+cores — XRT then dlopen-fails the plugin and **no** device can be opened even
+though every file is present. `xdna-npu doctor` reports that as a FAIL naming both
+versions. The same mismatch blocks device-bound work in this repo, and it does
+not have to be fixed on the host:
+
+```bash
+./containers/npu-stack/run.sh                       # doctor inside the stack
+./containers/npu-stack/run.sh python -m engine bench -m minilm -b npu
+./containers/npu-stack/run.sh python -m pytest -q tests
+```
+
+The image owns a *consistent* XRT core + amdxdna plugin + `pyxrt` + boost set
+(pinned by `BUILDINFO` build dates, since the same version from a newer build
+carries a different boost and fails to load). Only the `amdxdna` kernel module
+and `/dev/accel/accel0` stay host-side — the node is world-writable, so no
+privileged container and no host writes are involved. Requires Docker and
+unlimited `memlock`.
+
 ## Project layout
 
 ```
