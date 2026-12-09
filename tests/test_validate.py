@@ -37,7 +37,10 @@ def test_loadable_plugin_passes(tmp_path):
     assert ok and "accepted" in detail
 
 
-def test_abi_mismatch_is_loud_and_actionable(tmp_path):
+def test_abi_mismatch_is_loud_and_actionable(tmp_path, monkeypatch):
+    # pin the plugin version: the real one is host state, and an assertion
+    # on it would pass here and fail where no plugin is installed.
+    monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "2.21.75")
     ok, detail, hint = validate._xrt_plugin_loadable(stub(tmp_path, [ABI_BREAK]))
     assert ok is False
     assert "undefined symbol" in detail and validate.XRT_PLUGIN in detail
