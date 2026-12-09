@@ -130,3 +130,21 @@ surface the gap, never fall back to separate comments. Depth: skill's
 A direct commit to the default branch requires an explicit user instruction,
 recorded on the issue.
 <!-- END dev-workflow -->
+
+## Platform hygiene (not skill-managed)
+
+**Always `--body-file`, and assert after writing.** A body passed as an inline
+shell string can be mangled into a literal temp path that the API accepts
+silently — this repo has 16 issues and 5 comments whose text is gone
+permanently (#47). So every `issue create|edit|comment` / `pr create|edit`
+is followed by a read-back assertion before the number is used:
+
+```bash
+body=$(gh issue view "$N" --json body --jq '.body')
+[ -n "$body" ] && [ "${body#\@}" = "$body" ] || { echo "BODY MANGLED: re-run gh issue edit $N --body-file <file>"; exit 1; }
+```
+
+If the read-back fails, fix the body immediately (`gh issue edit --body-file`)
+and note on the issue that the text was reconstructed rather than inventing
+the original wording.
+
