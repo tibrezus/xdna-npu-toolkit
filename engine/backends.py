@@ -129,12 +129,13 @@ class TorchBackend:
     dtype = torch.bfloat16
     device = "cpu"                      # per-subclass; __init__ arg overrides
 
-    def __init__(self, spec: ModelSpec, device: str | None = None):
+    def __init__(self, spec: ModelSpec, device: str | None = None, use_compile: bool = False):
         from transformers import AutoTokenizer
         self.spec = spec
         self.device = device or self.device
         self.tok = AutoTokenizer.from_pretrained(spec.hf_id)
         self._model = None
+        self._use_compile = use_compile
 
     def _load(self):
         if self._model is None:
@@ -143,6 +144,12 @@ class TorchBackend:
             self._model = AutoModel.from_pretrained(self.spec.hf_id).to(
                 self.dtype).to(self.device)
             self._model.eval()
+            if self._use_compile:
+                # CUDA-graph replay collapses the ~160 kernel launches/embed this
+                # forward otherwise pays (#50): 1.6-1.7x at batch>=8. It is opt-in
+                # because the cold compile costs ~8 s, which a one-shot CLI call
+                # would pay for nothing; and batch=1 sees no gain.
+                self._model = torch.compile(self._model, mode="reduce-overhead")
             self._load_ms = (time.time() - t0) * 1000
         return self._model
 
@@ -184,13 +191,16 @@ class GpuBackend(TorchBackend):
     name = "gpu"
     device = "cuda"
 
-    def __init__(self, spec: ModelSpec):
+    def __init__(self, spec: ModelSpec, use_compile: bool = False):
         if not gpu_available():
             raise RuntimeError(
                 "no accelerator visible to torch (torch.cuda.is_available() is False). "
                 "Needs a ROCm/HIP or CUDA torch build (Arch: python-pytorch with HIP); "
                 "otherwise use --backend cpu.")
-        super().__init__(spec)
+        # forward the option: this override exists only for the availability
+        # gate, and swallowing a kwarg here would make --compile a silent no-op
+        # on exactly the backend it is meant for.
+        super().__init__(spec, use_compile=use_compile)
 
     def synchronize(self):
         """Device work is asynchronous: timing must cross this barrier."""
@@ -383,20 +393,36 @@ _NPU_ADAPTERS: dict[str, type[_NpuAdapter]] = {
 BACKENDS = ("cpu", "gpu", "npu", "auto")
 
 
-def make_backend(backend: str, spec: ModelSpec) -> EmbedBackend:
+def compile_requested() -> bool:
+    """Env gate for torch.compile (CUDA-graph replay) on the device backends.
+
+    Opt-in: the cold compile is ~8 s, so it is worth paying only for a long-lived
+    server or a benchmark, never a one-shot embed. --compile on the CLI sets it
+    for that process; the env var lets a deployment or a CI-benchmark harness
+    pin it without a flag.
+    """
+    return bool(os.environ.get("XDNA_TORCH_COMPILE"))
+
+
+def make_backend(backend: str, spec: ModelSpec, use_compile: bool | None = None) -> EmbedBackend:
     """Resolve 'npu' | 'cpu' | 'gpu' | 'auto' against a ModelSpec and build it.
 
-    Note: 'auto' cannot decide at construction time (batch unknown yet), so it
-    returns an AutoBackend that picks per call.
+    `use_compile` (torch.compile for the device backends) defaults to the env gate:
+    None -> compile_requested(); an explicit bool overrides it. Named with a
+    verb so it never shadows the builtin `compile`. The NPU backend
+    ignores it -- its forward is hand-dispatched kernels, not an eager torch
+    graph, so there is nothing for Inductor to capture.
     """
+    if use_compile is None:
+        use_compile = compile_requested()
     if backend == "cpu":
         return CpuBackend(spec)
     if backend == "npu":
         return NpuBackend(spec)
     if backend == "gpu":
-        return GpuBackend(spec)
+        return GpuBackend(spec, use_compile=use_compile)
     if backend == "auto":
-        return AutoBackend(spec)
+        return AutoBackend(spec, use_compile=use_compile)
     raise ValueError(f"unknown backend '{backend}'")
 
 
@@ -421,8 +447,9 @@ class AutoBackend:
     # measurement. Median-of-3 is stable enough that no wider margin is needed.
     FAIL_SLOW_FRACTION = 0.20
 
-    def __init__(self, spec: ModelSpec):
+    def __init__(self, spec: ModelSpec, use_compile: bool = False):
         self.spec = spec
+        self._use_compile = use_compile
         self._pool: dict[str, object] = {}     # backend name -> live instance
         self._choice = None                    # winner after calibration
         self._last_choice = None
@@ -465,7 +492,8 @@ class AutoBackend:
                 eng = self._cpu()
             else:
                 try:
-                    eng = GpuBackend(self.spec) if name == "gpu" else NpuBackend(self.spec)
+                    eng = (GpuBackend(self.spec, use_compile=self._use_compile)
+                           if name == "gpu" else NpuBackend(self.spec))
                 except Exception as e:
                     sys.stderr.write(f"[auto] {name} unavailable ({e}); skipping\n")
                     continue

@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import torch
 
-from engine import backends, models, server
+from engine import backends, cli, models, server
 from engine.models import ModelSpec
 
 
@@ -49,9 +49,16 @@ class FakeBackend:
         return self.spec.dim or 384
 
 
-def make_backend_fake(sleep=0.0, fail=False, log=None):
-    """Stand-in for backends.CpuBackend/NpuBackend (factory: backend name, spec)."""
-    def factory(_backend, spec):
+def make_backend_fake(sleep=0.0, fail=False, log=None, seen=None):
+    """Stand-in for backends.make_backend (factory: backend name, spec, **kw).
+
+    `seen` records the kwargs the real factory is now called with, so the pool
+    forwarding compile is asserted rather than assumed -- a pool that silently
+    dropped the flag would report compiled benchmark numbers that never ran.
+    """
+    def factory(_backend, spec, **kw):
+        if seen is not None:
+            seen.append(kw)
         return FakeBackend(spec, batch_log=log, sleep=sleep, fail=fail)
     return factory
 
@@ -165,9 +172,9 @@ def test_pool_rejects_unknown_pooling():
 
 def test_make_backend_dispatch(monkeypatch):
     spec = models.REGISTRY["minilm"]
-    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
-    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec))
-    monkeypatch.setattr(backends, "GpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec, **kw: FakeBackend(spec))
+    monkeypatch.setattr(backends, "GpuBackend", lambda spec, **kw: FakeBackend(spec))
     for b in backends.BACKENDS:
         assert backends.make_backend(b, spec), b
     with pytest.raises(ValueError):
@@ -212,8 +219,8 @@ def test_npu_backend_reports_missing_device(monkeypatch):
 def test_auto_picks_the_measured_winner(monkeypatch):
     spec = models.REGISTRY["minilm"]
     monkeypatch.setattr(backends, "CpuBackend",
-                        lambda spec: FakeBackend(spec, sleep=0.02))
-    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec))
+                        lambda spec, **kw: FakeBackend(spec, sleep=0.02))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec, **kw: FakeBackend(spec))
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     auto = backends.AutoBackend(spec)
     auto.warmup()
@@ -222,7 +229,7 @@ def test_auto_picks_the_measured_winner(monkeypatch):
 
 def test_auto_falls_back_to_cpu_when_npu_breaks(monkeypatch, capsys):
     spec = models.REGISTRY["minilm"]
-    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
     monkeypatch.setattr(backends, "npu_available", lambda: True)
 
     def boom(spec_arg):
@@ -255,9 +262,9 @@ def test_auto_picks_the_gpu_when_it_measures_fastest(monkeypatch):
     spec = models.REGISTRY["minilm"]
     calls = {"cpu": 0.05, "gpu": 0.0, "npu": 0.02}
     monkeypatch.setattr(backends, "CpuBackend",
-                        lambda spec: FakeBackend(spec, sleep=calls["cpu"]))
-    monkeypatch.setattr(backends, "GpuBackend", lambda spec: FakeBackend(spec))
-    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec, sleep=0.02))
+                        lambda spec, **kw: FakeBackend(spec, sleep=calls["cpu"]))
+    monkeypatch.setattr(backends, "GpuBackend", lambda spec, **kw: FakeBackend(spec))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec, **kw: FakeBackend(spec, sleep=0.02))
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
@@ -272,8 +279,8 @@ def test_auto_keeps_only_backends_worth_keeping(monkeypatch):
     holds weights in VRAM), so a backend that measured 10x slower must be
     released rather than kept resident as a fallback."""
     spec = models.REGISTRY["minilm"]
-    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
-    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec, sleep=0.05))
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec, **kw: FakeBackend(spec, sleep=0.05))
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: False)
@@ -293,8 +300,8 @@ def test_auto_drops_a_backend_that_fails_at_runtime(monkeypatch):
             n["n"] += 1
             raise RuntimeError("Allocate AIE resource failed")
 
-    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
-    monkeypatch.setattr(backends, "GpuBackend", lambda spec: Flaky(spec))
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
+    monkeypatch.setattr(backends, "GpuBackend", lambda spec, **kw: Flaky(spec))
     monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
     auto = backends.AutoBackend(spec)
@@ -308,7 +315,7 @@ def test_auto_drops_a_backend_that_fails_at_runtime(monkeypatch):
 
 def test_auto_defaults_to_cpu_without_warmup(monkeypatch):
     spec = models.REGISTRY["minilm"]
-    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
     assert backends.AutoBackend(spec).embed(["hi"]) is not None
 
 
@@ -474,3 +481,106 @@ def test_health_and_metrics(http_server):
 def test_unknown_path_is_404(http_server):
     http_server.request("GET", "/nope")
     assert http_server.getresponse().status == 404
+
+
+# ─── opt-in torch.compile wiring (#50) ───────────────────────────────────────
+# CI cannot host a real Inductor compile, so these tests pin the WIRING: the
+# flag/env reaches the constructor, reaches the model load, and is REPORTED.
+# A silent no-op is the failure mode to prevent -- it would make a benchmark
+# row claim a speedup that never happened.
+
+def test_compile_env_gate_reads_the_var(monkeypatch):
+    monkeypatch.delenv("XDNA_TORCH_COMPILE", raising=False)
+    assert backends.compile_requested() is False
+    monkeypatch.setenv("XDNA_TORCH_COMPILE", "1")
+    assert backends.compile_requested() is True
+
+
+def test_compile_defaults_off_and_an_explicit_bool_wins(monkeypatch):
+    """None means "ask the environment"; an explicit bool always overrides it.
+    Getting this backwards would make the env var silently fight a --no-compile
+    intent, and the speedup claim on a bench row would be fiction."""
+    seen = []
+    monkeypatch.setattr(backends, "GpuBackend",
+                        lambda spec, use_compile=False: (
+                            seen.append(use_compile), FakeBackend(spec))[1])
+    spec = models.REGISTRY["minilm"]
+
+    monkeypatch.delenv("XDNA_TORCH_COMPILE", raising=False)
+    backends.make_backend("gpu", spec)
+    assert seen == [False]                       # default off with no env
+
+    seen.clear()
+    monkeypatch.setenv("XDNA_TORCH_COMPILE", "1")
+    backends.make_backend("gpu", spec)
+    assert seen == [True]                        # env gate drives the default
+
+    seen.clear()
+    backends.make_backend("gpu", spec, use_compile=False)
+    assert seen == [False]                       # explicit False beats the env
+
+    seen.clear()
+    backends.make_backend("gpu", spec, use_compile=None)
+    assert seen == [True]                        # None -> env again
+
+
+def test_gpu_backend_forwards_compile_to_the_model_load(monkeypatch):
+    """GpuBackend overrides __init__ for its availability gate; swallowing the
+    kwarg there would make --compile a silent no-op on exactly the backend it
+    targets. Assert the option reaches torch.compile with the reduce-overhead
+    mode, which is what collapses the launches."""
+    calls = []
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backends.torch, "compile",
+                        lambda model, mode=None: calls.append(mode) or model)
+    spec = models.REGISTRY["minilm"]
+    import transformers
+
+    class FakeModel:
+        def __init__(self): self.config = None
+        @classmethod
+        def from_pretrained(cls, _id): return cls()
+        def to(self, _arg): return self          # .to(dtype).to(device) chain
+        def eval(self): return self
+
+    monkeypatch.setattr(transformers, "AutoModel", FakeModel)
+    eng = backends.GpuBackend(spec, use_compile=True)
+    eng._load()                               # no HF download: the fake stands in
+    assert calls == ["reduce-overhead"]
+
+
+def _flag(subparser_flags, dest="use_compile"):
+    """Find a declared CLI flag by dest, so a rename cannot pass unnoticed."""
+    hits = [a for a in subparser_flags if a.dest == dest]
+    return hits[0] if hits else None
+
+
+def test_compile_flag_exists_on_embed_server_bench():
+    p = cli.build_parser()
+    subparsers = next(a for a in p._actions
+                      if getattr(a, "choices", None) and "embed" in (a.choices or {}))
+    for name in ("embed", "server", "bench"):
+        assert _flag(subparsers.choices[name]._actions) is not None, name
+    # default is None, not True: an unset flag means "ask the environment".
+    assert p.parse_args(["embed", "hi"]).use_compile is None
+
+
+def test_engine_pool_forwards_compile(monkeypatch):
+    """A server is where --compile pays off; if the pool dropped the flag,
+    /v1/models and any benchmark row from that server would describe a mode
+    that never happened."""
+    seen = []
+    monkeypatch.setattr(server, "make_backend",
+                        make_backend_fake(seen=seen))
+    for uc, expect in ((True, True), (False, False), (None, False)):
+        seen.clear()
+        pool = server.EnginePool("minilm", "cpu", max_batch=8, window_ms=0.0,
+                                use_compile=uc)
+        pool.get("minilm", "cpu")
+        assert seen[0] == {"use_compile": expect}, (uc, seen)
+    # env gate reaches the pool when the caller passes nothing
+    seen.clear()
+    monkeypatch.setenv("XDNA_TORCH_COMPILE", "1")
+    server.EnginePool("minilm", "cpu", max_batch=8, window_ms=0.0).get(
+        "minilm", "cpu")
+    assert seen[0] == {"use_compile": True}
