@@ -19,7 +19,7 @@ import numpy as np
 from . import __version__
 from .models import REGISTRY, resolve
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
-                        AutoBackend)
+                        AutoBackend, compile_requested)
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -61,21 +61,27 @@ def _read_inputs(args) -> list[str]:
     return list(args.texts)
 
 
-def _backend_for(backend: str, spec):
-    """Construct backend, with a friendly error if the device can't serve it."""
+def _backend_for(backend: str, spec, use_compile: bool | None = None):
+    """Construct backend, with a friendly error if the device can't serve it.
+
+    `use_compile` must survive every fallback path: the cpu fallbacks below
+    pass it as an explicit bool, otherwise a user who asked for --compile
+    would get a silent no-op. None means "decide from the environment"
+    (XDNA_TORCH_COMPILE).
+    """
     if backend == "gpu" and not gpu_available():
         sys.stderr.write(
             "warn: -b gpu requested, but torch sees no accelerator "
             "(needs a ROCm/HIP or CUDA torch build); falling back to cpu.\n")
-        return make_backend("cpu", spec)
+        return make_backend("cpu", spec, use_compile=False)
     if backend == "npu" and spec.npu is None:
         sys.stderr.write(
             f"warn: model '{spec.alias}' has no compiled NPU kernels; "
             f"falling back to cpu. (The NPU is not a universal JIT — "
             f"see `xdna-embed list`.)\n")
-        return make_backend("cpu", spec)
+        return make_backend("cpu", spec, use_compile=False)
     try:
-        return make_backend(backend, spec)
+        return make_backend(backend, spec, use_compile=use_compile)
     except RuntimeError as e:
         sys.stderr.write(f"error: {e}\n")
         sys.exit(1)
@@ -86,7 +92,7 @@ def _backend_for(backend: str, spec):
 def cmd_embed(args):
     spec, _ = resolve(args.model)
     banner(args.model, args.backend)
-    eng = _backend_for(args.backend, spec)
+    eng = _backend_for(args.backend, spec, use_compile=args.use_compile)
     texts = _read_inputs(args)
     sys.stderr.write(f"  input    : {len(texts)} text(s)\n")
     sys.stderr.write(f"{_c('dim', '─' * 52)}\n")
@@ -138,10 +144,12 @@ def cmd_server(args):
             f"requests for it will use cpu unless the body sets a compiled alias.\n")
     serve(args.host, args.port, args.model, args.backend,
           max_batch=args.max_batch, window_ms=args.batch_window_ms,
-          max_items=args.max_input_items, max_chars=args.max_text_chars)
+          max_items=args.max_input_items, max_chars=args.max_text_chars,
+          use_compile=args.use_compile)
 
 
-def _bench_one_subprocess(model: str, backend: str, sizes_csv: str) -> list[str]:
+def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
+                          compiled: bool = False) -> list[str]:
     """Run one (model, backend) combo in a fresh subprocess for context isolation.
 
     The amdxdna driver caps at 4 simultaneous hw_contexts, so running multiple
@@ -153,6 +161,11 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str) -> list[str]
            "-m", model, "-b", backend, "--sizes", sizes_csv, "--internal"]
     # inherit the same env the parent runs with (sys.path etc. set by wrappers)
     env = os.environ.copy()
+    if compiled:
+        # the mode travels as a flag on the child's argv (it is a bench subcommand
+        # arg), plus the env var so any nested child agrees by construction.
+        cmd.append("--compile")
+        env["XDNA_TORCH_COMPILE"] = "1"
     out = subprocess.run(cmd, env=env, capture_output=True, text=True,
                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     rows = [ln for ln in out.stdout.splitlines()
@@ -171,6 +184,7 @@ def cmd_bench(args):
     print(f"{'backend':<14} {'batch':>6} {'ms/text':>9} {'ms/batch':>9} {'dim':>5}")
     print("-" * 47)
 
+    compiled = bool(args.use_compile or compile_requested())
     if args.internal:
         # single-backend worker invoked by the parent; runs in-process.
         backends = [args.backend]
@@ -184,18 +198,18 @@ def cmd_bench(args):
     for b in backends:
         if args.internal or args.backend not in ("all",):
             # in-process path (single backend)
-            for row in _bench_one_inproc(b, spec, sizes, sample):
+            for row in _bench_one_inproc(b, spec, sizes, sample, compiled):
                 print(row)
         else:
             # subprocess for isolation
-            for row in _bench_one_subprocess(args.model, b, sizes_csv):
+            for row in _bench_one_subprocess(args.model, b, sizes_csv, compiled):
                 print(row)
 
 
-def _bench_one_inproc(b, spec, sizes, sample):
+def _bench_one_inproc(b, spec, sizes, sample, compiled: bool = False):
     rows = []
     try:
-        eng = make_backend(b, spec)
+        eng = make_backend(b, spec, use_compile=compiled)
         eng.warmup()
     except Exception as e:
         return [f"{b:<14} {'-':>6} {'-':>9} {'-':>9}  (unavailable: {str(e)[:30]})"]
@@ -213,6 +227,10 @@ def _bench_one_inproc(b, spec, sizes, sample):
         dt = min(samples)
         chosen = getattr(eng, "_last_choice", None) or getattr(eng, "name", b)
         tag = f"{b}->{chosen}" if b == "auto" and chosen else b
+        if compiled:
+            # tag the mode: a compiled row is not comparable with an eager row
+            # and a benchmark that mixes them silently is worse than no data.
+            tag += "+compiled"
         rows.append(f"{tag:<14} {n:>6} {dt*1000/n:>9.3f} {dt*1000:>9.1f} {eng.dim:>5}")
     return rows
 
@@ -285,6 +303,11 @@ def build_parser():
     pe.add_argument("-o", "--output", help="output file (with --format numpy)")
     pe.add_argument("-f", "--format", default="compact", choices=["compact", "json", "numpy"])
     pe.add_argument("--pretty", action="store_true", help="pretty-print JSON")
+    pe.add_argument("--compile", dest="use_compile", action="store_true", default=None,
+                    help="torch.compile(reduce-overhead): CUDA-graph replay collapses the "
+                         "~160 kernel launches per forward (1.6-1.7x on the accelerator, "
+                         "batch>=8). Costs ~8s cold, so opt-in. Also settable via "
+                         "XDNA_TORCH_COMPILE=1")
     pe.set_defaults(func=cmd_embed)
 
     # server
@@ -299,6 +322,9 @@ def build_parser():
                     help="coalesce window in ms (0 disables batching; calls still serialised)")
     ps.add_argument("--max-input-items", type=int, default=4096)
     ps.add_argument("--max-text-chars", type=int, default=32768)
+    ps.add_argument("--compile", dest="use_compile", action="store_true", default=None,
+                    help="see `embed --compile`; a server pays the ~8s cold compile once "
+                         "at warmup, which is where it pays off")
     ps.set_defaults(func=cmd_server)
 
     # bench
@@ -306,6 +332,9 @@ def build_parser():
     pb.add_argument("-m", "--model", default="qwen3-0.6b")
     pb.add_argument("-b", "--backend", default="cpu", choices=[*BACKENDS, "all"])
     pb.add_argument("--sizes", help="comma-separated batch sizes (default 1,8,32,64)")
+    pb.add_argument("--compile", dest="use_compile", action="store_true", default=None,
+                    help="benchmark the compiled (CUDA-graph) forward too; rows are "
+                         "tagged +compiled so a comparison cannot mix modes")
     pb.add_argument("--internal", action="store_true", help=argparse.SUPPRESS)
     pb.set_defaults(func=cmd_bench)
 

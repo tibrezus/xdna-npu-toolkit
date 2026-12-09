@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Queue
 
 from .backends import (BACKENDS, make_backend, gpu_available, npu_available,
-                       EmbedBackend)
+                        compile_requested, EmbedBackend)
 from .models import REGISTRY, resolve
 
 # defaults tunable via CLI
@@ -171,11 +171,14 @@ class BatchWorker:
 class EnginePool:
     """Lazily builds + caches one BatchWorker per (alias, backend)."""
 
-    def __init__(self, default_alias, default_backend, max_batch, window_ms):
+    def __init__(self, default_alias, default_backend, max_batch, window_ms,
+                 use_compile: bool | None = None):
         self.default_alias = default_alias
         self.default_backend = default_backend
         self.max_batch = max_batch
         self.window_ms = window_ms
+        self.use_compile = bool(use_compile if use_compile is not None
+                                 else compile_requested())
         self.metrics = Metrics()
         self._workers: dict[tuple, BatchWorker] = {}
         self._lock = threading.Lock()
@@ -186,7 +189,8 @@ class EnginePool:
             with self._lock:
                 if key not in self._workers:
                     spec, _ = resolve(alias)
-                    eng = make_backend(backend, spec)
+                    eng = make_backend(backend, spec,
+                                use_compile=self.use_compile)
                     eng.warmup()
                     self._workers[key] = BatchWorker(
                         eng, self.metrics, self.max_batch, self.window_ms,
@@ -358,8 +362,9 @@ def serve(host: str, port: int, alias: str, backend: str,
           max_batch: int = DEFAULT_MAX_BATCH,
           window_ms: float = DEFAULT_BATCH_WINDOW_MS,
           max_items: int = DEFAULT_MAX_INPUT_ITEMS,
-          max_chars: int = DEFAULT_MAX_TEXT_CHARS):
-    pool = EnginePool(alias, backend, max_batch, window_ms)
+          max_chars: int = DEFAULT_MAX_TEXT_CHARS,
+          use_compile: bool | None = None):
+    pool = EnginePool(alias, backend, max_batch, window_ms, use_compile)
     Handler = make_handler(pool, max_items, max_chars)
     httpd = ThreadingHTTPServer((host, port), Handler)
 
@@ -382,6 +387,7 @@ def serve(host: str, port: int, alias: str, backend: str,
         f"  model    : {alias}   (override per-request: \"model\")\n"
         f"  backend  : {backend} (override per-request: \"backend\")\n"
         f"  batching : max_batch={max_batch}, window={window_ms}ms\n"
+        f"  forward  : {'compiled (torch.compile reduce-overhead; ~8s cold)' if pool.use_compile else 'eager'}\n"
         f"  limits   : {max_items} texts/req, {max_chars} chars/text\n"
         f"  listen   : http://{host}:{port}\n\n"
         f"  curl -X POST http://{host}:{port}/v1/embeddings \\\n"
