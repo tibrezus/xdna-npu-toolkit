@@ -18,7 +18,8 @@ import numpy as np
 
 from . import __version__
 from .models import REGISTRY, resolve
-from .backends import make_backend, npu_available, AutoBackend
+from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
+                        AutoBackend)
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -61,7 +62,12 @@ def _read_inputs(args) -> list[str]:
 
 
 def _backend_for(backend: str, spec):
-    """Construct backend, with a friendly error if NPU requested but unsupported."""
+    """Construct backend, with a friendly error if the device can't serve it."""
+    if backend == "gpu" and not gpu_available():
+        sys.stderr.write(
+            "warn: -b gpu requested, but torch sees no accelerator "
+            "(needs a ROCm/HIP or CUDA torch build); falling back to cpu.\n")
+        return make_backend("cpu", spec)
     if backend == "npu" and spec.npu is None:
         sys.stderr.write(
             f"warn: model '{spec.alias}' has no compiled NPU kernels; "
@@ -169,7 +175,8 @@ def cmd_bench(args):
         # single-backend worker invoked by the parent; runs in-process.
         backends = [args.backend]
     elif args.backend == "all":
-        backends = ["cpu"] + (["npu"] if spec.npu is not None else []) + ["auto"]
+        backends = ["cpu"] + (["gpu"] if gpu_available() else []) \
+            + (["npu"] if spec.npu is not None else []) + ["auto"]
     else:
         backends = [args.backend]
 
@@ -235,6 +242,9 @@ def cmd_info(args):
     if present:
         st = os.stat(NPU_DEVICE_NODE)
         print(f"  perms        : {oct(st.st_mode & 0o777)}")
+    # Accelerator (the #25 path: integrated Radeon via torch's ROCm/HIP build)
+    gname = gpu_name()
+    print(f"  accelerator  : {_c('G', gname) if gname else _c('R', 'none visible to torch')}")
     # memlock (needed for NPU access)
     try:
         import resource
@@ -270,7 +280,7 @@ def build_parser():
     pe = sub.add_parser("embed", help="embed text(s) and print/store vectors")
     pe.add_argument("texts", nargs="*", help="text(s) to embed")
     pe.add_argument("-m", "--model", default="minilm", help="model alias or HF id (default: minilm)")
-    pe.add_argument("-b", "--backend", default="auto", choices=["npu", "cpu", "auto"])
+    pe.add_argument("-b", "--backend", default="auto", choices=BACKENDS)
     pe.add_argument("-i", "--input", help="input file (one text per line), or '-' for stdin")
     pe.add_argument("-o", "--output", help="output file (with --format numpy)")
     pe.add_argument("-f", "--format", default="compact", choices=["compact", "json", "numpy"])
@@ -280,7 +290,7 @@ def build_parser():
     # server
     ps = sub.add_parser("server", help="OpenAI-compatible /v1/embeddings HTTP server")
     ps.add_argument("-m", "--model", default="minilm")
-    ps.add_argument("-b", "--backend", default="auto", choices=["npu", "cpu", "auto"])
+    ps.add_argument("-b", "--backend", default="auto", choices=BACKENDS)
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
     ps.add_argument("--max-batch", type=int, default=64,
@@ -294,7 +304,7 @@ def build_parser():
     # bench
     pb = sub.add_parser("bench", help="benchmark backends across batch sizes")
     pb.add_argument("-m", "--model", default="qwen3-0.6b")
-    pb.add_argument("-b", "--backend", default="cpu", choices=["npu", "cpu", "auto", "all"])
+    pb.add_argument("-b", "--backend", default="cpu", choices=[*BACKENDS, "all"])
     pb.add_argument("--sizes", help="comma-separated batch sizes (default 1,8,32,64)")
     pb.add_argument("--internal", action="store_true", help=argparse.SUPPRESS)
     pb.set_defaults(func=cmd_bench)

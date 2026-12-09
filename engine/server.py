@@ -35,7 +35,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Queue
 
-from .backends import make_backend, npu_available, EmbedBackend
+from .backends import (BACKENDS, make_backend, gpu_available, npu_available,
+                       EmbedBackend)
 from .models import REGISTRY, resolve
 
 # defaults tunable via CLI
@@ -260,12 +261,17 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                     for (a, b) in pool._workers]
                 return _send(self, 200, snap)
             if path == "/v1/models":
+                gpu_ok = gpu_available()
                 data = []
                 for s in REGISTRY.values():
                     data.append({
                         "id": s.alias, "object": "model",
                         "owned_by": "xdna-embed",
                         "npu": bool(s.npu and npu_available()),
+                        # the accelerator runs ANY registered model with no
+                        # per-shape kernels, so this is a machine property
+                        # rather than a model one.
+                        "gpu": gpu_ok,
                         "dim": s.dim, "pooling": s.pooling,
                     })
                 return _send(self, 200, {"object": "list", "data": data})
@@ -302,7 +308,7 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
 
             alias = body.get("model") or pool.default_alias
             backend = body.get("backend") or pool.default_backend
-            if backend not in ("npu", "cpu", "auto"):
+            if backend not in BACKENDS:
                 return _err(self, 400, f"unknown backend '{backend}'")
 
             try:

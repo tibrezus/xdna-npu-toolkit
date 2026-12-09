@@ -67,6 +67,28 @@ def npu_available() -> bool:
     return os.path.exists(NPU_DEVICE_NODE)
 
 
+def gpu_available() -> bool:
+    """True iff a usable accelerator is visible to torch (torch.cuda.is_available()).
+
+    On Ryzen AI laptops that is the integrated Radeon (RDNA3, gfx1100) reached
+    through torch's ROCm/HIP build -- #25's "use this hardware for AI" path.
+    Gated by XDNA_DISABLE_GPU so a benchmark or A/B run can pin it off.
+    """
+    if os.environ.get("XDNA_DISABLE_GPU"):
+        return False
+    return bool(torch.cuda.is_available())
+
+
+def gpu_name() -> str:
+    """Accelerator name for `xdna-embed info` (empty when there is none)."""
+    if not gpu_available():
+        return ""
+    try:
+        return torch.cuda.get_device_name(0)
+    except Exception:
+        return "accelerator"
+
+
 # ─── pooling ─────────────────────────────────────────────────────────────────
 
 def pool(last_hidden: torch.Tensor, mask: torch.Tensor, spec: ModelSpec) -> torch.Tensor:
@@ -78,7 +100,8 @@ def pool(last_hidden: torch.Tensor, mask: torch.Tensor, spec: ModelSpec) -> torc
         return last_hidden[:, 0]
     if spec.pooling == "last_token":
         seq_lens = mask.sum(1) - 1            # last non-pad index
-        return last_hidden[torch.arange(last_hidden.shape[0]), seq_lens]
+        idx = torch.arange(last_hidden.shape[0], device=last_hidden.device)
+        return last_hidden[idx, seq_lens]
     raise ValueError(f"unknown pooling '{spec.pooling}'")
 
 
@@ -93,17 +116,23 @@ class EmbedBackend(Protocol):
     def dim(self) -> int: ...
 
 
-# ─── CPU backend (torch bf16, general) ───────────────────────────────────────
+# ─── torch backend (CPU bf16 + accelerator: one implementation, one device) ─
 
-class CpuBackend:
-    """torch CPU bf16 — works for any HF model. The fair-precision speed winner."""
+class TorchBackend:
+    """torch bf16 forward, ANY HuggingFace model, device-parameterised.
 
-    name = "cpu"
+    CPU (Zen 4 AVX-512 BF16) and the accelerator (#25's Radeon path via torch's
+    ROCm/HIP build) differ only in where the tensors live, so they share one
+    implementation and stay numerically comparable (measured cos 0.99997
+    CPU-bf16 vs iGPU-bf16 on MiniLM at batch 64).
+    """
+    dtype = torch.bfloat16
+    device = "cpu"                      # per-subclass; __init__ arg overrides
 
-    def __init__(self, spec: ModelSpec, dtype=torch.bfloat16):
+    def __init__(self, spec: ModelSpec, device: str | None = None):
         from transformers import AutoTokenizer
         self.spec = spec
-        self.dtype = dtype
+        self.device = device or self.device
         self.tok = AutoTokenizer.from_pretrained(spec.hf_id)
         self._model = None
 
@@ -111,7 +140,8 @@ class CpuBackend:
         if self._model is None:
             from transformers import AutoModel
             t0 = time.time()
-            self._model = AutoModel.from_pretrained(self.spec.hf_id).to(self.dtype)
+            self._model = AutoModel.from_pretrained(self.spec.hf_id).to(
+                self.dtype).to(self.device)
             self._model.eval()
             self._load_ms = (time.time() - t0) * 1000
         return self._model
@@ -122,8 +152,7 @@ class CpuBackend:
 
     def warmup(self):
         self._load()
-        with torch.no_grad():
-            self.embed(["warmup"])
+        self.embed(["warmup"])
 
     def embed(self, texts: list[str]) -> np.ndarray:
         m = self._load()
@@ -131,12 +160,41 @@ class CpuBackend:
             texts, padding="max_length", truncation=True,
             max_length=self.spec.max_seq, return_tensors="pt",
         )
+        enc = {k: v.to(self.device) for k, v in enc.items()}
         with torch.no_grad():
-            out = m(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).last_hidden_state
+            out = m(input_ids=enc["input_ids"],
+                    attention_mask=enc["attention_mask"]).last_hidden_state
         pooled = pool(out, enc["attention_mask"], self.spec).float()
         if self.spec.normalize:
             pooled = F.normalize(pooled, dim=-1)
-        return pooled.numpy()
+        return pooled.cpu().numpy()
+
+
+class CpuBackend(TorchBackend):
+    """torch CPU bf16. The fair-precision winner against NPU1 on Zen 4 (#24)."""
+    name = "cpu"
+
+
+class GpuBackend(TorchBackend):
+    """Accelerator backend: the integrated Radeon (RDNA3 / gfx1100) through torch's
+    ROCm/HIP build, or a discrete GPU through a CUDA build. #25: on this box the
+    iGPU beats CPU bf16 for the same batched embeddings, and unlike the NPU it
+    needs no per-shape compiled kernels, so it runs ANY HF model.
+    """
+    name = "gpu"
+    device = "cuda"
+
+    def __init__(self, spec: ModelSpec):
+        if not gpu_available():
+            raise RuntimeError(
+                "no accelerator visible to torch (torch.cuda.is_available() is False). "
+                "Needs a ROCm/HIP or CUDA torch build (Arch: python-pytorch with HIP); "
+                "otherwise use --backend cpu.")
+        super().__init__(spec)
+
+    def synchronize(self):
+        """Device work is asynchronous: timing must cross this barrier."""
+        torch.cuda.synchronize()
 
 
 # ─── NPU backend (registry dispatch) ─────────────────────────────────────────
@@ -320,12 +378,13 @@ _NPU_ADAPTERS: dict[str, type[_NpuAdapter]] = {
 
 # ─── factory ─────────────────────────────────────────────────────────────────
 
-# auto-routes to NPU only at/above this batch (padding waste dominates below).
-AUTO_NPU_MIN_BATCH = 32
+# One home for the backend vocabulary: the CLI's -b choices, the bench sweep
+# and the server's request validation all read this.
+BACKENDS = ("cpu", "gpu", "npu", "auto")
 
 
 def make_backend(backend: str, spec: ModelSpec) -> EmbedBackend:
-    """Resolve 'npu' | 'cpu' | 'auto' against a ModelSpec and build the backend.
+    """Resolve 'npu' | 'cpu' | 'gpu' | 'auto' against a ModelSpec and build it.
 
     Note: 'auto' cannot decide at construction time (batch unknown yet), so it
     returns an AutoBackend that picks per call.
@@ -334,86 +393,125 @@ def make_backend(backend: str, spec: ModelSpec) -> EmbedBackend:
         return CpuBackend(spec)
     if backend == "npu":
         return NpuBackend(spec)
+    if backend == "gpu":
+        return GpuBackend(spec)
     if backend == "auto":
         return AutoBackend(spec)
     raise ValueError(f"unknown backend '{backend}'")
 
 
 class AutoBackend:
-    """Picks CPU vs NPU per-machine/model via a one-time calibration probe.
+    """Picks cpu / gpu / npu per (machine, model) by measuring them once.
 
-    On warmup, if the model is NPU-compiled and the device is present, it times a
-    small probe batch on BOTH backends and caches the faster one for the process
-    lifetime. This is correct per (machine, model) rather than a hardcoded
-    threshold — on this box CPU bf16 usually wins for small models, so auto will
-    pick CPU; on hardware/a model where the NPU is faster, it picks NPU.
+    On warmup it times a probe batch on every backend this machine can run for
+    this model, then caches the winner for the process lifetime. Measuring, not
+    guessing, is the point: on XDNA 1 CPU bf16 beats the NPU (#24) and the iGPU
+    beats CPU (#25) -- and which of those wins is a property of the machine,
+    not of the code.
+
+    Device backends are serial resources (the amdxdna driver allows 4 hw_contexts;
+    a GPU holds model weights in VRAM), so candidates are built and released
+    one at a time during calibration. Only backends within FAIL_SLOW_FRACTION
+    of the fastest stay live; releasing the rest is what keeps an iGPU + NPU
+    combination from exhausting either budget.
     """
     name = "auto"
 
+    # A backend stays live only if it is within this factor of the best
+    # measurement. Median-of-3 is stable enough that no wider margin is needed.
+    FAIL_SLOW_FRACTION = 0.20
+
     def __init__(self, spec: ModelSpec):
         self.spec = spec
-        self._cpu = None
-        self._npu = None
-        self._choice = None          # cached winner after calibration
+        self._pool: dict[str, object] = {}     # backend name -> live instance
+        self._choice = None                    # winner after calibration
         self._last_choice = None
 
     @property
     def dim(self) -> int:
-        return self.spec.dim or self._get_cpu().dim
+        return self.spec.dim or self._cpu().dim
 
-    def _get_cpu(self):
-        if self._cpu is None:
-            self._cpu = CpuBackend(self.spec)
-        return self._cpu
+    def _cpu(self):
+        eng = self._pool.get("cpu")
+        if eng is None:
+            eng = CpuBackend(self.spec)
+            self._pool["cpu"] = eng
+        return eng
+
+    def _candidates(self) -> list[str]:
+        """Backends this machine could run for this model, before measuring."""
+        cands = ["cpu"]
+        if gpu_available():
+            cands.append("gpu")
+        if self.spec.npu is not None and npu_available():
+            cands.append("npu")
+        return cands
 
     def warmup(self):
-        self._get_cpu().warmup()
-        # calibrate if NPU is available for this model
-        if self.spec.npu is not None and npu_available():
-            self._choice = self._calibrate()
-        else:
-            self._choice = "cpu"
+        self._choice = self._calibrate()
 
     def _calibrate(self) -> str:
-        """Time a probe batch on both backends; return the name of the faster."""
+        """Measure one candidate at a time; keep the ones worth keeping."""
+        import statistics
+
         probe = [
             "the quick brown fox jumps over the lazy dog in the park",
             "machine learning models process text into dense vectors",
             "a cat sleeps quietly on the windowsill all afternoon",
         ]
-        _t = time
-        try:
-            nb = NpuBackend(self.spec)
-            nb.warmup()
-        except Exception as e:
-            sys.stderr.write(f"[auto] NPU unavailable ({e}); using CPU\n")
+        measured: list[tuple[str, float, object]] = []
+        for name in self._candidates():
+            if name == "cpu":
+                eng = self._cpu()
+            else:
+                try:
+                    eng = GpuBackend(self.spec) if name == "gpu" else NpuBackend(self.spec)
+                except Exception as e:
+                    sys.stderr.write(f"[auto] {name} unavailable ({e}); skipping\n")
+                    continue
+            try:
+                eng.warmup()
+                ts = []
+                for _ in range(3):
+                    t0 = time.monotonic()
+                    eng.embed(probe)
+                    sync = getattr(eng, "synchronize", None)
+                    if sync is not None:
+                        sync()
+                    ts.append(time.monotonic() - t0)
+                measured.append((name, statistics.median(ts), eng))
+            except Exception as e:
+                sys.stderr.write(f"[auto] {name} probe failed ({e}); skipping\n")
+        if not measured:
             return "cpu"
-        # min-of-3 on each
-        def best(fn):
-            ts = []
-            for _ in range(3):
-                t0 = _t.time()
-                fn()
-                ts.append(_t.time() - t0)
-            return min(ts)
-        cpu_t = best(lambda: self._get_cpu().embed(probe))
-        npu_t = best(lambda: nb.embed(probe))
-        self._npu = nb if npu_t < cpu_t else None   # keep winner loaded
-        winner = "npu" if npu_t < cpu_t else "cpu"
+        best = min(t for _n, t, _e in measured)
+        keep = [m for m in measured if m[1] <= max(best, 1e-12) / self.FAIL_SLOW_FRACTION]
+        self._pool = {name: eng for name, _t, eng in keep}
+        winner = min(keep, key=lambda m: m[1])[0]
         sys.stderr.write(
-            f"[auto] calibrated: cpu={cpu_t*1000:.1f}ms npu={npu_t*1000:.1f}ms "
-            f"-> {winner}\n")
+            "[auto] calibrated: "
+            + " ".join(f"{name}={t*1000:.1f}ms" for name, t, _e in measured)
+            + f" -> {winner} (pool: {','.join(sorted(self._pool))})\n")
         return winner
 
     def embed(self, texts: list[str]) -> np.ndarray:
-        if self._choice is None:      # not warmed (e.g. direct use); default cpu
+        if self._choice is None:      # not warmed (direct use); stay on cpu
             self._choice = "cpu"
-        if self._choice == "npu" and self._npu is not None:
-            self._last_choice = "npu"
+        # Winner first, then the other live backends: a transient device failure
+        # degrades to a correct answer instead of an error.
+        order = [self._choice] + [n for n in sorted(self._pool) if n != self._choice]
+        for name in order:
+            eng = self._pool.get(name)
+            if eng is None:
+                continue
             try:
-                return self._npu.embed(texts)
+                out = eng.embed(texts)
             except Exception as e:
-                sys.stderr.write(f"[auto] NPU failed ({e}); falling back to CPU\n")
+                sys.stderr.write(f"[auto] {name} failed ({e}); falling back\n")
+                self._pool.pop(name, None)
                 self._choice = "cpu"
+                continue
+            self._last_choice = name
+            return out
         self._last_choice = "cpu"
-        return self._get_cpu().embed(texts)
+        return self._cpu().embed(texts)

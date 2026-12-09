@@ -149,14 +149,17 @@ xdna-embed bench -m minilm -b all
 ```
 
 Backends: `npu` (registered models with compiled bf16 GEMM kernels — the
-bert384 family and qwen3-0.6b), `cpu` (torch bf16, **any** HuggingFace model),
-`auto` (calibrates both on warmup and picks the measured winner — it does not
-assume the NPU wins).
+bert384 family and qwen3-0.6b), `cpu` (torch CPU bf16, **any** HuggingFace
+model), `gpu` (the integrated Radeon through torch's ROCm/HIP build — also
+**any** HF model, no compiled kernels needed), `auto` (calibrates every
+candidate this machine can run and picks the measured winner — it assumes
+nothing).
 
-**Measured verdict on XDNA 1 (Phoenix), same precision (bf16):** the CPU wins on
-throughput — MiniLM 1.23 ms/text CPU vs 3.34 NPU (CPU 2.72× faster), Qwen3-0.6B
-49.1 vs 92.3 (1.88×). The NPU path is correct (cos 0.9995 vs CPU) and is useful
-for offload/power, not for speed, on this silicon. Numbers and method:
+**Measured verdict on XDNA 1 (Phoenix), same precision (bf16):** throughput ranks
+the **accelerator > CPU > NPU** — MiniLM 0.96 ms/text on the iGPU vs 1.34 CPU vs
+3.03 NPU at batch 64; CPU vs NPU is 2.7× at MiniLM scale (Qwen3-0.6B 1.88×).
+The NPU path is correct (cos 0.9995 vs CPU) and is useful for offload/power,
+not for speed, on this silicon. Numbers and method:
 [wiki Benchmarks](https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks).
 
 ## What about embeddings / CNNs / transformers (not LLMs)?
