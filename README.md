@@ -1,6 +1,9 @@
 # xdna-npu-toolkit
 
-**Detect, validate, enable and assess the AMD XDNA NPU on Linux.** Dependency-free (stdlib Python ≥3.8).
+**Detect, validate, enable and assess the AMD XDNA NPU on Linux — and embed text
+with it.** The diagnostics are dependency-free (stdlib Python ≥3.8). The bundled
+engine `xdna-embed` needs `pip install '.[serve]'`, plus `pyxrt` and the `mlir-aie`
+(IRON) wheels to run on the NPU itself.
 
 This toolkit answers the question every Ryzen-AI laptop owner eventually asks:
 *"Can I run LLMs on my NPU on Linux?"* It gives a **machine-specific, evidence-based
@@ -29,7 +32,13 @@ embed-runner, benchmarks) lives in the
 | `xdna-npu enable` | Install the memlock drop-in + set NPU power mode to performance | **yes** |
 | `xdna-npu embed-check` | Probe whether the AMD VitisAI EP initializes on the XDNA 1 NPU | no |
 | `xdna-npu embed-setup` | Install the AMD VitisAI stack (onnxruntime-vitisai, voe, dynamic-dispatch) | no |
+| `xdna-npu embed-status` | Embedding-runner readiness (NPU stack + custom-op lib) | no |
+| `xdna-npu embed-export` | Export a HF embedding model to ONNX (CPU reference path) | no |
+| `xdna-npu embed-run` | Run an embedding model (NPU compiled, or CPU reference) | no |
 | `xdna-npu status` | One-line machine-readable status | no |
+
+Separately, the **engine** ships as its own command — see
+[Run embeddings with `xdna-embed`](#run-embeddings-with-xdna-embed) below.
 
 `doctor`, `detect`, `validate` and `status` issue the `DRM_IOCTL_AMDXDNA_GET_INFO`
 ioctl directly to `/dev/accel/accelN` to read the **live** AIE metadata (columns,
@@ -125,6 +134,31 @@ export PYTORCH_ROCM_ARCH="gfx1100"
 The NPU stays enabled and ready for classic ONNX vision/NLP workloads once a
 redistributable Phoenix overlay exists.
 
+## Run embeddings with `xdna-embed`
+
+The engine mirrors `llama.cpp`'s surface for sentence embedders
+([engine/README.md](engine/README.md)):
+
+```bash
+pip install '.[serve]'
+xdna-embed list                     # registered models + which have NPU kernels
+xdna-embed embed -m minilm -b npu "a dog runs"
+xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
+xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings
+xdna-embed bench -m minilm -b all
+```
+
+Backends: `npu` (registered models with compiled bf16 GEMM kernels — the
+bert384 family and qwen3-0.6b), `cpu` (torch bf16, **any** HuggingFace model),
+`auto` (calibrates both on warmup and picks the measured winner — it does not
+assume the NPU wins).
+
+**Measured verdict on XDNA 1 (Phoenix), same precision (bf16):** the CPU wins on
+throughput — MiniLM 1.23 ms/text CPU vs 3.34 NPU (CPU 2.72× faster), Qwen3-0.6B
+49.1 vs 92.3 (1.88×). The NPU path is correct (cos 0.9995 vs CPU) and is useful
+for offload/power, not for speed, on this silicon. Numbers and method:
+[wiki Benchmarks](https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks).
+
 ## What about embeddings / CNNs / transformers (not LLMs)?
 
 **This is a different — and more positive — story than LLMs.** Smaller models
@@ -155,10 +189,15 @@ wheels are a **deployment-only** build: they *run* a pre-compiled model but emit
 ask them to compile an ONNX graph to the NPU at runtime. The full compiler ships
 only inside AMD's account-gated Ryzen AI Software installer. So:
 
-- **You can run a pre-compiled Phoenix embedding model today** (none ships
-  publicly yet — the lone HF embedding model, `amd/NPU-Nomic-embed-text-v1.5-ryzen-
-  strix-cpp`, is Strix/XDNA2-only). This is a real gap, and a good first target.
-- **To compile your own** embedding ONNX to the NPU, you need AMD's installer.
+- **The VitisAI compiled-model gate still applies to `xdna-npu embed-run`**:
+  AMD's own HF zoo has no Phoenix embedding model (the lone
+  `amd/NPU-Nomic-embed-text-v1.5-ryzen-strix-cpp` is Strix/XDNA2-only).
+- **A second, fully open path now exists**: Strategy A composes the forward from
+  IRON/Peano primitives and compiles bf16 GEMMs for Phoenix on Linux with no
+  account gate — that is what `xdna-embed -b npu` runs. Published kernels:
+  [mrtib/phoenix-npu1-iron-kernels](https://huggingface.co/mrtib/phoenix-npu1-iron-kernels).
+- **To compile your own** embedding ONNX *through the VitisAI flow*, you still
+  need AMD's installer (see #9, Strategy B).
 
 To set up the stack:
 
@@ -174,20 +213,30 @@ xdna-npu embed-check            # re-probe anytime
 - For the XRT / power-mode checks: the `xrt` and `xrt-plugin-amdxdna` packages.
   On Arch: `sudo pacman -S xrt xrt-plugin-amdxdna`.
 - `linux-firmware` (provides `/lib/firmware/amdnpu/<devid>_00/`).
+- For `xdna-npu embed-*`: Python 3.12 (the AMD `pypi.amd.com` wheels are cp312).
+- For `xdna-embed -b npu`: `pip install '.[serve]'` plus `pyxrt` (Arch `xrt`
+  package) and the `mlir-aie` / `llvm-aie` wheels — see
+  [iron/bootstrap.sh](iron/bootstrap.sh). Compiled kernels and weights live under
+  `$XDNA_HOME` (default `~/source/NPU`).
 
 ## Project layout
 
 ```
-xdna_npu/
+xdna_npu/                  the `xdna-npu` diagnostic CLI (stdlib only)
   ioctl.py      ctypes mirror of the amdxdna GET_INFO ioctl (AIE metadata + fw version)
   detect.py     PCI/sysfs NPU detection + XDNA-generation mapping
   validate.py   stack checks (driver/node/fw/XRT/plugin/memlock)
   verdict.py    column-count -> feasibility verdict + iGPU fallback path
   enable.py     memlock limits.d drop-in + NPU power mode (root)
   embed.py      AMD VitisAI EP setup + live probe (proves EP initializes on XDNA 1)
+  runner.py     embedding runner: VitisAI NPU path + CPU reference path
+  export_model.py  HF -> ONNX export for the CPU reference path
   cli.py        argparse front-end
-scripts/
-  enable-npu.sh standalone shell enablement (no Python needed)
+engine/                   the `xdna-embed` engine: backends, registry, CLI, HTTP server
+serve/                  serving experiments + benchmarks (see BENCHMARK.md caveat: #24)
+iron/                    open-source IRON/Peano kernels: designs/, builds/, results/
+scripts/enable-npu.sh    standalone shell enablement (no Python needed)
+tests/                   hardware-independent tests (the CI suite)
 ```
 
 ## License
