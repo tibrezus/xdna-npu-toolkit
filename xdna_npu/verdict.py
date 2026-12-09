@@ -47,10 +47,25 @@ def _igpu() -> tuple[str | None, str | None]:
                 name = desc or None
     except Exception:
         pass
-    # gfx arch guess for known RDNA3 APUs (Phoenix / Hawk Point)
+    # gfx arch: ask ROCm, which compiles for the REAL ISA. A marketing-name
+    # lookup is a guess that goes wrong across product lines: this 780M box is
+    # gfx1103, while a name table would say gfx1100 -- and a hint that exports
+    # PYTORCH_ROCM_ARCH=gfx1100 then fails to compile anything on it.
     gfx = None
-    if name and any(k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):
-        gfx = "gfx1100"
+    try:
+        for cand in ("rocminfo", "/opt/rocm/bin/rocminfo"):
+            out = subprocess.run(
+                [cand], capture_output=True, text=True, check=False,
+                timeout=15).stdout
+            archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
+            if archs:
+                gfx = archs[0]
+                break
+    except Exception:
+        pass
+    if gfx is None and name and any(
+            k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):
+        gfx = "gfx1100"        # last-resort guess, clearly second-best
     return name, gfx
 
 
@@ -78,12 +93,23 @@ def assess(dev: NpuDevice) -> Verdict:
 
     igpu, gfx = _igpu()
     igpu_line = ""
+    # The export lines must match the DETECTED arch: an override aimed at a
+    # different tile (gfx1100 on a gfx1103 box) makes the compile fail outright.
+    # An arch override aimed at the wrong tile (gfx1100 on a gfx1103 box) breaks
+    # the compile outright. `rocminfo` listing the ISA means ROCm supports that
+    # tile natively -- which is exactly when NO override should be set.
+    if gfx:
+        arch_note = (f"ROCm already lists ISA {gfx} on this host, so set NO "
+                     "HSA_OVERRIDE_GFX_VERSION / PYTORCH_ROCM_ARCH: an override "
+                     "aimed at another tile breaks the compile.")
+    else:
+        arch_note = ("arch not read from rocminfo: leave the ROCm defaults alone "
+                     "rather than guessing an arch.")
     rec = (
         "For local LLMs on this machine, use the integrated GPU (Radeon) via ROCm/HIP, "
         "not the NPU. Example:\n"
-        "    export HSA_OVERRIDE_GFX_VERSION=11.0.0\n"
-        "    export PYTORCH_ROCM_ARCH=\"gfx1100\"\n"
         "    # llama.cpp: -DLLAMA_HIPBLAS=ON -DLLAMA_HIP_UMA=ON  (UMA shares system RAM)\n"
+        f"    {arch_note}\n"
         "The NPU stays usable for classic ONNX vision/NLP once a redistributable "
         "Phoenix overlay exists; it is not usable for FastFlowLM-style LLMs today."
     )
