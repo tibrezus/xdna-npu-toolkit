@@ -26,7 +26,6 @@ the context budget is exhausted.
 from __future__ import annotations
 import base64
 import json
-import os
 import signal
 import sys
 import threading
@@ -53,7 +52,12 @@ class Metrics:
     requests: int = 0
     texts: int = 0
     errors: int = 0
-    inference_ms: float = 0.0
+    # per-BATCH averages divide by the batch count, so they must accumulate over
+    # successful batches only; mixing failed batches (0 texts run, 0.0 ms) into
+    # the same accumulators distorts the one number operators use to see whether
+    # micro-batching coalesces (#39).
+    ok_texts: int = 0
+    ok_ms: float = 0.0
     batches: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -61,22 +65,23 @@ class Metrics:
         with self._lock:
             self.requests += 1
             self.texts += n_texts
-            self.inference_ms += ms
             if ok:
                 self.batches += 1
+                self.ok_texts += n_texts
+                self.ok_ms += ms
             else:
                 self.errors += 1
 
     def snapshot(self) -> dict:
         with self._lock:
-            avg_batch = (self.texts / self.batches) if self.batches else 0.0
-            avg_ms = (self.inference_ms / self.batches) if self.batches else 0.0
+            avg_batch = (self.ok_texts / self.batches) if self.batches else 0.0
+            avg_ms = (self.ok_ms / self.batches) if self.batches else 0.0
             return {
                 "requests": self.requests, "texts": self.texts,
                 "errors": self.errors, "batches": self.batches,
                 "avg_texts_per_batch": round(avg_batch, 2),
                 "avg_inference_ms": round(avg_ms, 2),
-                "total_inference_ms": round(self.inference_ms, 1),
+                "total_inference_ms": round(self.ok_ms, 1),
             }
 
 

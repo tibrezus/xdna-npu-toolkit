@@ -18,7 +18,7 @@ import numpy as np
 
 from . import __version__
 from .models import REGISTRY, resolve
-from .backends import make_backend, npu_available, CpuBackend, NpuBackend, AutoBackend
+from .backends import make_backend, npu_available, AutoBackend
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -200,7 +200,9 @@ def _bench_one_inproc(b, spec, sizes, sample):
         iters = max(3, 40 // max(n, 1))
         samples = []
         for _ in range(iters):
-            t0 = time.time(); eng.embed(texts); samples.append(time.time() - t0)
+            t0 = time.time()
+            eng.embed(texts)
+            samples.append(time.time() - t0)
         dt = min(samples)
         chosen = getattr(eng, "_last_choice", None) or getattr(eng, "name", b)
         tag = f"{b}->{chosen}" if b == "auto" and chosen else b
@@ -231,7 +233,6 @@ def cmd_info(args):
     print(f"  NPU device   : {NPU_DEVICE_NODE}")
     print(f"  present      : {_c('G','yes') if present else _c('R','no')}")
     if present:
-        import stat
         st = os.stat(NPU_DEVICE_NODE)
         print(f"  perms        : {oct(st.st_mode & 0o777)}")
     # memlock (needed for NPU access)
@@ -243,7 +244,7 @@ def cmd_info(args):
     except Exception:
         pass
     print()
-    print(f"  compiled NPU models:")
+    print("  compiled NPU models:")
     for s in REGISTRY.values():
         if s.npu:
             print(f"    - {s.alias:<12} (adapter: {s.npu})  {_c('G','ready') if present else _c('Y','device missing')}")

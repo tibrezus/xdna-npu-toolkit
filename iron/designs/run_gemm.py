@@ -5,7 +5,9 @@ Mirrors IRON's own proven XRT host-runtime pattern (hostruntime/xrtruntime/tenso
   device(0) -> load_xclbin -> kernel -> bo(...).map() -> np.frombuffer
   kernel(3, insts_bo, insts_bytes, *data_bos)
 """
-import sys, os, time
+import sys
+import os
+import time
 import numpy as np
 import pyxrt
 

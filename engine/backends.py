@@ -18,6 +18,7 @@ speed on this wall-powered machine, `--backend cpu` is usually fastest.
 from __future__ import annotations
 import os
 import sys
+import threading
 import time
 from glob import glob
 from typing import Protocol
@@ -26,21 +27,19 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-import sys as _sys
-import os as _os
+from .models import ModelSpec
 
 # IMPORTANT: pyxrt (the NPU/XRT runtime) ships in the Arch SYSTEM site-packages,
 # not in our venv. We must NOT put that dir on PYTHONPATH before importing torch,
 # because it contains Arch's slower `torch` build which would SHADOW our venv's
 # fast `torch+cpu` (a ~5x slowdown measured). torch is already imported above
-# (locked to the venv build), so appending the system dir now is safe: pyxrt
-# resolves, but torch does not get re-resolved/replaced.
-_PY = f"{_sys.version_info.major}.{_sys.version_info.minor}"
-for _sp in (_os.environ.get("XDNA_SYSTEM_SITE"), f"/usr/lib/python{_PY}/site-packages"):
-    if _sp and _os.path.isdir(_sp) and _sp not in _sys.path:
-        _sys.path.append(_sp)
-
-from .models import ModelSpec
+# (locked to the venv build), so appending the system dir NOW is safe: pyxrt
+# resolves, but torch does not get re-resolved/replaced. This block must stay
+# below the torch import — do not hoist it.
+_PY = f"{sys.version_info.major}.{sys.version_info.minor}"
+for _sp in (os.environ.get("XDNA_SYSTEM_SITE"), f"/usr/lib/python{_PY}/site-packages"):
+    if _sp and os.path.isdir(_sp) and _sp not in sys.path:
+        sys.path.append(_sp)
 
 # Process-wide singleton NPU bf16 GEMM backend shared across all bert384 models
 # (they use identical GEMM shapes, so identical kernels/contexts). Keeps the
@@ -51,8 +50,7 @@ _BF16_SINGLETON = None
 # batch. When multiple models share the singleton backend (or qwen uses its own),
 # concurrent worker threads would race on the device. This lock serialises ALL
 # NPU inference regardless of how many backends/workers exist.
-import threading as _threading
-_NPU_LOCK = _threading.Lock()
+_NPU_LOCK = threading.Lock()
 
 # NPU forward code lives in the repo's serve/ dir; add it to the path.
 _SERVE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "serve")
@@ -103,7 +101,7 @@ class CpuBackend:
     name = "cpu"
 
     def __init__(self, spec: ModelSpec, dtype=torch.bfloat16):
-        from transformers import AutoModel, AutoTokenizer
+        from transformers import AutoTokenizer
         self.spec = spec
         self.dtype = dtype
         self.tok = AutoTokenizer.from_pretrained(spec.hf_id)
@@ -175,7 +173,8 @@ class NpuBackend:
             self.embed(["warmup"] * 4)
 
     def embed(self, texts: list[str]) -> np.ndarray:
-        self._adapter.load(); self._ready = True
+        self._adapter.load()
+        self._ready = True
         # Serialise ALL NPU inference: the device has pooled BOs and can run one
         # batch at a time. Multiple model workers share the singleton backend.
         with _NPU_LOCK:
@@ -270,12 +269,14 @@ class _QwenAdapter:
             return self._spath
         env = os.environ.get("QWEN_WEIGHTS")
         if env and os.path.exists(env):
-            self._spath = env; return env
+            self._spath = env
+            return env
         hits = glob(os.path.expanduser(
             "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/"
             "snapshots/*/model.safetensors"))
         if hits:
-            self._spath = hits[0]; return self._spath
+            self._spath = hits[0]
+            return self._spath
         raise RuntimeError(
             "Qwen3-Embedding-0.6B weights not found. Set QWEN_WEIGHTS=<model.safetensors> "
             "or `huggingface-cli download Qwen/Qwen3-Embedding-0.6B`.")
@@ -380,9 +381,10 @@ class AutoBackend:
             "machine learning models process text into dense vectors",
             "a cat sleeps quietly on the windowsill all afternoon",
         ]
-        import time as _t
+        _t = time
         try:
-            nb = NpuBackend(self.spec); nb.warmup()
+            nb = NpuBackend(self.spec)
+            nb.warmup()
         except Exception as e:
             sys.stderr.write(f"[auto] NPU unavailable ({e}); using CPU\n")
             return "cpu"
@@ -390,7 +392,9 @@ class AutoBackend:
         def best(fn):
             ts = []
             for _ in range(3):
-                t0 = _t.time(); fn(); ts.append(_t.time() - t0)
+                t0 = _t.time()
+                fn()
+                ts.append(_t.time() - t0)
             return min(ts)
         cpu_t = best(lambda: self._get_cpu().embed(probe))
         npu_t = best(lambda: nb.embed(probe))

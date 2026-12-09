@@ -4,9 +4,10 @@ If 24 raw GEMM calls with real weights ≈ 152ms (the in-forward number), the ga
 is inherent. If they're much faster, the forward has torch contention/overhead
 that's the real lever (before fusion).
 """
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve"); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
-import numpy as np, torch
+import numpy as np
 from safetensors import safe_open
 from ml_dtypes import bfloat16
 from bf16_backend import Bf16Backend
@@ -32,7 +33,7 @@ layers = []
 for i in range(6):
     layers.append({
         "qkv": (mkWTqkv(i), 384, 1152),
-        "o":   (mkWT(f"attention.output.dense"), 384, 384),
+        "o":   (mkWT("attention.output.dense"), 384, 384),
         "f1":  (mkWT("intermediate.dense"), 384, 1536),
         "f2":  (mkWT("output.dense"), 1536, 384),
     })
@@ -53,7 +54,7 @@ for _ in range(8): run_24_gemms()
 ms=(time.time()-t0)/8*1000
 print(f"=== 24 raw GEMM calls (real weights, no torch): {ms:.1f} ms ===")
 print(f"  per GEMM: {ms/24:.2f} ms")
-print(f"  (in-forward GEMM total was 152.7 ms)")
+print("  (in-forward GEMM total was 152.7 ms)")
 print(f"  -> raw GEMM is {'FASTER' if ms<152.7 else 'same/slower'} than in-forward; gap = {152.7-ms:.1f} ms = torch/glue contention")
 
 # also time each shape separately

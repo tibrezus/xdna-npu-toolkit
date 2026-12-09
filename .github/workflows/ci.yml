@@ -17,6 +17,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff && ruff check xdna_npu tests
+      # Widened scope, kept as its own step so the check above stays the
+      # single home for "lint the diagnostics + suite". engine/ is shipped
+      # product surface (entry point xdna-embed) -> full rule set. serve/ and
+      # iron/ are frozen measurement records -> bug-catching subset only
+      # (F: undefined/unused imports, unused locals); a style sweep there
+      # would churn proven benchmark scripts with no behavioural gain.
+      - run: ruff check engine && ruff check --select F iron serve
 
   test:
     runs-on: self-hosted
@@ -25,4 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The engine tests need torch. CPU-only wheel index: these runners have
+      # no GPU, and GPU workloads are CI-only by policy anyway.
+      - run: pip install ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
       - run: pip install . pytest && python -m pytest -q tests && xdna-npu --help > /dev/null
+      - run: xdna-embed --help > /dev/null

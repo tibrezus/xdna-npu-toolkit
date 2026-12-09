@@ -11,7 +11,9 @@ layer alone is already the dominant cost and a real embedding primitive
 (it's literally the embedding-table lookup: E[V,D] @ onehot[batch,V] -> [batch,D]).
 """
 from __future__ import annotations
-import os, sys, time
+import os
+import sys
+import time
 from dataclasses import dataclass, field
 sys.path.insert(0, os.path.dirname(__file__))
 from npu_kernel import NpuKernel

@@ -3,7 +3,9 @@
 5.77ms/GEMM in the forward. Transfer is only ~0.8ms (measured). Where's the rest?
 Hypothesis: host-side numpy memcpy into the BO (arr[:]=data) dominates.
 """
-import sys, time, numpy as np
+import sys
+import time
+import numpy as np
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 import pyxrt
 from ml_dtypes import bfloat16
@@ -54,7 +56,7 @@ def full():
     o_bo.sync(FR,osz,0)
 t_full = t(full)
 
-print(f"=== qkvfused GEMM (4096x384x1152) breakdown ===")
+print("=== qkvfused GEMM (4096x384x1152) breakdown ===")
 print(f"  copy A into BO (numpy {asz/1e6:.1f}MB):  {t_copyA:.3f} ms")
 print(f"  copy B into BO (numpy {bsz/1e6:.1f}MB):  {t_copyB:.3f} ms")
 print(f"  sync A (H->D):                  {t_syncA:.3f} ms")

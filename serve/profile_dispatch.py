@@ -6,7 +6,8 @@ Times a single GEMM at increasing M to separate:
 
 If the per-dispatch overhead is large and flat, BO pooling is the win.
 """
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 import numpy as np
 from npu_kernel import NpuKernel
@@ -64,7 +65,6 @@ for M in [512, 1024, 2048, 4096]:
     print(f"  M={M:5} (batch {M//64:3}): {ms:6.2f} ms/GEMM  ({gops:6.1f} GOPS)")
 
 print("\n=== cost model ===")
-import numpy as np
 t512 = time_full_run(512); t4096 = time_full_run(4096)
 compute_per_M = (t4096 - t512) / (4096-512)
 fixed = t512 - compute_per_M*512

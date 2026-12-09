@@ -5,7 +5,9 @@ linear layer does at inference time: weight matrix × activation vector.
 
 Tests that NpuKernel.run() generalizes to the matvec kernel layout (A, b in; c out).
 """
-import sys, os, time
+import sys
+import os
+import time
 sys.path.insert(0, os.path.dirname(__file__))
 from npu_kernel import NpuKernel
 import numpy as np

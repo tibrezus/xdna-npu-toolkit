@@ -3,7 +3,9 @@
 The decisive test: for MiniLM-L6-v2 on this 7840HS, is the NPU ever faster than
 torch-on-CPU? Answer determines the honest serving story.
 """
-import sys, time, os
+import sys
+import time
+import os
 sys.path.insert(0, os.path.dirname(__file__))
 os.environ.setdefault("MINILM_GEMM_DIR", "/tmp/iron/minilm-gemms")
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")

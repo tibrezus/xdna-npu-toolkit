@@ -2,9 +2,13 @@
 
 Usage: python bench_qwen.py <mode>   (mode: cpu | npu | verify)
 """
-import sys, os, time, json
+import sys
+import os
+import time
+import json
 sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
-import numpy as np, torch
+import numpy as np
+import torch
 from glob import glob
 from transformers import AutoTokenizer, AutoModel
 from torch.nn import functional as F

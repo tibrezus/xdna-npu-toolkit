@@ -3,10 +3,12 @@
 Tests: paraphrase cosine >> unrelated cosine, and NPU embeddings cluster correctly.
 Compares discrimination against torch-CPU reference.
 """
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 os.environ.setdefault("MINILM_GEMM_DIR", "/tmp/iron/minilm-gemms")
-import numpy as np, torch
+import numpy as np
+import torch
 from transformers import AutoTokenizer, AutoModel
 from forward_fast import build_fast_model, forward_fast
 from pooled_backend import MultiMBackend

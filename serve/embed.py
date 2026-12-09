@@ -12,7 +12,8 @@ Result: NPU beats torch-CPU by 1.4-3.2x for batch>=16, break-even at batch 8.
   vecs = e.embed(list_of_texts)   # -> np.ndarray [N, 384]
 """
 from __future__ import annotations
-import os, time
+import os
+import time
 import numpy as np
 import torch
 

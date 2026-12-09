@@ -5,7 +5,6 @@ Multiple compiled M values supported (batch routing).
 """
 from __future__ import annotations
 import os
-import numpy as np
 from fast_kernel import FastNpuKernel
 
 # shape -> (name). Multiple M variants live in subdirs.

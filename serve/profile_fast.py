@@ -1,10 +1,13 @@
 """profile_fast.py — where does forward_fast spend time now?"""
-import sys, time, os
+import sys
+import time
+import os
 sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 os.environ.setdefault("MINILM_GEMM_DIR", "/tmp/iron/minilm-gemms")
-import numpy as np, torch
+import numpy as np
+import torch
 from transformers import AutoTokenizer
-from forward_fast import build_fast_model, N_HEADS, HEAD_DIM, _ln
+from forward_fast import build_fast_model, _ln
 from npu_backend import NpuGemmPool
 
 WDIR="/tmp/voe-inspect/minilm"; tok=AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2")

@@ -1,7 +1,11 @@
 """bench_bf16.py — bf16 NPU vs torch-CPU vs int16 NPU baseline. The Phase-1 test."""
-import sys, os, time, json
+import sys
+import os
+import time
+import json
 sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
-import numpy as np, torch
+import numpy as np
+import torch
 from transformers import AutoTokenizer, AutoModel
 from forward_bf16 import build_bf16_model, forward_bf16
 from bf16_backend import Bf16Backend

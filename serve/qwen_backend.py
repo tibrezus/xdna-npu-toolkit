@@ -9,7 +9,6 @@ All bf16->bf16, M=4096 (batch 64 x seq 64).
 """
 from __future__ import annotations
 import os
-import numpy as np
 from ml_dtypes import bfloat16
 from fast_kernel import FastNpuKernel
 

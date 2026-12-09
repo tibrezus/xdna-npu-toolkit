@@ -4,7 +4,8 @@
 2. int16-cpu backend cos-sim vs float (measures quantization impact)
 3. semantic sanity: paraphrase cos > unrelated cos (from issue #3 pattern)
 """
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np
 from minilm_forward import build_model, forward

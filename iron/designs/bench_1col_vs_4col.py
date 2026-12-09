@@ -3,10 +3,10 @@
 (A) of the roadmap: prove multi-column works + quantify the speedup.
 Uses npu_kernel.NpuKernel — the serving-layer execution primitive.
 """
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.dirname(__file__))
 from npu_kernel import NpuKernel, bench_gemm
-import numpy as np
 
 BUILD = "/tmp/mliraie-v132/programming_examples/basic/matrix_multiplication"
 

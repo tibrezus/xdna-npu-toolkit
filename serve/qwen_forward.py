@@ -12,7 +12,8 @@ Fused GEMM plan (4 distinct shapes, fits amdxdna 4-context limit):
 backend: callable (A_bf16[M,K], WT_bf16[K,N]) -> bf16 [M,N]  (NPU)
 """
 from __future__ import annotations
-import numpy as np, torch
+import numpy as np
+import torch
 from ml_dtypes import bfloat16
 from safetensors import safe_open
 
@@ -102,7 +103,6 @@ class _FusedLinear:
     def __call__(self, x):
         lead = x.shape[:-1]
         out = _n2t(self.backend(_t2n(x.reshape(-1, x.shape[-1])), self.WT)).reshape(*lead, -1)
-        idx = np.cumsum(self.splits)[:-1]
         return torch.split(out, list(self.splits), dim=-1)
 
 

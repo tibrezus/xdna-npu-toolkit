@@ -3,12 +3,13 @@
 112 GEMMs (28 layers x 4) + heavy CPU glue (RoPE, rmsnorm, float32 attention).
 Hypothesis: the CPU glue (float32 attention over 28 layers) dominates, not GEMMs.
 """
-import sys, time
+import sys
+import time
 sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve"); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
-import numpy as np, torch
+import numpy as np
 from glob import glob
 from transformers import AutoTokenizer
-from qwen_forward import load_model, forward, load_weights, _t2n, _n2t, rmsnorm
+from qwen_forward import load_model, forward, load_weights
 from qwen_backend import QwenBf16Backend
 
 M = "Qwen/Qwen3-Embedding-0.6B"
@@ -39,7 +40,7 @@ tot, gem = [], []
 for _ in range(3):
     t=fwd(); tot.append(t); gem.append(state["gemm"])
 T=np.mean(tot); G=np.mean(gem)
-print(f"=== Qwen3-0.6B NPU forward batch64 ===")
+print("=== Qwen3-0.6B NPU forward batch64 ===")
 print(f"  total:        {T*1000:.0f} ms")
 print(f"  GEMMs ({state['ngemm']} calls): {G*1000:.0f} ms  ({G/T*100:.0f}%)")
 print(f"  glue (rest):  {(T-G)*1000:.0f} ms  ({(T-G)/T*100:.0f}%)")

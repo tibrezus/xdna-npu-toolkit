@@ -8,7 +8,9 @@ batch=4 x seq=64 = M=256 (the compiled GEMM shape). Verify:
   1. NPU embeddings == CPU int16 embeddings (maxdiff == 0, bit-identical)
   2. semantics preserved (paraphrase > unrelated)
 """
-import sys, os, time
+import sys
+import os
+import time
 sys.path.insert(0, os.path.dirname(__file__))
 os.environ.setdefault("MINILM_GEMM_DIR", "/tmp/iron/minilm-gemms")
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")   # for npu_kernel
@@ -64,5 +66,5 @@ if identical:
 else:
     print(" FAIL: NPU and CPU diverge — investigate.")
 print("=" * 60)
-print(f"\nNOTE: single-core GEMMs at M=256; this proves correctness/integration.")
-print(f"Throughput scaling (4-col) needs shape-specific tiling — tracked separately.")
+print("\nNOTE: single-core GEMMs at M=256; this proves correctness/integration.")
+print("Throughput scaling (4-col) needs shape-specific tiling — tracked separately.")

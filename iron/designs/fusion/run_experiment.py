@@ -12,7 +12,8 @@ Decisive ratio:  time_fused / time_single_add
   ~1.0  => fusion WORKS (2nd op is free)  => single-query NPU serving is reachable
   ~2.0  => fusion FAILS (each op pays round-trip tax) => commit to batched-only
 """
-import sys, os, time
+import sys
+import time
 sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
 from npu_kernel import NpuKernel
 import numpy as np
