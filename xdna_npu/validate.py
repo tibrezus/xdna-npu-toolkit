@@ -115,7 +115,10 @@ def _xrt_plugin_loadable(xrt_smi: str | None = None,
                        f"{sym[0] if sym else blob.strip().splitlines()[-1]}"), (
             "the amdxdna XRT plugin was built against a different xrt core "
             f"({versions}). Reinstall a matching pair, or rebuild the plugin "
-            "against the installed xrt core.")
+            "against the installed xrt core -- or run device work inside the "
+            "container-local stack (containers/npu-stack/run.sh), which owns a "
+            "consistent core+plugin+boost set and needs no host changes: only "
+            "the kernel module and /dev/accel stay host-side.")
     return True, "accepted by the XRT runtime", ""
 
 
