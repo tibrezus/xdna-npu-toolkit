@@ -8,6 +8,7 @@ the others.
 from __future__ import annotations
 
 import os
+import glob
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -54,6 +55,72 @@ def _pacman_installed(pkg: str) -> bool:
 
 def _xrt_plugin_present() -> bool:
     return os.path.exists("/usr/lib/libxrt_driver_xdna.so.2")
+
+
+XRT_PLUGIN = "/usr/lib/libxrt_driver_xdna.so.2"
+
+
+def _xrt_plugin_loadable(xrt_smi: str | None = None,
+                         timeout: int = 30) -> tuple[bool, str, str]:
+    """Does the installed XRT runtime actually accept the amdxdna plugin?
+
+    Existence is not loadability (see #42): the amdxdna plugin is a separate
+    package from the XRT core, and after an `xrt` upgrade the two can carry
+    the same `.2` ABI filename tag while being built against different cores,
+    so XRT dlopen-fails the plugin and *no* device can be opened even though
+    every file is present. The only way to know is to ask XRT itself.
+
+    Returns (loadable, detail, hint). Never raises: a missing tool or a hang
+    is reported, not thrown.
+    """
+    cli = xrt_smi or shutil.which("xrt-smi")
+    if not cli:
+        return True, "xrt-smi not on PATH (plugin load not probed)", ""
+    try:
+        r = subprocess.run([cli, "--version"], capture_output=True,
+                           text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return True, f"xrt-smi --version {type(e).__name__} (plugin load not probed)", ""
+    blob = (r.stderr or "") + (r.stdout or "")
+    # Only fail when the refusal names the amdxdna plugin itself: other plugins
+    # (FPGA, or an absent optional lib) must not colour this check.
+    if not any(XRT_PLUGIN in ln for ln in blob.splitlines()):
+        return True, "accepted by the XRT runtime", ""
+    if "Failed to open library" in blob or "symbol lookup error" in blob:
+        sym = [ln.strip() for ln in blob.splitlines()
+               if "undefined symbol" in ln or "symbol lookup error" in ln]
+        core = _xrt_core_version(blob)
+        plug = _xrt_plugin_version()
+        versions = (f"core {core} vs plugin {plug}" if plug != "?"
+                    else f"core {core}, plugin version unknown")
+        return False, (f"XRT refuses to load {XRT_PLUGIN}: "
+                       f"{sym[0] if sym else blob.strip().splitlines()[-1]}"), (
+            "the amdxdna XRT plugin was built against a different xrt core "
+            f"({versions}). Reinstall a matching pair, or rebuild the plugin "
+            "against the installed xrt core.")
+    return True, "accepted by the XRT runtime", ""
+
+
+def _xrt_core_version(blob: str) -> str:
+    """XRT core version as the CLI reports it ('Version : 2.25.0')."""
+    for ln in blob.splitlines():
+        if "Version" in ln and ":" in ln:
+            return ln.split(":", 1)[1].strip()
+    return "?"
+
+
+def _xrt_plugin_version() -> str:
+    """amdxdna plugin version from its versioned soname (…so.2.21.75)."""
+    try:
+        for path in glob.glob(XRT_PLUGIN + ".*"):
+            # …/libxrt_driver_xdna.so.2.21.75 -> version is what follows ".so."
+            tail = path.rsplit(".so.", 1)[-1]
+            if tail[:1].isdigit():
+                return tail
+        return "?"
+    except OSError:
+        pass
+    return "?"
 
 
 def validate_stack(dev: NpuDevice) -> list[Check]:
@@ -111,8 +178,14 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
 
     # 5. amdxdna XRT plugin (the XRT <-> amdxdna driver shim)
     if _xrt_plugin_present():
-        checks.append(Check("XRT amdxdna plugin", Status.PASS,
-                            "/usr/lib/libxrt_driver_xdna.so.2"))
+        # existence alone is not enough: an ABI-mismatched plugin is present
+        # and unusable (#42), and it is the reason no device can be opened.
+        loadable, detail, hint = _xrt_plugin_loadable()
+        if loadable:
+            checks.append(Check("XRT amdxdna plugin", Status.PASS,
+                                f"{XRT_PLUGIN} — {detail}"))
+        else:
+            checks.append(Check("XRT amdxdna plugin", Status.FAIL, detail, hint))
     else:
         checks.append(Check("XRT amdxdna plugin", Status.FAIL,
                             "libxrt_driver_xdna.so.2 missing",

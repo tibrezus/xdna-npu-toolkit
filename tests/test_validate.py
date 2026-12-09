@@ -1,0 +1,132 @@
+"""Tests for the stack validator, focused on XRT plugin loadability (#42).
+
+No device, no root, no package manager: the XRT CLI is replaced by a stub script
+whose output is the whole input to the check.
+"""
+import stat
+
+
+from xdna_npu.detect import NpuDevice
+from xdna_npu import validate
+
+GOOD_VERSION = ("XRT build version: 2.25.0\nPID: 1\n"
+                "  Version              : 2.25.0\n  Branch               : makepkg\n")
+ABI_BREAK = GOOD_VERSION + (
+    "[WARNING] ERROR: Failed to open library "
+    "'/usr/lib/libxrt_driver_xdna.so.2'\n"
+    "/usr/lib/libxrt_driver_xdna.so.2: undefined symbol: "
+    "_ZN8xrt_core7elf_int18get_partition_sizeERKN3xrt3elfE\n")
+
+
+def stub(tmp_path, body, name="stub.sh"):
+    """An executable that prints `body` and exits 0, like xrt-smi does.
+
+    The output lives in a sibling data file so quoting can never distort it --
+    these fixtures contain single quotes (the library path) on purpose.
+    """
+    data = tmp_path / (name + ".out")
+    data.write_text("\n".join(body) + "\n")
+    path = tmp_path / name
+    path.write_text(f'#!/bin/sh\ncat "{data}"\n')
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path)
+
+
+def test_loadable_plugin_passes(tmp_path):
+    ok, detail, _hint = validate._xrt_plugin_loadable(stub(tmp_path, [GOOD_VERSION]))
+    assert ok and "accepted" in detail
+
+
+def test_abi_mismatch_is_loud_and_actionable(tmp_path, monkeypatch):
+    # pin the plugin version: the real one is host state, and an assertion
+    # on it would pass here and fail where no plugin is installed.
+    monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "2.21.75")
+    ok, detail, hint = validate._xrt_plugin_loadable(stub(tmp_path, [ABI_BREAK]))
+    assert ok is False
+    assert "undefined symbol" in detail and validate.XRT_PLUGIN in detail
+    # the operator must be able to act on it: both versions named, remedy given
+    assert "2.25.0" in hint and "2.21.75" in hint and "rebuild" in hint.lower()
+
+
+def test_other_plugin_failures_do_not_colour_this_check(tmp_path):
+    """An unrelated plugin (FPGA, an optional lib) failing to load must not
+    make the amdxdna plugin check fail — it reports the amdxdna shim only."""
+    body = GOOD_VERSION + ("[WARNING] ERROR: Failed to open library "
+                           "'/usr/lib/libxrt_driver_fpga.so.2'\n")
+    ok, detail, _ = validate._xrt_plugin_loadable(stub(tmp_path, [body]))
+    assert ok and "accepted" in detail
+
+
+def test_missing_cli_is_not_a_failure(tmp_path):
+    """A machine without xrt-smi gets a pass with an honest detail, not a
+    false negative and not an exception."""
+    ok, detail, _ = validate._xrt_plugin_loadable("/nonexistent/xrt-smi")
+    assert ok and "not probed" in detail
+
+
+def test_hanging_cli_does_not_hang_the_doctor(tmp_path):
+    # a CLI that never answers must be bounded, not hang the doctor
+    stub_path = tmp_path / "hang.sh"
+    stub_path.write_text("#!/bin/sh\nsleep 30\n")
+    stub_path.chmod(stub_path.stat().st_mode | stat.S_IEXEC)
+    ok, detail, _ = validate._xrt_plugin_loadable(stub_path, timeout=1)
+    assert ok and "TimeoutExpired" in detail
+
+
+def test_core_version_parsed():
+    assert validate._xrt_core_version(GOOD_VERSION) == "2.25.0"
+    assert validate._xrt_core_version("nothing here") == "?"
+
+
+def test_plugin_version_reads_the_soname(monkeypatch):
+    """The plugin version comes from the file on disk, not from a package
+    manager, so it is pinned here: a machine without the plugin (a plain CI
+    runner) must yield "?" rather than invent one, and a versioned soname
+    must parse to the package version."""
+    monkeypatch.setattr(validate.glob, "glob",
+                        lambda _p: ["/usr/lib/libxrt_driver_xdna.so.2.21.75"])
+    assert validate._xrt_plugin_version() == "2.21.75"
+    monkeypatch.setattr(validate.glob, "glob", lambda _p: [])
+    assert validate._xrt_plugin_version() == "?"
+
+
+def test_hint_stays_useful_without_a_plugin_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "?")
+    ok, _detail, hint = validate._xrt_plugin_loadable(stub(tmp_path, [ABI_BREAK]))
+    assert ok is False and "version unknown" in hint and "2.25.0" in hint
+
+
+def _dev():
+    return NpuDevice(pci_address="0000:c9:00.1", vendor_id=0x1022, device_id=0x1502,
+                     driver="amdxdna", sysfs_path=None, device_node=None,
+                     codename=None, xdna_gen=None, aie_family=None, aie_info=None,
+                     firmware_loaded=None, firmware_files=[])
+
+
+def _check_for(plugin_stub, monkeypatch):
+    """Run the full stack validation with the plugin checks pinned."""
+    monkeypatch.setattr(validate, "_xrt_plugin_present", lambda: True)
+    monkeypatch.setattr(validate, "_xrt_plugin_loadable", plugin_stub)
+    return validate.validate_stack(_dev())
+
+
+def test_validate_stack_surfaces_the_unloadable_plugin(monkeypatch):
+    checks = _check_for(lambda: (False, "refuses to load", "rebuild the plugin"),
+                       monkeypatch)
+    plugin = [c for c in checks if c.name == "XRT amdxdna plugin"]
+    assert len(plugin) == 1 and plugin[0].status.name == "FAIL"
+    assert plugin[0].hint                      # a FAIL must carry a remedy
+
+
+def test_validate_stack_passes_when_loadable(monkeypatch):
+    checks = _check_for(lambda: (True, "accepted by the XRT runtime", ""),
+                       monkeypatch)
+    plugin = [c for c in checks if c.name == "XRT amdxdna plugin"][0]
+    assert plugin.status.name == "PASS" and "accepted" in plugin.detail
+
+
+def test_missing_plugin_still_fails_with_install_hint(monkeypatch):
+    monkeypatch.setattr(validate, "_xrt_plugin_present", lambda: False)
+    plugin = [c for c in validate.validate_stack(_dev())
+              if c.name == "XRT amdxdna plugin"][0]
+    assert plugin.status.name == "FAIL" and "pacman" in plugin.hint
