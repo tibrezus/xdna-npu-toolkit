@@ -126,10 +126,13 @@ in the FastFlowLM fork.
 Use the **integrated GPU (Radeon 780M) via ROCm/HIP**, which shares system memory:
 
 ```bash
-export HSA_OVERRIDE_GFX_VERSION=11.0.0
-export PYTORCH_ROCM_ARCH="gfx1100"
 # llama.cpp with: -DLLAMA_HIPBLAS=ON -DLLAMA_HIP_UMA=ON
 ```
+
+Set **no** `HSA_OVERRIDE_GFX_VERSION` / `PYTORCH_ROCM_ARCH` if `rocminfo` already
+lists your tile (on this machine it lists `gfx1103`). Those exports are for
+fooling a stack into building for a tile it does not know — aimed at the wrong
+tile (e.g. `gfx1100` on a `gfx1103` box) they break the build instead.
 
 The NPU stays enabled and ready for classic ONNX vision/NLP workloads once a
 redistributable Phoenix overlay exists.
