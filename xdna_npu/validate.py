@@ -89,12 +89,15 @@ def _xrt_plugin_loadable(xrt_smi: str | None = None,
     if "Failed to open library" in blob or "symbol lookup error" in blob:
         sym = [ln.strip() for ln in blob.splitlines()
                if "undefined symbol" in ln or "symbol lookup error" in ln]
+        core = _xrt_core_version(blob)
+        plug = _xrt_plugin_version()
+        versions = (f"core {core} vs plugin {plug}" if plug != "?"
+                    else f"core {core}, plugin version unknown")
         return False, (f"XRT refuses to load {XRT_PLUGIN}: "
                        f"{sym[0] if sym else blob.strip().splitlines()[-1]}"), (
-            "xrt and xrt-plugin-amdxdna were built against different cores "
-            f"(core {_xrt_core_version(blob)} vs plugin {_xrt_plugin_version()}). "
-            "Reinstall a matching pair, or rebuild the plugin against the "
-            "installed xrt core.")
+            "the amdxdna XRT plugin was built against a different xrt core "
+            f"({versions}). Reinstall a matching pair, or rebuild the plugin "
+            "against the installed xrt core.")
     return True, "accepted by the XRT runtime", ""
 
 

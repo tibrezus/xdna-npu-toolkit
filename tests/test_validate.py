@@ -75,8 +75,22 @@ def test_core_version_parsed():
     assert validate._xrt_core_version("nothing here") == "?"
 
 
-def test_plugin_version_from_soname():
-    assert validate._xrt_plugin_version() != ""  # real machine has a versioned soname
+def test_plugin_version_reads_the_soname(monkeypatch):
+    """The plugin version comes from the file on disk, not from a package
+    manager, so it is pinned here: a machine without the plugin (a plain CI
+    runner) must yield "?" rather than invent one, and a versioned soname
+    must parse to the package version."""
+    monkeypatch.setattr(validate.glob, "glob",
+                        lambda _p: ["/usr/lib/libxrt_driver_xdna.so.2.21.75"])
+    assert validate._xrt_plugin_version() == "2.21.75"
+    monkeypatch.setattr(validate.glob, "glob", lambda _p: [])
+    assert validate._xrt_plugin_version() == "?"
+
+
+def test_hint_stays_useful_without_a_plugin_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "?")
+    ok, _detail, hint = validate._xrt_plugin_loadable(stub(tmp_path, [ABI_BREAK]))
+    assert ok is False and "version unknown" in hint and "2.25.0" in hint
 
 
 def _dev():
