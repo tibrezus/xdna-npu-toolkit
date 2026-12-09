@@ -167,10 +167,27 @@ def test_make_backend_dispatch(monkeypatch):
     spec = models.REGISTRY["minilm"]
     monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
     monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec))
-    assert isinstance(backends.make_backend("cpu", spec), FakeBackend)
-    assert isinstance(backends.make_backend("auto", spec), backends.AutoBackend)
+    monkeypatch.setattr(backends, "GpuBackend", lambda spec: FakeBackend(spec))
+    for b in backends.BACKENDS:
+        assert backends.make_backend(b, spec), b
     with pytest.raises(ValueError):
-        backends.make_backend("gpu", spec)
+        backends.make_backend("mps", spec)
+
+
+def test_make_backend_gpu_without_accelerator_is_loud(monkeypatch):
+    """A machine whose torch has no accelerator must say so, not quietly run
+    on CPU with CPU numbers under a `gpu` label."""
+    monkeypatch.setenv("XDNA_DISABLE_GPU", "1")   # the same gate `info` reports
+    with pytest.raises(RuntimeError, match="no accelerator visible to torch"):
+        backends.make_backend("gpu", models.REGISTRY["minilm"])
+
+
+def test_gpu_available_honors_the_disable_gate(monkeypatch):
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    assert backends.gpu_available() is True
+    monkeypatch.setenv("XDNA_DISABLE_GPU", "1")
+    assert backends.gpu_available() is False
 
 
 def test_npu_backend_refuses_model_without_kernels(monkeypatch):
@@ -214,8 +231,79 @@ def test_auto_falls_back_to_cpu_when_npu_breaks(monkeypatch, capsys):
     auto = backends.AutoBackend(spec)
     auto.warmup()
     assert auto._choice == "cpu"
-    assert "NPU unavailable" in capsys.readouterr().err
+    assert "npu unavailable" in capsys.readouterr().err
     assert auto.embed(["hello"]).shape == (1, 384)
+
+
+def test_auto_candidates_reflect_the_machine(monkeypatch):
+    """Which backends are even considered is a property of the hardware:
+    the NPU only when the model has compiled kernels, the accelerator only
+    when torch sees one."""
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    spec = models.REGISTRY["minilm"]
+    assert backends.AutoBackend(spec)._candidates() == ["cpu", "gpu", "npu"]
+    # unregistered model: no NPU kernels -> no npu candidate
+    assert backends.AutoBackend(models.resolve("some/org-x")[0])._candidates() == [
+        "cpu", "gpu"]
+
+
+def test_auto_picks_the_gpu_when_it_measures_fastest(monkeypatch):
+    """#25's contract: auto must be able to choose the accelerator. On this
+    box that is the expected outcome; a hardcoded cpu/npu choice cannot."""
+    spec = models.REGISTRY["minilm"]
+    calls = {"cpu": 0.05, "gpu": 0.0, "npu": 0.02}
+    monkeypatch.setattr(backends, "CpuBackend",
+                        lambda spec: FakeBackend(spec, sleep=calls["cpu"]))
+    monkeypatch.setattr(backends, "GpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec, sleep=0.02))
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    auto = backends.AutoBackend(spec)
+    auto.warmup()
+    assert auto._choice == "gpu", "the accelerator measured fastest -> it must win"
+    assert auto.embed(["hello"]) is not None and auto._last_choice == "gpu"
+
+
+def test_auto_keeps_only_backends_worth_keeping(monkeypatch):
+    """Device backends hold scarce resources (amdxdna: 4 hw_contexts; a GPU
+    holds weights in VRAM), so a backend that measured 10x slower must be
+    released rather than kept resident as a fallback."""
+    spec = models.REGISTRY["minilm"]
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "NpuBackend", lambda spec: FakeBackend(spec, sleep=0.05))
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: False)
+    auto = backends.AutoBackend(spec)
+    auto.warmup()
+    assert "npu" not in auto._pool, f"10x-slower backend must not stay live: {auto._pool}"
+
+
+def test_auto_drops_a_backend_that_fails_at_runtime(monkeypatch):
+    """A device that fails mid-process (context wedge, OOM) is removed from the
+    pool, so the next call does not re-pay the same failure."""
+    spec = models.REGISTRY["minilm"]
+    n = {"n": 0}
+
+    class Flaky(FakeBackend):
+        def embed(self, texts):
+            n["n"] += 1
+            raise RuntimeError("Allocate AIE resource failed")
+
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec: FakeBackend(spec))
+    monkeypatch.setattr(backends, "GpuBackend", lambda spec: Flaky(spec))
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    auto = backends.AutoBackend(spec)
+    # force gpu to win calibration by measuring it as fast, then failing later
+    monkeypatch.setattr(backends.AutoBackend, "_calibrate", lambda self: "gpu")
+    auto.warmup()
+    auto._pool = {"gpu": Flaky(spec), "cpu": FakeBackend(spec)}
+    assert auto.embed(["hello"]) is not None
+    assert "gpu" not in auto._pool and auto._last_choice == "cpu"
 
 
 def test_auto_defaults_to_cpu_without_warmup(monkeypatch):
@@ -305,7 +393,10 @@ def test_metrics_observe_shape():
 def http_server(monkeypatch):
     """Real HTTP server, fake backend — exercises routing + validation."""
     monkeypatch.setattr(server, "make_backend", make_backend_fake())
+    # capability flags in /v1/models are faked so the assertions below hold
+    # on machines with or without an NPU / accelerator.
     monkeypatch.setattr(server, "npu_available", lambda: False)
+    monkeypatch.setattr(server, "gpu_available", lambda: True)
     pool = server.EnginePool("minilm", "cpu", max_batch=8, window_ms=0.0)
     httpd = server.ThreadingHTTPServer(("127.0.0.1", 0),
                                        server.make_handler(pool, 4096, 1024))
@@ -367,7 +458,8 @@ def test_models_endpoint(http_server):
     http_server.request("GET", "/v1/models")
     out = json.loads(http_server.getresponse().read())
     assert {m["id"] for m in out["data"]} >= {"minilm", "qwen3-0.6b"}
-    assert all(m["npu"] is False for m in out["data"]), "device faked absent"
+    assert all(m["npu"] is False for m in out["data"]), "NPU device faked absent"
+    assert all(m["gpu"] is True for m in out["data"]), "accelerator faked present"
 
 
 def test_health_and_metrics(http_server):

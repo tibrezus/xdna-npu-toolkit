@@ -8,9 +8,10 @@ Subcommands (see `xdna-embed --help`):
     info      show backend availability + NPU device status
 
 Backends:
-    npu   AMD XDNA1 NPU via IRON bf16 GEMMs (requires pre-compiled model)
-    cpu   torch CPU bf16 (works for ANY HuggingFace model; the speed winner here)
-    auto  pick per-batch (small->cpu, large->npu when available)
+    npu   AMD XDNA1 NPU via IRON bf16 GEMMs (requires pre-compiled kernels)
+    cpu   torch CPU bf16 (works for ANY HuggingFace model)
+    gpu   accelerator (Radeon iGPU via torch's ROCm/HIP build; ANY HF model)
+    auto  measure every candidate this machine can run, keep the winners
 
 The NPU path requires GEMM xclbins compiled for a model's specific Linear shapes
 (unlike llama.cpp's universal GGUF loader). See `xdna-embed list` for what is

@@ -51,11 +51,22 @@ from each model's weights. Arbitrary HuggingFace ids also work on CPU.
 
 ## Backends (`-b`)
 
-| backend | runs on       | scope                                    |
-|---------|---------------|------------------------------------------|
-| `npu`   | XDNA1 NPU     | **registered, compiled models only**     |
-| `cpu`   | torch CPU bf16| **any HuggingFace model**                |
-| `auto`  | either        | calibrates both on warmup, picks winner  |
+| backend    | runs on                          | scope                                 |
+|------------|------------------------------------|---------------------------------------|
+| `npu`      | XDNA1 NPU (IRON bf16 GEMMs)      | **registered, compiled models only** |
+| `cpu`      | torch CPU bf16                  | **any HuggingFace model**            |
+| `gpu`      | accelerator (Radeon iGPU via torch's ROCm/HIP build, or a discrete GPU) | **any HuggingFace model** |
+| `auto`      | whichever measures fastest      | calibrates every candidate this machine can run, per model |
+
+`gpu` is #25's pragmatic path: on a Ryzen AI laptop the integrated Radeon is
+reachable through torch's HIP build (`python-pytorch` with ROCm on Arch) and
+needs **no** per-shape compiled kernels, so unlike `npu` it runs any model.
+`auto` considers `cpu` always, plus `gpu` when `torch.cuda.is_available()` and
+`npu` when the model has compiled kernels and the device exists; it measures
+all of them, keeps only those within 5x of the winner (device backends hold
+scarce resources — 4 amdxdna contexts, GPU VRAM), and falls back through the
+remaining pool if a device fails mid-process. Set `XDNA_DISABLE_GPU=1` to pin
+the accelerator off for A/B runs.
 
 **The NPU is not a universal JIT.** Unlike llama.cpp's GGUF loader, running a
 model on the NPU requires bf16 GEMM xclbins compiled for that model's exact
@@ -72,11 +83,17 @@ GEMM shapes with IRON + write an adapter in `engine/backends.py` (see the
 backend     batch   ms/text  ms/batch   dim
 cpu             64     1.34       87.6   384
 npu             64     3.03      193.6   384
-auto->cpu       64     1.26       80.9   384   <- auto calibrated, picked CPU
+auto->cpu       64     1.26       80.9   384   <- no accelerator in that env
+gpu             64     0.96       61.5   384   <- with a HIP torch build (#25)
 ```
 
-On this 8-core Zen 4 with native AVX-512 BF16 + oneDNN, **torch CPU bf16 beats
-the ~10 TOPS NPU1 for dense embedding GEMM** (see the
+Ranking on this machine, same precision: **accelerator > CPU bf16 > NPU1** —
+`gpu` ~0.96 ms/text at batch 64 vs `cpu` 1.34 (≈1.4x) vs `npu` 3.03. Raw-GEMM
+measurements put the accelerator ~2.9x over CPU bf16; the end-to-end figure is
+smaller because the non-GEMM glue (layernorm/softmax/pooling) is unchanged.
+Accuracy: `cos(gpu, cpu) = 0.99997` on MiniLM and `0.9998` on Qwen3-0.6B
+(last-token pooling), i.e. the accelerator path is numerically equivalent to
+CPU bf16, not a different quantisation. See the
 [Benchmarks wiki page](https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks)).
 `auto` measures this itself and picks the winner. The NPU remains valuable for
 **power efficiency / CPU offload** — use `-b npu` explicitly when you want to
