@@ -173,12 +173,23 @@ def test_make_backend_dispatch(monkeypatch):
         backends.make_backend("gpu", spec)
 
 
-def test_npu_backend_refuses_model_without_kernels():
+def test_npu_backend_refuses_model_without_kernels(monkeypatch):
     """The NPU is not a universal JIT: an unregistered model must fail loudly
-    with the CPU suggestion, never silently return CPU numbers."""
+    with the CPU suggestion, never silently return CPU numbers. The device check
+    is faked present so this test asserts the *kernel* contract and passes on a
+    machine with no NPU (and on a CI runner that has one)."""
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
     spec = models.resolve("some/org-random-model")[0]
     with pytest.raises(RuntimeError, match="no compiled NPU kernels"):
         backends.NpuBackend(spec)
+
+
+def test_npu_backend_reports_missing_device(monkeypatch):
+    """The other half of the same contract: no device -> say so, and point at
+    the diagnostic instead of at the model registry."""
+    monkeypatch.setattr(backends, "npu_available", lambda: False)
+    with pytest.raises(RuntimeError, match="xdna-npu doctor"):
+        backends.NpuBackend(models.REGISTRY["minilm"])
 
 
 def test_auto_picks_the_measured_winner(monkeypatch):
