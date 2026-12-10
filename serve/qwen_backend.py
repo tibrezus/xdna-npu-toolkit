@@ -3,9 +3,14 @@
 4 distinct fused GEMM shapes (fits amdxdna 4-context limit):
   qkv     : [1024 -> 4096]   (m=128 tile)
   o       : [2048 -> 1024]   (m=128 tile)
-  gate_up : [1024 -> 6144]   (m=64 tile; m=128 failed NPU lowering)
+  gate_up : [1024 -> 6144]   (compiled at the m=64 tile)
   down    : [3072 -> 1024]   (m=64 tile)
 All bf16->bf16, M=4096 (batch 64 x seq 64).
+
+The m-tiles above are what the published kernels were BUILT with. Do not assume they are
+reproducible: under mlir_aie==1.3.2 + the current llvm-aie nightly, this design fails
+lowering at BOTH m=64 and m=128 for gate_up, and the first gate is on the COLUMN-tile
+count (N/n must be <= 64), not on m. Provenance of the artifacts is unrecorded -- see issue #28.
 """
 from __future__ import annotations
 import os
