@@ -148,6 +148,19 @@ def cmd_server(args):
           use_compile=args.use_compile)
 
 
+def _compile_mode(args) -> bool:
+    """Resolve the compile mode for a command: an explicit flag always wins.
+
+    --compile sets True, --no-compile sets False, and with neither the env gate
+    (XDNA_TORCH_COMPILE) decides. The explicit False exists for deployments that
+    pin the env var globally but need to measure the eager path, and for
+    bisecting a regression where the CUDA-graph replay is the suspect.
+    """
+    if getattr(args, "use_compile", None) is None:
+        return compile_requested()
+    return bool(args.use_compile)
+
+
 def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
                           compiled: bool = False) -> list[str]:
     """Run one (model, backend) combo in a fresh subprocess for context isolation.
@@ -184,7 +197,7 @@ def cmd_bench(args):
     print(f"{'backend':<14} {'batch':>6} {'ms/text':>9} {'ms/batch':>9} {'dim':>5}")
     print("-" * 47)
 
-    compiled = bool(args.use_compile or compile_requested())
+    compiled = _compile_mode(args)
     if args.internal:
         # single-backend worker invoked by the parent; runs in-process.
         backends = [args.backend]
@@ -303,11 +316,12 @@ def build_parser():
     pe.add_argument("-o", "--output", help="output file (with --format numpy)")
     pe.add_argument("-f", "--format", default="compact", choices=["compact", "json", "numpy"])
     pe.add_argument("--pretty", action="store_true", help="pretty-print JSON")
-    pe.add_argument("--compile", dest="use_compile", action="store_true", default=None,
+    pe.add_argument("--compile", "--no-compile", dest="use_compile", action=argparse.BooleanOptionalAction,
+                    default=None,
                     help="torch.compile(reduce-overhead): CUDA-graph replay collapses the "
                          "~160 kernel launches per forward (1.6-1.7x on the accelerator, "
                          "batch>=8). Costs ~8s cold, so opt-in. Also settable via "
-                         "XDNA_TORCH_COMPILE=1")
+                         "XDNA_TORCH_COMPILE=1; --no-compile overrides that env gate.")
     pe.set_defaults(func=cmd_embed)
 
     # server
@@ -322,9 +336,11 @@ def build_parser():
                     help="coalesce window in ms (0 disables batching; calls still serialised)")
     ps.add_argument("--max-input-items", type=int, default=4096)
     ps.add_argument("--max-text-chars", type=int, default=32768)
-    ps.add_argument("--compile", dest="use_compile", action="store_true", default=None,
+    ps.add_argument("--compile", "--no-compile", dest="use_compile", action=argparse.BooleanOptionalAction,
+                    default=None,
                     help="see `embed --compile`; a server pays the ~8s cold compile once "
-                         "at warmup, which is where it pays off")
+                         "at warmup, which is where it pays off. --no-compile pins eager "
+                         "even when XDNA_TORCH_COMPILE is set in the environment.")
     ps.set_defaults(func=cmd_server)
 
     # bench
@@ -332,9 +348,11 @@ def build_parser():
     pb.add_argument("-m", "--model", default="qwen3-0.6b")
     pb.add_argument("-b", "--backend", default="cpu", choices=[*BACKENDS, "all"])
     pb.add_argument("--sizes", help="comma-separated batch sizes (default 1,8,32,64)")
-    pb.add_argument("--compile", dest="use_compile", action="store_true", default=None,
-                    help="benchmark the compiled (CUDA-graph) forward too; rows are "
-                         "tagged +compiled so a comparison cannot mix modes")
+    pb.add_argument("--compile", "--no-compile", dest="use_compile", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="benchmark the compiled (CUDA-graph) forward; rows are tagged "
+                         "+compiled so a comparison cannot mix modes. --no-compile pins "
+                         "eager even with XDNA_TORCH_COMPILE set.")
     pb.add_argument("--internal", action="store_true", help=argparse.SUPPRESS)
     pb.set_defaults(func=cmd_bench)
 
