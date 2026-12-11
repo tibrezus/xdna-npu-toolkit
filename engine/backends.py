@@ -70,8 +70,12 @@ def npu_available() -> bool:
 def gpu_available() -> bool:
     """True iff a usable accelerator is visible to torch (torch.cuda.is_available()).
 
-    On Ryzen AI laptops that is the integrated Radeon (RDNA3, gfx1100) reached
-    through torch's ROCm/HIP build -- #25's "use this hardware for AI" path.
+    On Ryzen AI laptops that is the integrated Radeon reached through torch's
+    ROCm/HIP build -- #25's "use this hardware for AI" path. Do NOT name the
+    arch tile here: it varies by product (gfx1100 for an 880M-class chip, gfx1103
+    for a 780M), and #52/#53 showed a marketing-name lookup picks the wrong one
+    on this box. xdna_npu/verdict.py reads the real value from rocminfo; trust
+    that, because an override aimed at the wrong tile fails the compile outright.
     Gated by XDNA_DISABLE_GPU so a benchmark or A/B run can pin it off.
     """
     if os.environ.get("XDNA_DISABLE_GPU"):
@@ -183,10 +187,11 @@ class CpuBackend(TorchBackend):
 
 
 class GpuBackend(TorchBackend):
-    """Accelerator backend: the integrated Radeon (RDNA3 / gfx1100) through torch's
-    ROCm/HIP build, or a discrete GPU through a CUDA build. #25: on this box the
-    iGPU beats CPU bf16 for the same batched embeddings, and unlike the NPU it
-    needs no per-shape compiled kernels, so it runs ANY HF model.
+    """Accelerator backend: the integrated Radeon through torch's ROCm/HIP build
+    (arch per product -- see gpu_available), or a discrete GPU through a CUDA
+    build. #25: on this box the iGPU beats CPU bf16 for the same batched
+    embeddings, and unlike the NPU it needs no per-shape compiled kernels, so it
+    runs ANY HF model.
     """
     name = "gpu"
     device = "cuda"
