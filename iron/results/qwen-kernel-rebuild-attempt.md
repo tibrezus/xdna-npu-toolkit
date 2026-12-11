@@ -1,4 +1,4 @@
-# Qwen GEMM rebuild attempt — the design space is exhausted under this toolchain
+# Qwen GEMM rebuild attempt — single_core exhausted; whole_array recovers the build
 
 Date: 2026-12-11. Phoenix NPU1 (fw 1.5.5.391), Arch host, `mlir_aie==1.3.2` +
 `llvm-aie` nightly, run inside `containers/npu-stack/` so the host's ABI-mismatched
@@ -48,7 +48,23 @@ The dangerous direction is a kernel compiled for a **smaller** M than the data s
 (rows silently skipped), which is what `serve/qwen_backend.py`'s `assert M == self.M`
 prevents.
 
-## Rebuild attempts (all failed)
+## SUPERSEDED: the design space was NOT exhausted (`n_aie_cols` was the key)
+
+The sweep below is kept as the record of what was tried, but its conclusion is
+**wrong** and was disproved by recovering the invocation from a surviving
+`whole_array/build/` directory whose artifacts are byte-identical (sha256) to the
+published `down.{xclbin,insts.txt}` — now scripted at `iron/designs/build_qwen_gemms.sh`
+(#28). Two errors in the section below:
+
+1. Every attempt used the **`single_core`** design, whose `Makefile` has **no
+   `n_aie_cols` variable at all** — it never passes `--n-aie-cols`, so it runs on a
+   single AIE column. The `whole_array` design defaults `n_aie_cols?=4`.
+2. The gate was identified correctly (column tiles, not `m`) but the divisor was
+   missing: the constraint is `N/n/n_aie_cols <= 64`, **not** `N/n <= 64`. Wide
+   `gate_up` (N=6144, n=32) is 192 tiles on one column and 48 across four — which
+   lowers and runs.
+
+## Rebuild attempts (single_core only — all failed)
 
 `programming_examples/basic/matrix_multiplication/single_core`, both `use_placed=1` and
 `use_iron=1`, at the M/K/N the kernels README documents:
@@ -80,13 +96,20 @@ parameter set that satisfies both lowering gates**, at any M tested. `whole_arra
 `cascade` designs fail the same way (`aie.tile`, and `cascade` has no runnable target
 in this checkout); bank-aware allocation (`use_linear_buf_alloc=0`) does not help.
 
-## What this means
+**Both claims in that paragraph are false**, kept for the record: `whole_array` at its
+default 4 AIE columns builds all four Qwen shapes at these very `m/k/n` values. The
+`aie.tile` memory errors came from forcing wide tiling onto a single column.
 
-The published artifacts remain the supported way to use the Qwen path. To rebuild them,
-the missing input is the original **design + `m/k/n` + `llvm-aie` vintage** — supply that
-(or the `.mlir` they were compiled from) and this becomes a scripted build.
+## What this means (updated after the recovery)
 
-Insts sizes hint at the original tile counts: `insts = 16 + 322*tiles` with
-tiles = M/m, so qkv/o at 10320 B and gate_up/down at 20624 B implies gate_up used **twice
-as many M tiles** as qkv — consistent with m=64 vs m=128 — but that is an inference from
-two data points, not a recovered invocation.
+The invocation is recovered and scripted: design `whole_array`, `use_iron=1`,
+`n_aie_cols=4`, `m/k/n` = **128x64x32** for `qkv`/`o` and **64x64x32** for
+`gate_up`/`down`. `down` reproduces byte-for-byte; the other three build and pass
+correctness but differ by sha256 because the published set was compiled with an older
+`llvm-aie` nightly (xclbin payloads embed toolchain build ids), so only the one shape
+with a surviving build can be identity-checked.
+
+The insts arithmetic was right and is what pointed at the `m` split: `insts =
+16 + 322*tiles` with tiles = M/m, so 10320 B (`qkv`/`o`) means `m=128` and 20624 B
+(`gate_up`/`down`) means `m=64`. Now **confirmed by rebuild**, not inferred from two
+data points.
