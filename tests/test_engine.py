@@ -584,3 +584,56 @@ def test_engine_pool_forwards_compile(monkeypatch):
     server.EnginePool("minilm", "cpu", max_batch=8, window_ms=0.0).get(
         "minilm", "cpu")
     assert seen[0] == {"use_compile": True}
+
+
+def test_no_compile_flag_exists_and_wins_over_the_env_gate(monkeypatch):
+    """--no-compile must be parseable AND must beat XDNA_TORCH_COMPILE.
+
+    A deployment that pins the env var globally has no way to measure the eager
+    path, or to bisect a regression where CUDA-graph replay is the suspect, unless
+    the explicit False survives the env gate. BooleanOptionalAction is what
+    declares both spellings in one action, so this asserts the spelling AND the
+    precedence rather than trusting argparse defaults.
+    """
+    p = cli.build_parser()
+    subparsers = next(a for a in p._actions
+                      if getattr(a, "choices", None) and "embed" in (a.choices or {}))
+    monkeypatch.setenv("XDNA_TORCH_COMPILE", "1")
+    for name in ("embed", "server", "bench"):
+        flags = subparsers.choices[name]._actions
+        assert _flag(flags) is not None, name
+        opts = {o for a in flags for o in a.option_strings}
+        assert "--no-compile" in opts, f"{name} lacks --no-compile"
+        assert p.parse_args([name, "--no-compile"]).use_compile is False, name
+        # explicit False + env gate set -> the flag decides
+        assert cli._compile_mode(p.parse_args([name, "--no-compile"])) is False, name
+        assert cli._compile_mode(p.parse_args([name])) is True, f"{name} env gate"
+        assert cli._compile_mode(p.parse_args([name, "--compile"])) is True, name
+
+
+def test_models_endpoint_reports_compiled_mode(monkeypatch):
+    """/v1/models must say which forward the server runs.
+
+    A caller comparing two servers sees 2.7 ms vs 0.65 ms and cannot tell whether
+    the difference is the mode, the batch or the machine unless the payload says.
+    Asserted for all three tri-state inputs, because the pool collapses None ->
+    eager and a payload that read the raw flag instead of pool.use_compile would
+    report None.
+    """
+    monkeypatch.setattr(server, "make_backend", make_backend_fake())
+    monkeypatch.setattr(server, "npu_available", lambda: False)
+    monkeypatch.setattr(server, "gpu_available", lambda: True)
+    for uc, expect in ((True, True), (False, False), (None, False)):
+        pool = server.EnginePool("minilm", "cpu", max_batch=8, window_ms=0.0,
+                                 use_compile=uc)
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                         server.make_handler(pool, 4096, 1024))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+        conn.request("GET", "/v1/models")
+        out = json.loads(conn.getresponse().read())
+        conn.close()
+        httpd.shutdown()
+        httpd.server_close()
+        pool.stop_all()
+        assert all(m["compiled"] is expect for m in out["data"]), (uc, expect, out["data"][0])

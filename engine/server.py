@@ -266,6 +266,10 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                 return _send(self, 200, snap)
             if path == "/v1/models":
                 gpu_ok = gpu_available()
+                # the compiled/eager choice is a property of how this server was
+                # started; report it per model so a caller comparing two servers
+                # can tell 2.7 ms from 0.65 ms apart from the mode.
+                compiled = pool.use_compile
                 data = []
                 for s in REGISTRY.values():
                     data.append({
@@ -276,6 +280,12 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                         # per-shape kernels, so this is a machine property
                         # rather than a model one.
                         "gpu": gpu_ok,
+                        # `compiled` is the mode this server was started in (--compile
+                        # / --no-compile / XDNA_TORCH_COMPILE). It only changes the
+                        # forward on the gpu/cpu paths: the NPU backend is hand-
+                        # dispatched kernels with nothing for Inductor to capture,
+                        # so on an npu-only box this field is informational only.
+                        "compiled": bool(compiled),
                         "dim": s.dim, "pooling": s.pooling,
                     })
                 return _send(self, 200, {"object": "list", "data": data})
