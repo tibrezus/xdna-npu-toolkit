@@ -15,34 +15,78 @@ remembering. Read the "corrected" paragraphs as part of the result.
 
 ## 1. Vector ops (not just GEMM) run on XDNA1
 
-The vendored tree's `aie_kernels/aie2/` and `programming_examples/ml/` contain
-kernels whose declared target is `NPU1()`, i.e. this device. We compiled and
-**ran** the example design for each on the real NPU:
+**This section was wrong and is corrected below.** The original claim came from
+running each example's `.py`, which only *resolves MLIR* — it never compiles the
+kernel object, never produces an xclbin and never touches the device. Compiling
+the kernels for AIE2 (`make devicename=npu build/<kernel>.o`) gives a different
+answer.
 
-| op | source | on XDNA1 |
-|---|---|---|
-| rmsnorm | `ml/rmsnorm/` (`NPU1()`) | compiles and runs |
-| layernorm | `ml/layernorm/` (`NPU1()`) | compiles and runs |
-| rope | `ml/rope/` (`NPU1()`) | compiles and runs |
-| swiglu | `ml/swiglu/` + `aie2/swiglu.cc` | compiles and runs |
-| gelu | `ml/gelu/` + `aie2/gelu.cc` | compiles and runs |
-| silu | `ml/silu/` + `aie2/silu.cc` | compiles and runs |
-| softmax | `ml/softmax/` + `aie2/bf16_softmax.cc` | compiles and runs |
+The vendored tree's `programming_examples/ml/` ships these, all declaring `NPU1()`
+or building with AIE2 flags:
 
-**This corrects an earlier belief recorded here**: that only `mm/conv2d/eltwise`
-exist on XDNA1 and that transformer norms and activations needed AMD's licensed
-Early Access tooling to obtain. They do not. `rmsnorm`, `layernorm`, `rope`
-kernels and example designs are in the open tree, declare `NPU1()`, and execute
-on this hardware.
+| op | source | AIE2 kernel object | end-to-end xclbin | numerical check |
+|---|---|---|---|---|
+| rope | `ml/rope/` (`aie2p/rope.cc`) | compiles | **built, ran on device** | **cos = 0.99999022** ✓ |
+| silu | `ml/silu/` (`aie2/lut_based_ops`) | compiles | **built, ran on device** | **cos = 0.99999666** ✓ |
+| gelu | `ml/gelu/` (`aie2/lut_based_ops`) | compiles | not run | — |
+| softmax | `ml/softmax/` (`aie2/softmax.cc`) | compiles | not run | — |
+| swiglu | `ml/swiglu/` (`aie2/lut_based_ops`) | compiles | not run | — |
+| layernorm | `ml/layernorm/` (`aie2p/layer_norm.cc`) | object compiles | **link fails**: `ld.lld: error: undefined symbol: sqrtf` | — |
+| rmsnorm | `ml/rmsnorm/` (`aie2p/rms_norm.cc`) | **does not compile for AIE2**: `aie::accum<__acc32,16>::operator=` has no matching overload | — | — |
 
-**Important scope limit on that result.** Those upstream examples compile their
-design and run the kernel; they do not numerically validate the output. `rmsnorm.py`
-/ `rope.py` / `swiglu.py` contain no comparison against a reference — the
-`print()` returns runtime/trace info, not a cosine. So what is established is
-availability (the lowering succeeds, the kernel executes on the device), **not**
-that their numerical result matches a torch reference. Any use of one of these
-in our forward path needs its own numerical verification, at our shapes, before
-it can replace the software implementation.
+So on XDNA1: **rope and silu are genuinely available, correct, and verified
+end-to-end**; gelu/softmax/swiglu have AIE2 kernel objects that compile but were
+not driven end-to-end here; **layernorm and rmsnorm are not available as-shipped
+for AIE2** — and rmsnorm is the one Qwen actually needs most (113 calls/forward).
+
+**Why upstream's own tests cannot answer the Qwen question.** Each example ships
+a `test.cpp` with a real per-element verifier (`verify_rmsnorm_kernel`, errors
+counted), which is stronger than anything written here — but those verifiers
+*hardcode their constants*: `constexpr float gamma = 1.0f`, `beta = 0.0f`,
+`theta = 10000.0f`, and the kernel signatures take no weight tensor
+(`rms_norm(input, output, cols)`, `layer_norm(input, output, cols)`). Qwen's
+norm weights are affine (measured: `layers.0.post_attention_layernorm.weight`
+spans −1.49…1.07, 56 norm tensors total), so a gamma=1 kernel is not the
+operation Qwen performs, regardless of whether it compiles.
+
+**Layout mismatch for rope — measured, not assumed.** `aie2p/rope.cc` rotates
+**even/odd interleaved pairs** from a cos/sin LUT. `serve/qwen_forward.py:apply_rope`
+rotates **half-split** (`x1=x[..., :hd/2]`, `x2=x[..., hd/2:]`). Running the
+kernel against each reference at `dim=128`:
+
+| reference | cos |
+|---|---|
+| kernel's own interleaved formula (θ=1e6) | 0.99999022 |
+| Qwen's half-split layout | **0.579** |
+
+Adoption therefore requires a permutation (or building an LUT in the kernel's
+pair layout *and* permuting q/k on the way in) — a real cost, not a drop-in.
+
+## 1b. The C++ verifiers are also unbuildable in this container
+
+`make run` for these examples fails here:
+
+* `programming_examples/mlir_aie_init.cmake` pins `CMAKE_C_COMPILER gcc-13` /
+  `g++-13`; the image ships gcc 16.2.1 with no `gcc-13` on PATH.
+* After symlinking `gcc-13`→gcc, CMake then aborts because XRT's exported target
+  references `/usr/lib/libxilinxopencl.a`, which the image does not ship.
+
+Workaround used: generate MLIR directly and call `aiecc` for the xclbin, then
+drive it from pyxrt with the group-id convention from `runtime_lib/test_lib/xrt_test_wrapper.h`
+(`group 1` = instructions, `3` = in1, `4` = in2, `7` = output; 5/6 scratch). Sizes must be
+computed from the design's element counts — `pyxrt.bo.size` returns the requested
+size, not the design's, so it cannot be used to discover buffers.
+
+Two Makefile traps hit while doing this:
+
+* `programming_examples/ml/*/Makefile` writes `-t ${trace_size}>$@` with no space,
+  so with the default `trace_size=65536` the shell parses `65536>build/aie.mlir`
+  as a file-descriptor redirect: `Bad file descriptor`. Pass `-t 0` or generate
+  MLIR directly.
+* rmsnorm/layernorm/rope hardcode `VPATH := aie_kernels/aie2p` (no per-device
+  switch), while gelu/silu/swiglu/softmax switch VPATH on `devicename` and pick
+  the AIE2 runtime. That is why the first group fails for AIE2 and the second does
+  not.
 
 ## 2. GEMM dtype matrix — all seven combos lower; the cost is int32 *output*
 
@@ -121,25 +165,48 @@ The same toolchain rejects fusions expressed on top of vector ops:
 | `aie.mm` fused with `aie.max` (ReLU) | **4203** |
 
 `4203` is the "no available kernel" code. Read this as: **the lowering gate
-does not accept a GEMM fused with an eltwise op**, while it does accept the
-eltwise ops alone and the GEMM alone. It is not evidence that GEMM+eltwise
-fusion is impossible on hardware, and the probe used an untested hand-written
-harness — if anyone needs this answer for design work, the follow-up should be
-run against upstream `Kernel`/`ObjectFifo` idioms, where a working fused GEMM
-would be an existence proof.
+does not accept a GEMM fused with an eltwise op expressed in the dialect**, while
+it does accept the eltwise ops alone and the GEMM alone.
+
+**That open question is now answered, and the answer is "yes, by a different
+route"** — `programming_examples/ml/conv2d_fused_relu` is an existence proof.
+It ships `VPATH := aie_kernels/aie2` (the AIE2 path, our device), its kernel object
+`build/conv2dk1.o` compiles with `PEANOWRAP2_FLAGS`, and `build/final.xclbin`
+(11145 bytes) builds for AIE2 here. Inside `aie_kernels/aie2/conv2dk1.cc` the
+convolution and ReLU live in **one kernel body** — `acc.mac(in_a, in_b)`
+accumulation with vector ops around it — written in C++, not requested as
+`aie.mm()` + `aie.max()` in the IRON dialect. So the supported fusion route is
+hand-written kernel source; the dialect-level fusion is what the toolchain
+refuses. Caveat kept honest: this round confirmed that design *builds* for AIE2;
+its numerical `test.py` run failed in this container on an API detail
+(`'NoneType' object has no attribute 'load'`), so fusion-correctness is argued
+from the kernel source plus the upstream example's own test intent, not re-measured
+here.
 
 ## 4. Consequences for our forward path
 
-* **Software `rmsnorm` / RoPE are software for a reason we did not know.**
-  Native kernels exist and run; they are unverified against our weights. If
-  attention to the non-GEMM cost ever matters, the path is to verify and adopt
-  those kernels, not to wait for AMD tooling.
-* **The `+ffn1` fused FFN design is not the only fusion on the table**, and
-  `swiglu`/`silu`/`gelu` fused kernels are available to express the activation
-  inside a design rather than in torch.
-* **GEMM + eltwise remains the real open question** — that is where the
-  attention masking and final norm fusion would live, and it is where the
-  toolchain says no.
+* **RoPE can come off the host; RMSNorm cannot (as shipped).** Rope is verified
+   correct on this device and costs 456 ms/forward in torch — but it needs a
+   half-split→interleaved permutation first (cos=0.579 without one), and the
+   permutation has to be paid on the 28×2 q/k tensors, which is the same order
+   as the win. RMSNorm — the bigger item at 750 ms — has **no AIE2-buildable
+   kernel at all**, and the `gamma=1` design is not Qwen's affine operation
+   anyway. Adopting it means *writing* an AIE2 kernel (or folding the weight
+   into the GEMM), not adopting an upstream one.
+* **Activations are already off the critical path.** `silu` measures cos=0.99999666
+   and is verified, but it is only 53 ms of 5084 ms (1.0 %) — a native version
+   cannot win more than that. Same for `gelu`/`softmax` (softmax 25 ms). Do not
+   chase these for perf; the cost split in section 6 is the arbiter.
+* **GEMM + eltwise as a *lowering* still fails** (4203), but the fusion question
+   was framed too narrowly. `programming_examples/ml/conv2d_fused_relu` is an
+   open, AIE2 (`VPATH := aie_kernels/aie2`) example that gets ReLU in the same
+   kernel body as the convolution — done in the kernel's **C++ source** with
+   `acc.mac(...)` accumulation and `aie::max`/vector ops around it, *not* as
+   `aie.mm()` fused with `aie.max()` in the dialect. So the toolchain refuses
+   the *dialect-level* fusion while the *hand-written kernel* route is the
+   supported one. That is the path a fused attention (mask + softmax + V-mix)
+   would have to take, and it is a bigger engineering commitment than picking a
+   kernel off a shelf.
 
 ## Reproduction
 
