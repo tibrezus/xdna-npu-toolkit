@@ -1,19 +1,19 @@
 """profile_qwen.py — where does Qwen3-0.6B NPU forward spend time?
-
 112 GEMMs (28 layers x 4) + heavy CPU glue (RoPE, rmsnorm, float32 attention).
 Hypothesis: the CPU glue (float32 attention over 28 layers) dominates, not GEMMs.
 """
 import sys
+import os
 import time
-sys.path.insert(0, "/tmp/xdna-npu-toolkit/serve"); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
+sys.path.insert(0, os.path.dirname(__file__))
+
 import numpy as np
-from glob import glob
 from transformers import AutoTokenizer
-from qwen_forward import load_model, forward, load_weights
+from qwen_forward import load_model, forward, load_weights, find_weights
 from qwen_backend import QwenBf16Backend
 
 M = "Qwen/Qwen3-Embedding-0.6B"
-SPATH = glob("/home/tib/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/*/model.safetensors")[0]
+SPATH = find_weights()
 tok = AutoTokenizer.from_pretrained(M)
 S, B = 64, 64
 texts = ["dogs and cats play in the park"] * B

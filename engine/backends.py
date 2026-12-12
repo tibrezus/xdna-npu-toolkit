@@ -20,7 +20,6 @@ import os
 import sys
 import threading
 import time
-from glob import glob
 from typing import Protocol
 
 import numpy as np
@@ -340,19 +339,13 @@ class _QwenAdapter:
     def _find_safetensors(self):
         if self._spath:
             return self._spath
-        env = os.environ.get("QWEN_WEIGHTS")
-        if env and os.path.exists(env):
-            self._spath = env
-            return env
-        hits = glob(os.path.expanduser(
-            "~/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/"
-            "snapshots/*/model.safetensors"))
-        if hits:
-            self._spath = hits[0]
-            return self._spath
-        raise RuntimeError(
-            "Qwen3-Embedding-0.6B weights not found. Set QWEN_WEIGHTS=<model.safetensors> "
-            "or `huggingface-cli download Qwen/Qwen3-Embedding-0.6B`.")
+        # single resolver, shared with the helper scripts: QWEN_WEIGHTS ->
+        # XDNA_HOME/weights/qwen3-0.6b -> HF cache (HF_HOME-aware). The inline
+        # glob of ~/.cache/... ignored both XDNA_HOME and HF_HOME, so the weights
+        # were "not found" whenever either was relocated.
+        from qwen_forward import find_weights
+        self._spath = find_weights()
+        return self._spath
 
     def load(self):
         if self._model is not None:

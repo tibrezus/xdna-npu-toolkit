@@ -6,16 +6,15 @@ import sys
 import os
 import time
 import json
-sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, "/home/tib/projects/xdna-iron/designs")
+sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np
 import torch
-from glob import glob
 from transformers import AutoTokenizer, AutoModel
 from torch.nn import functional as F
-from qwen_forward import load_model, forward, load_weights
+from qwen_forward import load_model, forward, load_weights, find_weights
 
 M = "Qwen/Qwen3-Embedding-0.6B"
-SPATH = glob("/home/tib/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/*/model.safetensors")[0]
+SPATH = find_weights()
 tok = AutoTokenizer.from_pretrained(M)
 S, B = 64, 64
 mode = sys.argv[1] if len(sys.argv) > 1 else "npu"

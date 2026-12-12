@@ -661,3 +661,43 @@ def test_compile_flag_declares_only_the_positive_option():
         # exactly one action carries the dest: two spellings hand-written means two
         assert len([a for a in subparsers.choices[name]._actions
                     if a.dest == "use_compile"]) == 1, name
+
+
+# ─── qwen weights resolution (#70) ───────────────────────────────────────────
+# serve/ is on sys.path for the engine; import the module that holds the resolver
+# directly so the test does not need a device stack.
+def test_qwen_weights_resolver_precedence(tmp_path, monkeypatch):
+    """QWEN_WEIGHTS -> XDNA_HOME/weights/qwen3-0.6b -> HF cache (HF_HOME-aware).
+
+    Three call sites used a hardcoded ~/.cache/huggingface glob, so the weights
+    read as "not found" whenever XDNA_HOME or HF_HOME was relocated -- which is
+    exactly what containers/npu-stack does. The resolver must honour both.
+    """
+    import qwen_forward as qf
+
+    def touch(rel):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+        return str(p)
+
+    env_file = touch("env/model.safetensors")
+    local_file = touch("xdna/weights/qwen3-0.6b/model.safetensors")
+    cache_file = touch("hf/hub/models--Qwen--Qwen3-Embedding-0.6B/"
+                       "snapshots/abc123/model.safetensors")
+
+    monkeypatch.setenv("QWEN_WEIGHTS", env_file)
+    monkeypatch.setenv("XDNA_HOME", str(tmp_path / "xdna"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    assert qf.find_weights() == env_file, "explicit env must win"
+
+    monkeypatch.delenv("QWEN_WEIGHTS")
+    assert qf.find_weights() == local_file, "XDNA_HOME tree is next"
+
+    monkeypatch.setenv("XDNA_HOME", str(tmp_path / "missing"))
+    assert qf.find_weights() == cache_file, "falls through to HF_HOME cache"
+
+    monkeypatch.setenv("XDNA_HOME", str(tmp_path / "missing"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty"))
+    with pytest.raises(RuntimeError, match="not found"):
+        qf.find_weights()
