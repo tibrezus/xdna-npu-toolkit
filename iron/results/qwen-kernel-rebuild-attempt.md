@@ -113,3 +113,56 @@ The insts arithmetic was right and is what pointed at the `m` split: `insts =
 16 + 322*tiles` with tiles = M/m, so 10320 B (`qkv`/`o`) means `m=128` and 20624 B
 (`gate_up`/`down`) means `m=64`. Now **confirmed by rebuild**, not inferred from two
 data points.
+
+## End-to-end Qwen run — first time this path was exercised (was previously unmeasured)
+
+Weights resolved from the HF cache (1,191,586,416 bytes, sha256
+`0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`), config matching
+the fused plan exactly (28 layers, hidden 1024, q 16 heads x 128 + kv 8 x 128 =
+4096, gate 3072 + up 3072 = 6144, down 3072 -> 1024). Earlier notes here said
+"Qwen weights absent, path not exercised" — that was true of the weights *dir*, not
+of the cache, and the path now runs.
+
+Throughput (batch 64, bf16): cpu 45.8 ms/text, gpu 24.2, npu 969 ms/text at 8 texts
+(cold, includes first-call kernel context setup; not a steady-state number).
+
+**`Qwen3 cos 0.80` is accumulation, now measured rather than assumed.** Same 8
+texts, NPU kernels vs an fp32 matmul reference through identical numpy/torch glue,
+batch padded to the compiled M=4096, residual hidden state compared at increasing
+depth:
+
+```
+ layers kept   mean cos(h_npu, h_fp32ref)
+     1         0.99378
+     2         0.98944
+     4         0.97844
+     8         0.96035
+    14         0.92430
+    28         0.79616   (min over texts 0.73164)
+```
+
+Smooth monotone decay, no cliff at any layer: bf16 error compounding through 28
+residual additions. Retrieval quality survives it — cross-backend top-1 is **8/8 in
+both directions**, and the NPU's cross-text similarity (mean 0.42, max 0.61) stays
+clearly below self-similarity (1.0). The drift moves the scale, not the ordering.
+
+**Rebuilt kernels are interchangeable with the published set** (issue #28 caveat,
+withdrawn). Interleaved head-to-head, one kernel per round, same device state,
+best-of-6, same M=4096:
+
+```
+kernel                  best ms    GOP/s
+published               94.7       362.6
+rebuilt m=128 (recipe)  93.5       367.4     <- within noise
+rebuilt m=64             98.9       347.3
+```
+
+and swapping ONLY the rebuilt `qkv` into the 28-layer forward (published `o`/
+`gate_up`/`down`, via `XDNA_QWEN_ROOT`) produced **bit-identical** embeddings to the
+published-qkv run -- twice: the two mix runs clocked 9515 ms and 7776 ms for the
+*same* configuration, a 22% spread that is pure session drift. The earlier
+"rebuilt qkv is 3.5x slower" (106.5 vs 46.1 ms) was
+**cross-run comparison error**: NPU wall time drifts tens of percent between sessions,
+which is also why the two identical mix runs above came in at 9515 ms and 7776 ms.
+Rule for this file and every measurement in it: never compare NPU timings across
+runs; interleave, or don't compare.
