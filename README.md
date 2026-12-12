@@ -149,7 +149,14 @@ xdna-embed embed -m minilm -b npu "a dog runs"
 xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
 xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings
 xdna-embed bench -m minilm -b all
+xdna-embed bench -m minilm -b gpu --compile       # fused CUDA-graph forward (0.65 vs 1.04 ms/text at b64)
+xdna-embed bench -m minilm -b gpu --no-compile    # pin eager even if XDNA_TORCH_COMPILE is set globally
 ```
+
+`--compile` / `--no-compile` (on `embed`, `server`, `bench`) select the accelerator's
+fused `torch.compile` forward: ~1.6x at batch >= 8, at a one-off 8.1 s cold compile, so
+it is opt-in and `--no-compile` overrides a global `XDNA_TORCH_COMPILE=1`. `GET /v1/models`
+reports the mode it is running in. See [engine/README.md](engine/README.md).
 
 Backends: `npu` (registered models with compiled bf16 GEMM kernels — the
 bert384 family and qwen3-0.6b), `cpu` (torch CPU bf16, **any** HuggingFace

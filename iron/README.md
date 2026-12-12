@@ -90,7 +90,17 @@ python3 designs/npu_server.py             # batched server: route + 34.7x batche
 python3 designs/bench_1col_vs_4col.py     # 1-col vs 4-col scaling (264 GOPS)
 python3 designs/run_gemm.py builds        # single-core GEMM verify
 python3 designs/run_gemv.py               # batch=1 GEMV (the round-trip demo)
+bash designs/build_qwen_gemms.sh          # rebuild the Qwen3 GEMMs (see the note below)
 ```
+
+`build_qwen_gemms.sh` is the recovered invocation for the published Qwen3-Embedding
+kernels: design `whole_array`, `use_iron=1`, `n_aie_cols=4`, `m/k/n` = 128x64x32
+(`qkv`/`o`) and 64x64x32 (`gate_up`/`down`). `n_aie_cols` is the parameter that
+makes lowering succeed — the `dma_bd` gate is on column tiles *per AIE column*
+(`N/n/n_aie_cols <= 64`), so the `single_core` design (no such variable: one column)
+cannot build the wide shapes at all. Details in
+[`results/qwen-kernel-rebuild-attempt.md`](results/qwen-kernel-rebuild-attempt.md)
+and [`results/accelerator-dtypes.md`](results/accelerator-dtypes.md).
 
 ## Roadmap to full-model serving (tracked in issue #8)
 
