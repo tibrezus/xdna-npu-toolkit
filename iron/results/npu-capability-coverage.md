@@ -7,8 +7,11 @@ vendored upstream tree `~/source/NPU/iron/mlir-aie/v132`.
 The point of this file: the repo ships GEMM-only kernels, but the toolchain's
 capability surface is wider than that. Where a fusion would pay off, the
 primitive already exists. Where it does not exist, we know we have to write
-software. Both facts need to be checked, not assumed — and both were wrong in
-this repo before this measurement.
+software. Both facts need to be checked, not assumed.
+
+This file has corrected itself more than once; the corrections are left visible
+rather than silently rewritten, because each one is a measurement trap worth
+remembering. Read the "corrected" paragraphs as part of the result.
 
 ## 1. Vector ops (not just GEMM) run on XDNA1
 
@@ -41,47 +44,67 @@ that their numerical result matches a torch reference. Any use of one of these
 in our forward path needs its own numerical verification, at our shapes, before
 it can replace the software implementation.
 
-## 2. GEMM dtype matrix — what actually lowers, and where the boundary is
+## 2. GEMM dtype matrix — all seven combos lower; the cost is int32 *output*
 
-`aie_kernels/aie2/mm.cc` guards its body with `#ifdef`s that advertise seven
-input/output combinations. **Five of them lower and run** at the shape the engine
-uses; `i16 → bf16` does not lower at the tiles tested at any N. (`i16 → i16`
-at wide N was never measured here — `accelerator-dtypes.md` records it as
-"wide: not measured".) Measured at one shape in one run
-(`whole_array`, `use_iron=1`, **M=4096 K=1024 N=4096**, tiles **64x64x32**,
-`n_aie_cols=4`, `make clean` before each dtype so no stale object relinks):
+`aie_kernels/aie2/mm.cc` guards its body with `#ifdef`s naming exactly seven
+input/output combinations — `i8→i8`, `i8→i16`, `i8→i32`, `i16→i16`, `i16→i32`,
+`bf16→bf16`, `bf16→f32`. (There is **no** `i16→bf16`; the build system emits
+`-D${dtype_in}_${dtype_out}_ONLY`, and the iron wrapper rejects that pair with an
+`AssertionError` before the compiler is even reached.) **All seven compile** at
+M=4096 K=1024 N=4096, tiles 64x64x32, `n_aie_cols=4`.
 
-| dtype_in → dtype_out | build | time | GOP/s |
-|---|---|---|---|
-| bf16 → bf16 | yes | **59.6 ms** | **576.2** |
-| i8 → i16 | yes | 66.6 ms | 516.0 |
-| bf16 → f32 | yes | 89.8 ms | 382.6 |
-| i8 → i32 | yes | 95.6 ms | 359.5 |
-| i16 → i32 | yes | 97.9 ms | 351.1 |
+Throughput, measured **interleaved inside one run** (15 rounds, all six kernels
+warmed up first, minimum per combo — so drift cannot favour one dtype over
+another):
 
-**bf16 remains the right dtype for this workload** — it is the fastest of the
-five, by 10 % over i8→i16 and more over the rest. Quantising to the integer
-engines does not buy throughput here; that matches the earlier AIE2 MMUL
-hypothesis test, which also came back negative.
+| dtype_in → dtype_out | ms | GOP/s |
+|---|---|---|
+| i16 → i16 | **58.2** | **590.7** |
+| bf16 → bf16 | 58.6 | 586.3 |
+| i8 → i16 | 58.7 | 585.3 |
+| bf16 → f32 | 94.9 | 362.2 |
+| i8 → i32 | 101.0 | 340.3 |
+| i16 → i32 | 106.1 | 323.9 |
 
-**This corrects an earlier claim in this repo**, which stated `i16→i32` and
-`i8→i32` "do not lower at all" for wide N. They do lower: at N=4096, tiles
-64x64x32, they compile and run at full speed. The boundary is **joint** in
-(N, tile, dtype_in, dtype_out) — it is neither a dtype limit nor an N limit
-on its own. Holding `dtype_in=i16` and tiles 64x64x32 fixed and sweeping N
-and `dtype_out` (M=4096 K=1024):
+`i8 → i8` is **not in the table**: in that run its xclbin compiled but the 7th
+concurrent hw-context failed to create (`DRM_IOCTL_AMDXDNA_CREATE_HWCTX`). A
+later single-context run reported 34.3 ms / 1003 GOP/s, which is **not comparable**
+to the rows above (separate run) and is treated as suspect: an i8×i8 tile that
+overflows 32-bit accumulation computes fewer real multiplications, and that combo
+was never checked numerically.
+
+Readings:
+
+- **The three narrow-output combos are within 1 % of each other** — i16→i16, bf16→bf16 and i8→i16 are indistinguishable at this shape.
+- **int32 output costs ~1.8×.** That is the dtype effect that actually matters here, and it is about the *output* type, not the input being quantised.
+- **bf16 stays the dtype of choice** for a different reason than previously
+  recorded: it ties the integer combos on speed (58.6 vs 58.2 ms, i16→i16 nominally
+  fastest but inside noise) while carrying ~8 bits of mantissa instead of 15
+  integer bits with no headroom — and i32 output, the usual way to recover
+  accumulation headroom, is the expensive path.
+
+**Two claims in this file were wrong and are corrected here.** (a) "bf16 is
+the fastest of the five, by 10 % over i8→i16" — that came from **separate runs
+per dtype**, and NPU timings drift by tens of percent between runs. Interleaved,
+bf16 and i8→i16 are equal. (b) "`i16 → bf16` does not lower at the tiles tested
+at any N" — that sweep requested a combination `mm.cc` never advertised, so the
+failures were an unsupported-macro artifact, not a hardware finding. Same
+methodology trap as before, one step worse: the probe asked a question the
+harness could not answer.
+
+The N-sweep below (tiles 64x64x32, `dtype_in=i16`, M=4096 K=1024) still shows
+where the boundary is:
 
 | dtype_in | dtype_out | N=2048 | N=3072 | N=4096 | N=6144 | N=8192 |
 |---|---|---|---|---|---|---|
 | i16 | i32 | OK | OK | **OK** | fail | fail |
-| i16 | bf16 | fail | fail | fail | fail | fail |
 
-and at N=6144 with 64x64x32, `i16→i32` fails while `bf16→bf16` (measured
-separately in the earlier sweep, 139.5 ms) succeeds — so dtype does matter at
-that point too. Two corollaries: `i16 → bf16`, which `mm.cc` advertises, does
-not lower at these tiles at **any** N; and a probe that changes dtype and
-geometry together will blame the wrong variable. `iron/results/accelerator-dtypes.md`
-is corrected to state the boundary rather than the dtype.
+`i16→i32` lowers up to N=4096 and fails at N≥6144, while `bf16→bf16` at N=6144
+lowers (measured in the earlier sweep: 139.5 ms). So the boundary is **joint**
+in (N, tile, dtype_in, dtype_out) — neither a dtype limit nor an N limit on its
+own, and a probe that changes dtype and geometry together blames the wrong
+variable. `iron/results/accelerator-dtypes.md` is corrected to state the
+boundary rather than the dtype.
 
 ## 3. What is NOT available (as tested)
 
@@ -131,11 +154,19 @@ python swiglu/swiglu.py -d npu -l 4096 -co 4
 python gelu/gelu.py -d npu -l 4096 -co 4 -ch 1    # -ch must be 1 or 2
 ```
 
-Dtype matrix: `make use_iron=1 dtype_in=<bf16|i16|i8> dtype_out=<bf16|i32|f32>
+Dtype matrix: `make use_iron=1 dtype_in=<bf16|i16|i8> dtype_out=<bf16|i32|f32|i8>
 M=4096 K=1024 N=4096 m=64 k=64 n=32 n_aie_cols=4 build/final_4096x1024x4096_64x64x32_4c.xclbin`
 — preceded by `make clean`, because the kernel object is named only
 `mm_<m>x<k>x<n>.o` with no dtype in it, so a stale object relinks silently
-under a new dtype.
+under a new dtype. Only the seven combos `mm.cc` declares are valid; an
+unsupported pair fails with an iron `AssertionError`, not a lowering error.
+
+The tree must be staged so the Makefile's relative kernel path resolves: it
+looks up **four** levels from the design dir
+(`programming_examples/basic/matrix_multiplication/whole_array` → `../../../../aie_kernels`),
+so a working layout is `<root>/aie_kernels` next to `<root>/programming_examples`. A
+tree copied to the wrong depth fails with `No rule to make target '.../mm.cc'`, which
+looks like a capability failure but is not.
 
 ## 5. hw_context capacity — the "4" in this repo's docs is wrong
 
@@ -152,3 +183,11 @@ time takes 103.8 ms — no overlap. So the constraint on our design is not
 context count, it is that kernels do not run concurrently on the columns.
 The forward-path reason to share one context is overhead and memory, not a
 capacity ceiling. Correct the wording wherever it appears.
+
+One limit that *did* show up, in case it matters: a bench run holding **seven**
+compiled xclbins loaded at once failed at the 7th with
+`DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed` — while 24 distinct xclbins
+registered fine in the capacity probe. The difference is unexplored (device
+memory for the loaded kernels vs. context count). If a design needs many
+kernels resident at once, treat "it registered in a probe" as weaker evidence
+than "it ran".

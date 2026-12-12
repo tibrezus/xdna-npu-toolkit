@@ -29,14 +29,25 @@ Readings:
 - **`i16 -> i32` and `i8 -> i32` do not lower at N=6144 with 64x64x32 tiles**
   (`Error: NPU lowering pipeline failed`) — but they are *not* unavailable
   outright. Corrected by re-measurement at the same tiles with N=4096: both
-  build and run (`i16 -> i32` 97.9 ms / 351.1 GOP/s, `i8 -> i32` 95.6 ms /
-  359.5 GOP/s). So "int32 output is the thing that breaks" is too strong:
+  build and run. So "int32 output is the thing that breaks" is too strong:
   the lowering boundary is **joint** in (N, tile, dtype_in, dtype_out). At
   N=6144/64x64x32 `bf16 -> bf16` lowers while `i16 -> i32` does not; at N=4096
-  with the same tiles both lower. See `npu-capability-coverage.md` for the
-  full sweep — including `i16 -> bf16`, which `mm.cc` advertises but which
-  does **not** lower at 64x64x32 at any N tested (2048...8192).
-- Practical read unchanged: bf16 is what to run. No dtype change is proposed.
+  with the same tiles both lower.
+- Throughput for those combos, **from one interleaved run** (see
+  `npu-capability-coverage.md` for method): `i16 -> i32` 106.1 ms / 323.9 GOP/s,
+  `i8 -> i32` 101.0 ms / 340.3 GOP/s, against `i16 -> i16` 58.2 / 590.7 and
+  `bf16 -> bf16` 58.6 / 586.3. The numbers earlier in this file (97.9 / 95.6 ms)
+  came from **separate per-dtype runs** and are kept only as a lower-bound sense;
+  they are not comparable to each other. The comparable result is: **int32
+  output costs ~1.8x**, while bf16 / i16->i16 / i8->i16 are within 1% of each
+  other.
+- Earlier text here also claimed `i16 -> bf16` "does not lower at any N". **Wrong
+  and retracted**: `mm.cc` never advertises that pair (its seven are i8->{i8,i16,i32},
+  i16->{i16,i32}, bf16->{bf16,f32}), so the probe asked the harness an unsupported
+  question and it answered with an `AssertionError`. Not a hardware finding.
+- Practical read unchanged: bf16 is what to run. No dtype change is proposed —
+  bf16 ties the integer combos on speed while keeping ~8 bits of mantissa, and
+  the headroom-recovering i32 output is the expensive path.
 
 Methodology trap that produced an earlier bad table (recorded so it is not
 repeated): the mlir-aie `Makefile` names the kernel object **`mm_<m>x<k>x<n>.o`
