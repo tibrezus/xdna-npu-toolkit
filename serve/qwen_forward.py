@@ -12,10 +12,42 @@ Fused GEMM plan (4 distinct shapes, fits amdxdna 4-context limit):
 backend: callable (A_bf16[M,K], WT_bf16[K,N]) -> bf16 [M,N]  (NPU)
 """
 from __future__ import annotations
+import os
+from glob import glob
 import numpy as np
 import torch
 from ml_dtypes import bfloat16
 from safetensors import safe_open
+
+HF_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+
+
+def find_weights() -> str:
+    """Path to model.safetensors for the Qwen adapter, no hardcoded home.
+
+    Precedence mirrors engine/backends.py::_resolve_weights for bert384 models:
+    QWEN_WEIGHTS -> XDNA_HOME/weights/qwen3-0.6b -> the HF cache (HF_HOME-aware).
+    LIVES here, not in qwen_backend: that module imports pyxrt, and bench_qwen.py
+    defers it on purpose so a CPU-mode run works without a device stack.
+    """
+    env = os.environ.get("QWEN_WEIGHTS")
+    if env and os.path.exists(env):
+        return env
+    xdna = os.path.expanduser(os.environ.get("XDNA_HOME", "~/source/NPU"))
+    local = os.path.join(xdna, "weights", "qwen3-0.6b", "model.safetensors")
+    if os.path.exists(local):
+        return local
+    cache = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+    hits = sorted(glob(os.path.join(cache, "hub",
+                                    "models--Qwen--Qwen3-Embedding-0.6B",
+                                    "snapshots", "*", "model.safetensors")))
+    if hits:
+        return hits[0]
+    raise RuntimeError(
+        "Qwen3-Embedding-0.6B weights not found. Set QWEN_WEIGHTS=<path to "
+        "model.safetensors> (or HF_HOME=<cache root>), or download: "
+        f"huggingface-cli download {HF_MODEL}")
+
 
 H = 1024; NL = 28; NQ = 16; NKV = 8; HD = 128; INTER = 3072; EPS = 1e-6; THETA = 1e6
 

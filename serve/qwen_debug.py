@@ -4,18 +4,21 @@ Isolates architecture (RoPE/GQA/SwiGLU/norm) from bf16 plumbing. If this matches
 transformers but bf16 path doesn't -> bf16 issue. If this doesn't match -> arch bug.
 """
 import torch
-from glob import glob
 from transformers import AutoTokenizer, AutoModel
 from safetensors import safe_open
 
+from qwen_forward import find_weights
+
 M = "Qwen/Qwen3-Embedding-0.6B"
-SPATH = glob("/home/tib/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/*/model.safetensors")[0]
+SPATH = find_weights()
 tok = AutoTokenizer.from_pretrained(M)
 ref = AutoModel.from_pretrained(M); ref.eval()
 
 W = {}
-with safe_open(SPATH, framework="numpy") as f:
-    for k in f.keys(): W[k] = torch.from_numpy(f.get_tensor(k)).float()
+# framework="pt": safetensors returns torch tensors directly -- numpy yields
+# ml_dtypes.bfloat16 arrays, and torch.from_numpy cannot convert those.
+with safe_open(SPATH, framework="pt") as f:
+    for k in f.keys(): W[k] = f.get_tensor(k).float()
 
 H=1024; NL=28; NQ=16; NKV=8; HD=128; INTER=3072; EPS=1e-6; THETA=1e6
 
