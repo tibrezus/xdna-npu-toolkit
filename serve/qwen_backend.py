@@ -1,6 +1,6 @@
 """qwen_backend.py — pooled bf16 NPU GEMM backend for Qwen3-Embedding-0.6B.
 
-4 distinct fused GEMM shapes (fits amdxdna 4-context limit):
+4 distinct fused GEMM shapes (one xclbin family, M=4096):
   qkv     : [1024 -> 4096]   (m=128 tile)
   o       : [2048 -> 1024]   (m=128 tile)
   gate_up : [1024 -> 6144]   (compiled at the m=64 tile)

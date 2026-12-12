@@ -19,9 +19,13 @@ import torch
 
 SEQ_LEN = 64
 WDIR = os.environ.get("MINILM_WEIGHTS", "/tmp/voe-inspect/minilm")
-# NPU uses ONE compiled M (4096 = batch 64) — keeps within the amdxdna 4-context
-# limit (4 shape-kernels). Inputs are chunked/padded to batch 64. Small requests
-# (where padding would waste >2x compute) route to torch CPU instead.
+# NPU uses ONE compiled M (4096 = batch 64) — one xclbin family, 4 shape-kernels.
+# (The earlier "amdxdna 4-context limit" rationale was wrong: context count is not
+# the constraint, measured 24+ concurrent hw_contexts; see
+# iron/results/npu-capability-coverage.md. ONE compiled M is kept because padding
+# to M=4096 is what amortises per-dispatch overhead.) Inputs are chunked/padded
+# to batch 64. Small requests (where padding would waste >2x compute) route to
+# torch CPU instead.
 NPU_BATCH = 64
 NPU_MIN_BATCH = 32   # below this, CPU wins (padding waste dominates)
 COMPILED_M = (512, 1024, 2048, 4096, 8192)
@@ -62,7 +66,7 @@ class Embedder:
         return torch.nn.functional.normalize((out*mask).sum(1)/mask.sum(1).clamp(min=1e-9), dim=1).numpy()
 
     def _embed_npu(self, texts):
-        """Always chunk to NPU_BATCH=64 (M=4096). One fixed compiled M = 4 contexts."""
+        """Always chunk to NPU_BATCH=64 (M=4096). One fixed compiled M = 4 shape-kernels."""
         from forward_bf16 import forward_bf16
         npu_model = self._get_npu()
         out = np.zeros((len(texts), 384), np.float32)

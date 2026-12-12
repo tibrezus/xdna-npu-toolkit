@@ -14,8 +14,9 @@
 > https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks
 >
 > What still stands from this page: the NPU-path improvements themselves —
-> 922 GOPS bf16 GEMMs, no quant/dequant tax, cos(npu, fp32-ref) 0.9994, the
-> 4-context driver limit, and the QKV fusion. Only the *comparison* was wrong.
+> 922 GOPS bf16 GEMMs, no quant/dequant tax, cos(npu, fp32-ref) 0.9994, and
+> the QKV fusion. (The "4-context driver limit" listed here has since been
+> measured as false — see the correction below.) Only the *comparison* was wrong.
 
 ## Definitive result (MiniLM-L6-v2, seq=64, 7840HS, bf16 NPU vs **fp32** CPU)
 
@@ -51,15 +52,33 @@ ran the GEMM, then dequantized back to float. bf16 removes ALL of that:
 Q/K/V weights concatenated → one 384→1152 GEMM (24→ dispatches, shared input).
 Bit-identical to separate. This is orthogonal to dtype; works in bf16.
 
-## Critical constraint discovered: 4-context limit
-The `amdxdna` driver allows only **4 simultaneous hw_contexts** (max 2 per xclbin).
-Each compiled (M, shape) kernel needs its own context. Consequences:
-- The serving embedder uses **ONE compiled M (4096, batch 64)** — exactly 4
-  shape-kernels = the limit. Inputs chunk/pad to batch 64. Small batches → CPU.
-- **Resident-weight optimization (O5) is blocked**: per-layer weight baking would
-  need 24 contexts. Documented; the weight copy (~0.03ms) is negligible anyway.
-- **Fusion (O3/O4/O9) is not just a perf win but a NECESSITY**: a fused design is
-  one xclbin = one context, freeing budget for richer pipelines.
+## ~~Critical constraint discovered: 4-context limit~~ — WRONG, corrected
+
+This section claimed the `amdxdna` driver allows only **4 simultaneous
+`hw_context`**s. **It does not.** Measured on this box: 24 distinct xclbins and
+96 `hw_context` objects register and hold simultaneously (`pyxrt.device
+.register_xclbin` + `hw_context`, no failure at either count). See
+`iron/results/npu-capability-coverage.md`.
+
+What is actually true, and measured: amdxdna **serialises kernel execution**.
+The four Qwen GEMMs enqueued together and then waited take 102.6 ms; the same
+four run one at a time take 103.8 ms — no overlap, so extra contexts buy
+concurrency but not parallel speed.
+
+Consequences, restated honestly:
+
+- The serving embedder still uses **ONE compiled M (4096, batch 64)**, but that
+  is a design choice about padding cost and memory, not a driver limit. Small
+  batches go to CPU because the per-dispatch overhead is not paid off at low M.
+- **Resident-weight optimization (O5) is NOT blocked by context count** — per-layer
+  weight baking would need ~24 contexts and 24 is demonstrably available. Whether
+  it is worth doing is a separate question, and the measured answer is still "
+  no": the weight copy is ~0.03 ms, negligible against the GEMM time. The conclusion
+  stands; the reason given for it was false.
+- **Fusion (O3/O4/O9) is a perf win, not a necessity.** It no longer frees a
+  context budget, because there is no budget to free. The case for fusion is
+  dispatch/round-trip overhead and intermediate traffic — which is what the
+  `+ffn1` measurement in `iron/results/fusion-experiment.md` actually tests.
 
 ## Why the NPU wins at batch ≥ 16 **(against an fp32 CPU baseline — superseded)**
 Per-dispatch fixed overhead ~0.5ms. At batch 64 (M=4096) the bf16 GEMMs hit 922

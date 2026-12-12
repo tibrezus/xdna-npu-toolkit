@@ -165,8 +165,11 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
                           compiled: bool = False) -> list[str]:
     """Run one (model, backend) combo in a fresh subprocess for context isolation.
 
-    The amdxdna driver caps at 4 simultaneous hw_contexts, so running multiple
-    NPU backends in one process is unsafe. Each combo gets its own process.
+    One NPU backend per process. Not because of a context-count limit (this
+    box registers 24 xclbins / 96 hw_contexts at once, measured — see
+    `iron/results/npu-capability-coverage.md`) but because a warm NPU process
+    carries compiled-kernel and device state that would contaminate the next
+    combo's measurement. Each combo gets its own process.
     """
     import subprocess
     py = sys.executable

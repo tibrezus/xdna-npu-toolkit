@@ -46,8 +46,8 @@ Registered models with NPU support (compiled bf16 GEMM kernels):
 
 **The three bert384 models share ONE set of compiled GEMM kernels** (identical
 shapes: qkv 384→1152, o 384→384, ffn1 384→1536, ffn2 1536→384) and a
-process-wide singleton backend — so minilm + bge + e5 all run on the NPU using
-only 4 contexts (the amdxdna driver limit). Layer count + pooling are inferred
+process-wide singleton backend — so minilm + bge + e5 all run on the NPU on
+**one** context set. Layer count + pooling are inferred
 from each model's weights. Arbitrary HuggingFace ids also work on CPU.
 
 ## Backends (`-b`)
@@ -65,13 +65,16 @@ needs **no** per-shape compiled kernels, so unlike `npu` it runs any model.
 `auto` considers `cpu` always, plus `gpu` when `torch.cuda.is_available()` and
 `npu` when the model has compiled kernels and the device exists; it measures
 all of them, keeps only those within 5x of the winner (device backends hold
-scarce resources — 4 amdxdna contexts, GPU VRAM), and falls back through the
+scarce resources — amdxdna serialises kernel execution, GPU VRAM), and falls back through the
 remaining pool if a device fails mid-process. Set `XDNA_DISABLE_GPU=1` to pin
 the accelerator off for A/B runs.
 
 **The NPU is not a universal JIT.** Unlike llama.cpp's GGUF loader, running a
 model on the NPU requires bf16 GEMM xclbins compiled for that model's exact
-Linear shapes (the amdxdna driver further caps at 4 simultaneous contexts).
+Linear shapes. Context count is **not** the obstacle — this box holds 24
+distinct xclbins and 96 `hw_context` objects at once (measured, see
+`iron/results/npu-capability-coverage.md`); what amdxdna *does* do is serialise
+kernel execution, so extra contexts buy no overlap.
 `minilm` and `qwen3-0.6b` are compiled and ready. Adding a model = compile its
 GEMM shapes with IRON + write an adapter in `engine/backends.py` (see the
 `_MinilmAdapter` / `_QwenAdapter` patterns).

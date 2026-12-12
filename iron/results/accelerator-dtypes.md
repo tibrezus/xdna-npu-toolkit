@@ -15,8 +15,8 @@ Same shape, same tiles (`n_aie_cols=4`), one `make clean` **between every dtype*
 ```
 dtype combo     M4096 K1024 N6144 (m64 k64 n32)   M512 K384 N1536 (m16 k16 n16)
 bf16 -> bf16    139.5 ms   369.5 GOP/s           2.62 ms   230.3 GOP/s
-i16 -> i32      NPU lowering pipeline failed     --
-i8  -> i32      NPU lowering pipeline failed     --
+i16 -> i32      NPU lowering pipeline failed*    --   (*at N=6144, not at N=4096)
+i8  -> i32      NPU lowering pipeline failed*    --   (*at N=6144, not at N=4096)
 i8  -> i16      135.1 ms   381.5 GOP/s           2.48 ms   244.0 GOP/s
 i16 -> i16      (wide: not measured)             2.46 ms   245.6 GOP/s
 ```
@@ -26,10 +26,17 @@ Readings:
 - **bf16 is the fastest combo at the wide tiles the engine actually runs.** int8
   lands ~3% above it there and ~6% at small tiles — inside noise of interest, not
   a different multiplier.
-- **`i16 -> i32` and `i8 -> i32` do not lower at all** for the wide shape
-  (`Error: NPU lowering pipeline failed`). So the classic int16→int32 accumulate
-  shape that FastFlowLM-style stacks use is not available for N=6144 tiles here.
-- Wide-N `int32` output is the thing that breaks, not the int8 input.
+- **`i16 -> i32` and `i8 -> i32` do not lower at N=6144 with 64x64x32 tiles**
+  (`Error: NPU lowering pipeline failed`) — but they are *not* unavailable
+  outright. Corrected by re-measurement at the same tiles with N=4096: both
+  build and run (`i16 -> i32` 97.9 ms / 351.1 GOP/s, `i8 -> i32` 95.6 ms /
+  359.5 GOP/s). So "int32 output is the thing that breaks" is too strong:
+  the lowering boundary is **joint** in (N, tile, dtype_in, dtype_out). At
+  N=6144/64x64x32 `bf16 -> bf16` lowers while `i16 -> i32` does not; at N=4096
+  with the same tiles both lower. See `npu-capability-coverage.md` for the
+  full sweep — including `i16 -> bf16`, which `mm.cc` advertises but which
+  does **not** lower at 64x64x32 at any N tested (2048...8192).
+- Practical read unchanged: bf16 is what to run. No dtype change is proposed.
 
 Methodology trap that produced an earlier bad table (recorded so it is not
 repeated): the mlir-aie `Makefile` names the kernel object **`mm_<m>x<k>x<n>.o`

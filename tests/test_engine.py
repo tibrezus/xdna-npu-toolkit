@@ -275,7 +275,7 @@ def test_auto_picks_the_gpu_when_it_measures_fastest(monkeypatch):
 
 
 def test_auto_keeps_only_backends_worth_keeping(monkeypatch):
-    """Device backends hold scarce resources (amdxdna: 4 hw_contexts; a GPU
+    """Device backends hold scarce resources (amdxdna serialises execution; a GPU
     holds weights in VRAM), so a backend that measured 10x slower must be
     released rather than kept resident as a fallback."""
     spec = models.REGISTRY["minilm"]
