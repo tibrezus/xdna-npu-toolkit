@@ -18,6 +18,7 @@ curl -X POST http://127.0.0.1:8080/v1/embeddings \
 
 # benchmark / inspect
 xdna-embed bench -m minilm -b all
+xdna-embed bench -m minilm -b gpu --compile   # fused CUDA-graph forward (see "Compile mode")
 xdna-embed list        # which models have compiled NPU kernels
 xdna-embed info        # NPU device + backend status
 ```
@@ -84,8 +85,12 @@ backend     batch   ms/text  ms/batch   dim
 cpu             64     1.34       87.6   384
 npu             64     3.03      193.6   384
 auto->cpu       64     1.26       80.9   384   <- no accelerator in that env
-gpu             64     0.96       61.5   384   <- with a HIP torch build (#25)
+gpu             64     0.96       61.5   384   <- eager, with a HIP torch build (#25)
 ```
+
+The `gpu` row is the **eager** forward from an earlier run; under `--compile` the same
+backend measures **0.65 ms/text at batch 64** (see "Compile mode" below), so 0.65 is
+this machine's best accelerator figure, not 0.96.
 
 Ranking on this machine, same precision: **accelerator > CPU bf16 > NPU1** —
 `gpu` ~0.96 ms/text at batch 64 vs `cpu` 1.34 (≈1.4x) vs `npu` 3.03. Raw-GEMM
@@ -106,6 +111,37 @@ free the CPU or run on battery, even if wall-clock is slower.
 > avoids this by importing the venv torch *first*, then appending the system
 > path for `pyxrt`. **Do not set `PYTHONPATH=/usr/lib/python3.14/site-packages`.**
 
+## Compile mode (`--compile` / `--no-compile`)
+
+The accelerator's eager forward launches ~160 tiny kernels per forward.
+`torch.compile(model, mode="reduce-overhead")` replays CUDA graphs and collapses
+them (PR #51, MiniLM on this machine):
+
+| batch | eager ms/text | compiled ms/text |
+|-------|---------------|------------------|
+| 32    | 1.09          | **0.69**         |
+| 64    | 1.04          | **0.65**         |
+
+batch=1 is unchanged. Accuracy holds per shape: worst-case per-token
+`cos(eager, compiled) = 0.999896` across b1…b64 (the dynamic batch dim replays safely
+for 2, 3, 4, 8, 16, 32, 64).
+
+**Opt-in, because the cold compile costs 8.1 s** — pay it once on a long-lived server
+or a benchmark, never for a one-shot embed. Precedence, highest first:
+
+| setting                     | effect                                                |
+|-----------------------------|-----------------------------------------------------|
+| `--compile`                 | on for that process, whatever the environment says  |
+| `--no-compile`              | **off**, overriding the env gate                      |
+| env `XDNA_TORCH_COMPILE=1`  | on — what a deployment pins globally              |
+| neither                   | off — the default                                          |
+
+The flags exist on `embed`, `server` and `bench`; `bench` tags compiled rows **`+compiled`
+so one table cannot mix modes. `GET /v1/models` reports the mode per model, and the
+server banner prints `forward : compiled (~8s cold)`. `npu` ignores the mode: its
+forward is hand-dispatched kernels, nothing for Inductor to capture, so the field is
+informational there.
+
 ## Hardened server (`xdna-embed server`)
 
 OpenAI-compatible, production-minded:
@@ -119,7 +155,7 @@ OpenAI-compatible, production-minded:
   pooled BOs + runs one batch at a time), so multiple model workers sharing the
   singleton backend can't race.
 - **Endpoints**: `POST /v1/embeddings` (with `dimensions`, `encoding_format`),
-  `GET /v1/models` (with NPU-availability flags), `GET /health?deep=1` (probe),
+  `GET /v1/models` (NPU flags + the `compiled` forward mode), `GET /health?deep=1` (probe),
   `GET /metrics`.
 - **Validation**: input count/length limits → proper OpenAI error codes.
 - **Graceful shutdown**: SIGTERM/SIGINT drain workers + close the socket.
