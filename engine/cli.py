@@ -316,7 +316,7 @@ def build_parser():
     pe.add_argument("-o", "--output", help="output file (with --format numpy)")
     pe.add_argument("-f", "--format", default="compact", choices=["compact", "json", "numpy"])
     pe.add_argument("--pretty", action="store_true", help="pretty-print JSON")
-    pe.add_argument("--compile", "--no-compile", dest="use_compile", action=argparse.BooleanOptionalAction,
+    pe.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="torch.compile(reduce-overhead): CUDA-graph replay collapses the "
                          "~160 kernel launches per forward (1.6-1.7x on the accelerator, "
@@ -336,7 +336,7 @@ def build_parser():
                     help="coalesce window in ms (0 disables batching; calls still serialised)")
     ps.add_argument("--max-input-items", type=int, default=4096)
     ps.add_argument("--max-text-chars", type=int, default=32768)
-    ps.add_argument("--compile", "--no-compile", dest="use_compile", action=argparse.BooleanOptionalAction,
+    ps.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="see `embed --compile`; a server pays the ~8s cold compile once "
                          "at warmup, which is where it pays off. --no-compile pins eager "
@@ -348,7 +348,7 @@ def build_parser():
     pb.add_argument("-m", "--model", default="qwen3-0.6b")
     pb.add_argument("-b", "--backend", default="cpu", choices=[*BACKENDS, "all"])
     pb.add_argument("--sizes", help="comma-separated batch sizes (default 1,8,32,64)")
-    pb.add_argument("--compile", "--no-compile", dest="use_compile", action=argparse.BooleanOptionalAction,
+    pb.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="benchmark the compiled (CUDA-graph) forward; rows are tagged "
                          "+compiled so a comparison cannot mix modes. --no-compile pins "

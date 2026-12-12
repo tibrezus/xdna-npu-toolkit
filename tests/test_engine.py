@@ -637,3 +637,27 @@ def test_models_endpoint_reports_compiled_mode(monkeypatch):
         httpd.server_close()
         pool.stop_all()
         assert all(m["compiled"] is expect for m in out["data"]), (uc, expect, out["data"][0])
+
+
+def test_compile_flag_declares_only_the_positive_option():
+    """`--compile` must be declared alone; `--no-compile` is DERIVED, not listed.
+
+    BooleanOptionalAction synthesises the negative form from a single positive
+    option. Writing both spellings works on Python 3.12 -- where it also
+    synthesises a second negative, so the parser ends up advertising a bogus
+    --no-no-compile -- but raises ValueError on 3.14, which the container and
+    the Arch host both run, so `engine bench --help` dies at startup there.
+    CI pins 3.12 and cannot see that break; this test can, on either version.
+    """
+    p = cli.build_parser()
+    subparsers = next(a for a in p._actions
+                      if getattr(a, "choices", None) and "embed" in (a.choices or {}))
+    for name in ("embed", "server", "bench"):
+        opts = [o for a in subparsers.choices[name]._actions
+                if a.dest == "use_compile" for o in a.option_strings]
+        assert opts.count("--compile") == 1, (name, opts)
+        assert opts.count("--no-compile") == 1, (name, opts)
+        assert "--no-no-compile" not in opts, (name, opts)
+        # exactly one action carries the dest: two spellings hand-written means two
+        assert len([a for a in subparsers.choices[name]._actions
+                    if a.dest == "use_compile"]) == 1, name
