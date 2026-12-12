@@ -42,7 +42,11 @@ for _sp in (os.environ.get("XDNA_SYSTEM_SITE"), f"/usr/lib/python{_PY}/site-pack
 
 # Process-wide singleton NPU bf16 GEMM backend shared across all bert384 models
 # (they use identical GEMM shapes, so identical kernels/contexts). Keeps the
-# amdxdna 4-hw_context budget satisfied while letting minilm+bge+e5 coexist.
+# amdxdna serialises kernel execution (measured: 4 GEMMs enqueued together wait
+# in the same time as 4 run one at a time), so sharing one backend across
+# minilm+bge+e5 avoids re-paying device setup per model. Context count itself
+# is not the constraint (24+ hw_contexts hold simultaneously; see
+# iron/results/npu-capability-coverage.md).
 _BF16_SINGLETON = None
 
 # The NPU is a single serial resource: pooled device BOs + at most one in-flight
@@ -433,9 +437,11 @@ class AutoBackend:
     beats CPU (#25) -- and which of those wins is a property of the machine,
     not of the code.
 
-    Device backends are serial resources (the amdxdna driver allows 4 hw_contexts;
-    a GPU holds model weights in VRAM), so candidates are built and released
-    one at a time during calibration. Only backends within FAIL_SLOW_FRACTION
+    Device backends are serial resources (amdxdna serialises kernel execution —
+    four GEMMs enqueued together wait in the same time as the same four run
+    one at a time, measured; a GPU holds model weights in VRAM), so candidates
+    are built and released one at a time during calibration. Only backends
+    within FAIL_SLOW_FRACTION
     of the fastest stay live; releasing the rest is what keeps an iGPU + NPU
     combination from exhausting either budget.
     """

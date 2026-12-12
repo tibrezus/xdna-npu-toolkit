@@ -18,10 +18,11 @@ Hardening over the v0 server:
   - Validation: input size/count limits with proper OpenAI-style error codes.
   - Graceful shutdown: SIGTERM/SIGINT stop workers + close the socket.
 
-The NPU's 4-hw_context budget is honoured because all bert384 models share one
-singleton Bf16Backend (see backends.py). A different-shape NPU family (qwen) can't
-coexist with bert384 at once; the server loads lazily and reports a clear 503 if
-the context budget is exhausted.
+All bert384 models share one singleton Bf16Backend (see backends.py), which
+matters because amdxdna serialises kernel execution, not because of any context
+count limit (24+ hw_contexts hold simultaneously, measured). A different-shape
+NPU family (qwen) uses its own kernels; the server loads lazily and reports a
+clear 503 if a model/backend cannot be loaded.
 """
 from __future__ import annotations
 import base64

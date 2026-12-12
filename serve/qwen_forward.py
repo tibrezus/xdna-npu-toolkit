@@ -3,7 +3,7 @@
 Architecture: decoder LLM, RMSNorm, q/k-norm (RMSNorm over head_dim=128),
 RoPE (theta=1e6), GQA (16 q-heads, 8 kv-heads), SwiGLU (silu). Last-token pool.
 
-Fused GEMM plan (4 distinct shapes, fits amdxdna 4-context limit):
+Fused GEMM plan (4 distinct shapes, one xclbin family):
   qkv_fused : [1024 -> 4096]  (q=2048, k=1024, v=1024)
   o_proj    : [2048 -> 1024]
   gate_up   : [1024 -> 6144]  (gate=3072, up=3072)
