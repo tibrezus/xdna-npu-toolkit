@@ -191,3 +191,38 @@ registered fine in the capacity probe. The difference is unexplored (device
 memory for the loaded kernels vs. context count). If a design needs many
 kernels resident at once, treat "it registered in a probe" as weaker evidence
 than "it ran".
+
+## 6. Cost split of the real Qwen forward — what the missing vector ops would buy
+
+#76 asks whether adopting native rmsnorm/rope kernels is worth it. Measured first,
+because the answer might be no: a 28-layer Qwen3 forward at batch 64 / seq 64
+(5084 ms wall, 79.4 ms/text), with device calls timed at the single runner every
+GEMM goes through, and host glue timed by wrapping the module-level functions the
+forward actually calls:
+
+| component | ms | share |
+|---|---|---|
+| device (112 GEMM calls, 29.6 ms each) | 3314 | 65.2 % |
+| `rmsnorm` (113 calls = 28×{in_ln, q_norm, k_norm, post_ln} + 1 final_ln) | 750 | 14.8 % |
+| `apply_rope` (56 calls = 28×{q,k}) | 456 | 9.0 % |
+| host attention matmul + permute/repeat_interleave + elementwise mask | 474 | 9.3 % |
+| `silu` | 53 | 1.0 % |
+| `softmax` | 25 | 0.5 % |
+| bf16 tensor↔numpy crossings (`_t2n`/`_n2t`) + `split` | ~12 | 0.2 % |
+
+Readings:
+
+- **The glue is a third of the forward**, not rounding error. rmsnorm + rope =
+  1.21 s of 5.08 s. So the #76 premise ("if the glue is small, stop") does not
+  fire: there is ~24 % of wall time in exactly the two ops for which native
+  `NPU1()` kernels exist.
+- **The host attention matmul is the other target, and the bigger single item
+  after the GEMMs**: 15.0 GMAC per forward in fp32 on 8 CPU cores, while the same
+  box sustains ~590 GOP/s bf16 on the NPU. A fused attention is where GEMM+eltwise
+  lowering (item 3 above) would actually pay off — and that is the piece the
+  toolchain currently says no to.
+- These shares are a *single* measured run, so the ratios are trustworthy and
+  the absolute ms are not comparable to any other run's numbers.
+
+Adoption still requires the numerical check in #76 — availability (item 1) and
+cost (this item) together only justify attempting it.
