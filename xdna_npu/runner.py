@@ -39,6 +39,7 @@ where the vaip.json pins device to "phx" for this hardware:
 from __future__ import annotations
 
 import json
+import math
 import os
 import glob
 import shutil
@@ -342,9 +343,11 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
     ms = 0.0
     io: dict[str, list[str]] = {}
     err = ""            # script-declared (__ERR__/__TOKERR__); last one wins
-    emb_problem = ""    # per-channel, last-occurrence-wins payload diagnoses
-    ms_problem = ""
-    io_problem = ""
+    # Per-channel diagnoses, one slot per marker: with a SINGLE slot, a later
+    # VALID marker cleared an earlier CORRUPT one (`__IDS__ not-json` followed
+    # by a valid `__INPUTS__ x`, which reported error=""), the silent path #95
+    # to close. Within one channel last occurrence wins (a retry re-emits).
+    emb_problem = ms_problem = ids_problem = inputs_problem = outputs_problem = ""
     for line in out.splitlines():
         payload = marker_payload(line, MARKER_EMBEDDING)
         if payload is not None:
@@ -360,10 +363,15 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
                                           f"(expected a non-empty list, got "
                                           f"{type(parsed).__name__}): {payload[:200]!r}")
                 continue
+            # NaN/inf satisfy isinstance(v, float) and json.loads accepts them
+            # (Python extension, not JSON grammar) -- an embedding of NaN is
+            # indistinguishable downstream from a valid one, so it is a payload
+            # problem, not a value.
             if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
-                       for v in parsed):
+                       and math.isfinite(v) for v in parsed):
                 emb, emb_problem = None, (f"unusable {MARKER_EMBEDDING} payload "
-                                          f"(non-numeric elements): {payload[:200]!r}")
+                                          f"(elements must be finite numbers): "
+                                          f"{payload[:200]!r}")
                 continue
             emb, emb_problem = parsed, ""
             continue
@@ -378,28 +386,35 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
             continue
         payload = marker_payload(line, MARKER_IDS)
         if payload is not None:
+            # The writer emits a JSON OBJECT ({key: token_ids}); the reader
+            # wants its KEYS. Accepting any iterable was a real crash: `__IDS__
+            # [1, 2]` produced io['tokenizer_keys'] == [1, 2] and cli.py's
+            # ', '.join(names) raised TypeError inside the error path.
             try:
-                io["tokenizer_keys"] = list(json.loads(payload))
-                io_problem = ""
-            except (ValueError, TypeError):
-                io_problem = (f"unusable {MARKER_IDS} payload "
-                              f"(not a JSON object): {payload[:200]!r}")
+                parsed = json.loads(payload)
+                if not isinstance(parsed, dict):
+                    raise TypeError(f"got {type(parsed).__name__}, expected an object")
+                io["tokenizer_keys"] = [str(k) for k in parsed]
+                ids_problem = ""
+            except (ValueError, TypeError) as exc:
+                ids_problem = (f"unusable {MARKER_IDS} payload (not a JSON "
+                               f"object: {exc.__class__.__name__}): {payload[:200]!r}")
             continue
         payload = marker_payload(line, MARKER_INPUTS)
         if payload is not None:
             names = [x.strip() for x in payload.split(",") if x.strip()]
             if names:
-                io["model_inputs"], io_problem = names, ""
+                io["model_inputs"], inputs_problem = names, ""
             else:
-                io_problem = f"{MARKER_INPUTS} marker carried no names"
+                inputs_problem = f"{MARKER_INPUTS} marker carried no names"
             continue
         payload = marker_payload(line, MARKER_OUTPUTS)
         if payload is not None:
             names = [x.strip() for x in payload.split(",") if x.strip()]
             if names:
-                io["model_outputs"], io_problem = names, ""
+                io["model_outputs"], outputs_problem = names, ""
             else:
-                io_problem = f"{MARKER_OUTPUTS} marker carried no names"
+                outputs_problem = f"{MARKER_OUTPUTS} marker carried no names"
             continue
         payload = marker_payload(line, MARKER_TOKERR)
         if payload is not None:
@@ -411,7 +426,8 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
             err = payload or f"{MARKER_ERROR} marker carried no message"
 
     if not err:
-        err = "; ".join(p for p in (emb_problem, ms_problem, io_problem) if p)
+        err = "; ".join(p for p in (emb_problem, ms_problem, ids_problem,
+                                   inputs_problem, outputs_problem) if p)
     if proc.returncode not in (0, None) and not err:
         err = f"process exit {proc.returncode}: {out.strip()[-400:]}"
     if emb is None and not err:

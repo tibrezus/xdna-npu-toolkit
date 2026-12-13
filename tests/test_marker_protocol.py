@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 
 from xdna_npu import embed, runner
+from xdna_npu.runner import EmbedResult
 
 
 def _proc(stdout: str, returncode: int | None = 0) -> subprocess.CompletedProcess:
@@ -443,3 +444,91 @@ def test_wire_strings_unchanged():
     assert embed.MARKER_OUTPUTS == "__OUTPUTS__"
     assert embed.MARKER_AVPS == "__AVPS__"
     assert embed.MARKER_SESSION == "__SESS__"
+
+
+# ─── I/O marker payloads: the crash class (#95 round-3 findings) ───────────────
+
+
+def _proc(stdout: str, code: int = 0):
+    class _P:
+        stdout, stderr, returncode = "", "", 0
+
+    p = _P()
+    p.stdout, p.returncode = stdout, code
+    return p
+
+
+def test_ids_payload_must_be_a_json_object_not_any_iterable():
+    """The writer emits `{key: token_ids}` (runner's `json.dumps({k: ...})`);
+    the reader wants its KEYS. `list(json.loads(p))` accepted `[1, 2]`, so
+    `io['tokenizer_keys']` became [1, 2] and cli.py's `', '.join(names)` raised
+    TypeError INSIDE the error path -- a crash while reporting a crash.
+    """
+    for bad in ("[1, 2]", '"just-a-string"', "null", "42"):
+        r = runner._parse_embed_run(_proc(f"__EMB__ [0.1]\n__IDS__ {bad}"),
+                                    text="t", device="npu")
+        assert r.io == {}, (bad, r.io)
+        assert "unusable __IDS__ payload (not a JSON object" in r.error, (bad, r.error)
+    r = runner._parse_embed_run(_proc('__EMB__ [0.1]\n__IDS__ {"input_ids": [1, 2]}'),
+                                text="t", device="npu")
+    assert r.io == {"tokenizer_keys": ["input_ids"]}, r.io
+    assert r.error == "", r.error
+
+
+def test_a_later_valid_marker_cannot_erase_an_earlier_corrupt_one():
+    """One shared `io_problem` slot meant a VALID `__INPUTS__` after a corrupt
+    `__IDS__` cleared the diagnosis, so the run reported error="" while its
+    tokenizer metadata was garbage. One slot per channel: within a channel
+    last-occurrence wins (a retry re-emits), across channels both survive."""
+    r = runner._parse_embed_run(_proc("__EMB__ [0.1]\n__IDS__ not-json\n"
+                                      "__INPUTS__ model_a,model_b"),
+                                text="t", device="npu")
+    assert "unusable __IDS__ payload" in r.error, r.error
+    assert r.io.get("model_inputs") == ["model_a", "model_b"], r.io
+
+    r = runner._parse_embed_run(_proc("__EMB__ [0.1]\n__IDS__ not-json\n"
+                                      '__IDS__ {"input_ids": [1]}'),
+                                text="t", device="npu")
+    assert r.error == "", r.error          # same channel: the retry is the answer
+    assert r.io == {"tokenizer_keys": ["input_ids"]}, r.io
+
+
+def test_two_channels_both_report_when_both_are_corrupt():
+    r = runner._parse_embed_run(_proc("__EMB__ [0.1]\n__IDS__ not-json\n"
+                                      "__INPUTS__ ,,"),
+                                text="t", device="npu")
+    assert "unusable __IDS__ payload" in r.error, r.error
+    assert "__INPUTS__ marker carried no names" in r.error, r.error
+
+
+def test_non_finite_embedding_elements_are_a_payload_problem():
+    """`json.loads("[NaN]")` succeeds in Python and NaN passes isinstance(v,
+    float), so an embedding of NaN was silently returned as a valid vector.
+    Downstream nothing can distinguish it, so the only honest place to say so
+    is the payload diagnosis."""
+    for bad in ("[NaN]", "[Infinity]", "[-Infinity]"):
+        r = runner._parse_embed_run(_proc(f"__EMB__ {bad}"), text="t", device="npu")
+        assert "elements must be finite numbers" in r.error, (bad, r.error)
+        assert r.embedding is None, (bad, r.embedding)
+
+
+def test_cli_prints_the_io_diagnostics_on_failure(monkeypatch, capsys):
+    """The SOLE consumer of EmbedResult.io. An error path with no test is
+    where the TypeError above hid: `', '.join(names)` is given the reader's
+    coerced key strings, and the diagnostics must actually reach the user."""
+    import argparse
+
+    from xdna_npu import cli as npu_cli
+    bad = EmbedResult(text="t", device="npu", embedding=None, dim=0, ms=0.0,
+                      error="boom",
+                      io={"tokenizer_keys": ["input_ids"],
+                          "model_inputs": ["input_text"]})
+    monkeypatch.setattr(npu_cli, "run_on_npu", lambda *a, **k: bad)
+    rc = npu_cli.cmd_embed_run(argparse.Namespace(
+        text="hi", model="m", device="npu", cpu=False, as_json=False,
+        python=None, tokenizer=None))
+    out = capsys.readouterr().out
+    assert rc == 1, rc
+    assert "boom" in out, out
+    assert "tokenizer_keys: input_ids" in out, out
+    assert "model_inputs: input_text" in out, out
