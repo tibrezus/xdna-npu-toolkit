@@ -985,3 +985,42 @@ def test_adapters_delegate_to_the_single_driver():
         src = inspect.getsource(cls)
         assert "while i <" not in src, f"{cls.__name__} re-gains its own loop"
         assert "embed_in_batches" in src, f"{cls.__name__} must call the driver"
+
+
+def test_driver_matches_the_pre_refactor_loop_exactly():
+    """The equivalence proof for #83, and it needs no hardware.
+
+    The pre-refactor adapter loop, copied verbatim from git history (both
+    adapters had the same one), run against the same fake tokenizer and forward
+    as the driver. They must agree bit-for-bit on shape AND values for every
+    text count - 0, 1, batch-1, batch, batch+1, 2*batch, and odd sizes -
+    because the refactor changed WHO owns the loop, not what the loop does.
+    """
+    def old_loop(tok, model_forward, spec, texts, BATCH):
+        # verbatim pre-#83 body (bert variant; qwen differed only in the call)
+        out = np.zeros((len(texts), spec.dim), np.float32)
+        i = 0
+        while i < len(texts):
+            chunk = list(texts[i:i + BATCH])
+            if len(chunk) < BATCH:
+                chunk += [""] * (BATCH - len(chunk))   # pad to compiled M
+            enc = tok(chunk, padding="max_length", truncation=True,
+                      max_length=spec.max_seq, return_tensors="np")
+            ids = enc["input_ids"].astype(np.int64)
+            mask = enc["attention_mask"].astype(np.int64)
+            emb = model_forward(ids, mask)
+            got = min(BATCH, len(texts) - i)
+            out[i:i + got] = emb[:got]
+            i += got
+        return out
+
+    spec = _drv_spec(dim=4, max_seq=64)
+    for batch in (4, 8):
+        for n in (0, 1, batch - 1, batch, batch + 1, 2 * batch, 2 * batch + 3):
+            texts = [f"t{i}" for i in range(n)]
+            f1, f2 = _FakeForward(batch), _FakeForward(batch)
+            a = old_loop(_FakeTok(), f1, spec, texts, batch)
+            b = backends.embed_in_batches(_FakeTok(), f2, spec, texts, batch=batch)
+            assert a.shape == b.shape == (n, 4), (batch, n, a.shape, b.shape)
+            assert np.array_equal(a, b), f"driver differs from the old loop at batch={batch} n={n}"
+            assert f1.shapes == f2.shapes, "forward must see identical shapes"
