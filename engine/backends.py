@@ -334,6 +334,48 @@ class _NpuAdapter(Protocol):
     def embed(self, spec: ModelSpec, texts: list[str]) -> np.ndarray: ...
 
 
+def embed_in_batches(tokenizer, forward, spec: ModelSpec,
+                     texts: list[str], batch: int = NPU_BATCH) -> np.ndarray:
+    """Run a compiled-NPU forward over `texts` in batch-sized chunks.
+
+    The whole loop lives here, once:
+
+    - chunk `texts` into pieces of at most `batch`;
+    - pad the last chunk with empty strings up to `batch` -- the xclbin has a
+      fixed M rows (see NPU_COMPILED_M), so a short batch must be padded to the
+      compiled shape rather than sent as-is;
+    - encode with max_length=spec.max_seq, padding="max_length", truncating;
+    - hand ids/mask to `forward`, then drop the padded rows so the caller sees
+      only the rows it asked for;
+    - accumulate into a float32 array sized for the caller.
+
+    The seam is `forward(ids, mask) -> [batch, dim]`: all per-model state (the
+    model object, its weights, the device callable) is closed over by the caller,
+    so the driver does not know which model family it is running.
+
+    That is also why the driver is a function of its own rather than a method:
+    it becomes testable with a fake tokenizer and a fake forward -- no device,
+    no XRT, no weights. The two near-identical copies it replaces (88 % by
+    difflib) welded the loop to each adapter, so none of these edges could be
+    tested at all.
+    """
+    out = np.zeros((len(texts), spec.dim), np.float32)
+    i = 0
+    while i < len(texts):
+        chunk = list(texts[i:i + batch])
+        if len(chunk) < batch:
+            chunk += [""] * (batch - len(chunk))
+        enc = tokenizer(chunk, padding="max_length", truncation=True,
+                        max_length=spec.max_seq, return_tensors="np")
+        ids = enc["input_ids"].astype(np.int64)
+        mask = enc["attention_mask"].astype(np.int64)
+        emb = forward(ids, mask)
+        got = min(batch, len(texts) - i)
+        out[i:i + got] = emb[:got]
+        i += got
+    return out
+
+
 class _Bert384Adapter:
     """Any 384-dim BERT sentence model on NPU (MiniLM / BGE-small / E5-small).
 
@@ -345,8 +387,10 @@ class _Bert384Adapter:
     figure is measured FALSE as a capacity claim -- 24+ hw_contexts hold at once;
     what is real is serialised execution. See
     iron/results/npu-capability-coverage.md.)
+
+    The chunk/pad/encode loop itself is not here: it is
+    ``embed_in_batches``, shared with ``_QwenAdapter``.
     """
-    BATCH = NPU_BATCH    # derived; single home above
 
     def __init__(self, spec):
         self._spec = spec
@@ -387,26 +431,18 @@ class _Bert384Adapter:
     def embed(self, spec, texts):
         from forward_bf16 import forward_bf16
         self.load()
-        out = np.zeros((len(texts), spec.dim), np.float32)
-        i = 0
-        while i < len(texts):
-            chunk = list(texts[i:i + self.BATCH])
-            if len(chunk) < self.BATCH:
-                chunk += [""] * (self.BATCH - len(chunk))   # pad to compiled M
-            enc = self._tok(chunk, padding="max_length", truncation=True,
-                            max_length=spec.max_seq, return_tensors="np")
-            ids = enc["input_ids"].astype(np.int64)
-            mask = enc["attention_mask"].astype(np.int64)
-            emb = forward_bf16(self._model, ids, mask, self._shared_backend().run)
-            got = min(self.BATCH, len(texts) - i)
-            out[i:i + got] = emb[:got]
-            i += got
-        return out
+        model, run = self._model, self._shared_backend().run
+        return embed_in_batches(
+            self._tok,
+            lambda ids, mask: forward_bf16(model, ids, mask, run),
+            spec, texts)
 
 
 class _QwenAdapter:
-    """Qwen3-Embedding-0.6B on NPU: decoder forward (RMSNorm/GQA/SwiGLU, last-token pool)."""
-    BATCH = NPU_BATCH    # derived; single home above
+    """Qwen3-Embedding-0.6B on NPU: decoder forward (RMSNorm/GQA/SwiGLU, last-token pool).
+
+    Batch geometry comes from ``embed_in_batches``, shared with ``_Bert384Adapter``.
+    """
 
     def __init__(self, spec):
         self._spec = spec
@@ -437,21 +473,12 @@ class _QwenAdapter:
 
     def embed(self, spec, texts):
         from qwen_forward import forward
-        out = np.zeros((len(texts), spec.dim), np.float32)
-        i = 0
-        while i < len(texts):
-            chunk = list(texts[i:i + self.BATCH])
-            if len(chunk) < self.BATCH:
-                chunk += [""] * (self.BATCH - len(chunk))
-            enc = self._tok(chunk, padding="max_length", truncation=True,
-                            max_length=spec.max_seq, return_tensors="np")
-            ids = enc["input_ids"].astype(np.int64)
-            mask = enc["attention_mask"].astype(np.int64)
-            emb = forward(self._model, ids, mask, self._npu.run, self._weights)
-            got = min(self.BATCH, len(texts) - i)
-            out[i:i + got] = emb[:got]
-            i += got
-        return out
+        self.load()
+        model, npu, weights = self._model, self._npu, self._weights
+        return embed_in_batches(
+            self._tok,
+            lambda ids, mask: forward(model, ids, mask, npu.run, weights),
+            spec, texts)
 
 
 _NPU_ADAPTERS: dict[str, type[_NpuAdapter]] = {
