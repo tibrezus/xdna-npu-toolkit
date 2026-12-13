@@ -279,10 +279,24 @@ def test_embed_check_failure_exits_one_with_install_hint(capsys, monkeypatch):
 
 # --- embed-setup ----------------------------------------------------------------
 
+def run_recorder(ret):
+    """Recorder for subprocess.run (#99 moved the launch off .call, which is
+    unstubbed by the suite): appends (args, kwargs) and answers with a
+    CompletedProcess whose returncode is `ret` -- cmd_embed_setup reads
+    `.returncode` off the result."""
+    calls = []
+
+    def stub(*a, **k):
+        calls.append((a, k))
+        return subprocess.CompletedProcess(a[0] if a else [], ret)
+
+    return stub, calls
+
+
 def test_embed_setup_without_py312_fails_with_hint_and_installs_nothing(capsys, monkeypatch):
     monkeypatch.setattr(embed_mod, "find_python312", lambda: None)
-    call, calls = recorder(0)
-    monkeypatch.setattr(cli.subprocess, "call", call)
+    run, calls = run_recorder(0)
+    monkeypatch.setattr(cli.subprocess, "run", run)
     rc, out, _ = run_main(capsys, ["embed-setup"])
     assert rc == 1
     assert "No CPython 3.12 found" in out
@@ -297,8 +311,8 @@ def test_embed_setup_wires_the_amd_index_and_packages(capsys, monkeypatch, uv_pa
     import shutil
     monkeypatch.setattr(embed_mod, "find_python312", lambda: None)
     monkeypatch.setattr(shutil, "which", lambda name: uv_path if name == "uv" else None)
-    call, calls = recorder(0)
-    monkeypatch.setattr(cli.subprocess, "call", call)
+    run, calls = run_recorder(0)
+    monkeypatch.setattr(cli.subprocess, "run", run)
     probe, pcalls = recorder(ok_probe())
     monkeypatch.setattr(cli, "probe_ep", probe)
     rc, out, _ = run_main(capsys, ["embed-setup", "--python", "/opt/py312"])
@@ -329,8 +343,8 @@ def test_embed_setup_propagates_pip_failure_code(capsys, monkeypatch):
     import shutil
     monkeypatch.setattr(embed_mod, "find_python312", lambda: None)
     monkeypatch.setattr(shutil, "which", lambda name: None)
-    call, calls = recorder(42)
-    monkeypatch.setattr(cli.subprocess, "call", call)
+    run, calls = run_recorder(42)
+    monkeypatch.setattr(cli.subprocess, "run", run)
     probe, pcalls = recorder(ok_probe())
     monkeypatch.setattr(cli, "probe_ep", probe)
     rc, out, _ = run_main(capsys, ["embed-setup", "--python", "/opt/py312"])
