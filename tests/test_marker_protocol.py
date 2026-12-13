@@ -532,3 +532,40 @@ def test_cli_prints_the_io_diagnostics_on_failure(monkeypatch, capsys):
     assert "boom" in out, out
     assert "tokenizer_keys: input_ids" in out, out
     assert "model_inputs: input_text" in out, out
+
+
+def test_no_writer_hardcodes_a_marker_wire_string():
+    """One home, in the direction the other linkage tests cannot see.
+
+    `test_linkage_every_parsed_marker_is_emitted_by_its_writers` inspects the
+    RENDERED script text, so a writer that hardcodes `'__EMB__'` instead of
+    interpolating the constant still passes -- the wire bytes are there, the
+    single home is not. That is the regression #95 exists to prevent, so the
+    WRITER SOURCE is scanned too: a MARKER_* value appearing as a string literal
+    in a module that BUILDS a script means that builder forked the fact.
+
+    Scope, stated rather than fudged: `embed.py` is the home, so its own
+    `MARKER_* = "__EMB__"` assignments are definitions, not forks, and are
+    excluded by AST (target name, not value). Every other string literal in
+    either module counts -- so a builder that inlines a wire string, in the
+    home module or anywhere else, fails.
+    """
+    wire = {getattr(embed, name) for name in dir(embed)
+            if name.startswith("MARKER_") and isinstance(getattr(embed, name), str)}
+    offenders = {}
+    for mod in (runner, embed):
+        tree = ast.parse(inspect.getsource(mod))
+        # the home's own definitions: `MARKER_X = "..."`
+        defs = {n.value.value for n in tree.body
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                and isinstance(n.value.value, str)
+                and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id.startswith("MARKER_")}
+        consts = {n.value for n in ast.walk(tree)
+                  if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        hit = {v for v in wire if v in consts} - defs
+        if hit:
+            offenders[mod.__name__] = sorted(hit)
+    assert not offenders, (
+        "a marker wire string is hardcoded outside the home's definitions, so "
+        f"that site no longer derives it from one home: {offenders}")
