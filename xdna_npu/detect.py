@@ -121,9 +121,17 @@ def _find_accel_pci() -> tuple[str, dict] | None:
 
 def _find_device_node_for(sysfs: str) -> str | None:
     # /sys/class/accel/accel0 -> ../devices/.../<addr>/accel/accel0
+    #
+    # Both sides must be resolved before comparing. `sysfs` is the bus symlink
+    # /sys/bus/pci/devices/<addr>; the class link resolves to the canonical
+    # /sys/devices/pci0000:00/.../<addr>/accel/accel0, which does NOT contain
+    # the symlink path, so a raw substring test never matches -- measured here,
+    # where it returned None and detection fell back to a generic node lookup
+    # (correct node by luck of there being one, wrong node with two accelerators).
+    sysfs_real = os.path.realpath(sysfs)
     for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):
         real = os.path.realpath(link)
-        if sysfs in real:
+        if sysfs_real in real:
             minor = os.path.basename(link)
             devpath = f"{DEV_ACCEL_BASE}/{minor}"
             if os.path.exists(devpath):

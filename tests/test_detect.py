@@ -36,6 +36,10 @@ def fake_pci(monkeypatch, tmp_path, entries, name="devices"):
         if drv is not None:
             (d / "driver").symlink_to(f"../../../../drivers/{drv}")   # dangling is fine
     monkeypatch.setattr(detect, "_PCI_BASE", str(base))
+    # Also redirect the firmware lookup: detect() calls _firmware_files(device_id)
+    # with the real device id, so leaving _FIRMWARE_BASE alone makes the
+    # firmware_files field host-dependent (this box lists real files).
+    monkeypatch.setattr(detect, "_FIRMWARE_BASE", str(tmp_path / "lib" / "firmware" / "amdnpu"))
     return base
 
 
@@ -136,14 +140,18 @@ def test_prefers_the_amdxdna_bound_device(monkeypatch, tmp_path):
 
 def test_falls_back_to_a_known_device_id_when_unbound(monkeypatch, tmp_path):
     """Fresh boot or after a module reload: no driver symlink yet. Matching a
-    known XDNA device id keeps detection working instead of giving up."""
+    known XDNA device id keeps detection working instead of giving up.
+
+    The UNKNOWN id sorts FIRST here, so returning devs[0] is a visible failure:
+    putting the known id first would let a missing fallback pass by luck of
+    ordering."""
     fake_pci(monkeypatch, tmp_path, {
-        "0000:a0:00.0": ("0x118000", "0x1022", "0x1502", None),
-        "0000:a1:00.0": ("0x118000", "0x1022", "0x1234", "other"),
+        "0000:a0:00.0": ("0x118000", "0x1022", "0x1234", "other"),   # sorts first
+        "0000:a1:00.0": ("0x118000", "0x1022", "0x1502", None),
     })
     addr, info = detect._find_accel_pci()
-    assert addr == "0000:a0:00.0", addr
-    assert info["device_id"] == 0x1502
+    assert addr == "0000:a1:00.0", addr        # the KNOWN id, not devs[0]
+    assert info["device_id"] == 0x1502, info
 
 
 def test_last_resort_first_candidate_then_none(monkeypatch, tmp_path):
@@ -171,8 +179,13 @@ def test_generation_comes_from_the_device_id_table(monkeypatch, tmp_path):
         fake_pci(monkeypatch, tmp_path, {
             "0000:c8:00.1": ("0x118000", "0x1022", f"0x{dev_id:04x}", "amdxdna")},
             name=f"g{dev_id:x}")
+        # Pin node discovery: detection queries geometry only when it has a node
+        # to aim at, so on a host with no /dev/accel the cols=99 stub is never
+        # reached and "the table wins" would be asserted against a None.
+        fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
         stub_live_queries(monkeypatch, cols=99, rows=1)
         dev = detect.detect()
+        assert dev.aie_info is not None, (dev_id, dev)
         assert (dev.xdna_gen, dev.aie_family, dev.codename) == (gen, fam, codename), dev
         assert dev.device_id == dev_id, dev
 
