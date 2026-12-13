@@ -105,13 +105,21 @@ def test_vaip_config_targets_the_requested_device(tmp_path):
     assert cfg["passes"][1]["device"] == "CPU", cfg["passes"]
 
 
-def test_writing_a_config_never_mutates_the_template(tmp_path):
+def test_writing_a_config_leaves_the_template_untouched(tmp_path):
     """The template is a module constant shared by every call. A shallow copy
     would leave the first call's device baked in for every later run, so an
-    NPU run after a CPU run would silently run on CPU."""
+    NPU run after a CPU run would silently run on CPU.
+
+    The original value is captured BEFORE each call: checking only after the
+    second call lets the second overwrite the first's damage and the
+    comparison still matches, which is why an earlier draft of this test
+    could not detect the mutation it exists to detect."""
+    original = runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"]
     runner._vaip_config(tmp_path / "a.json", "CPU")
+    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] == original,\
+        "the first _vaip_config call mutated the module template"
     runner._vaip_config(tmp_path / "b.json", "NPU")
-    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] == original, \
+    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] == original,\
         "a _vaip_config call mutated the module template"
     assert json.loads((tmp_path / "b.json").read_text())["passes"][1]["device"] == "NPU"
     assert json.loads((tmp_path / "a.json").read_text())["passes"][1]["device"] == "CPU"
