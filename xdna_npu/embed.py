@@ -59,6 +59,58 @@ AMD_PKGS = [
 ]
 
 
+# --- subprocess marker protocol (#95): ONE home -------------------------------
+#
+# The generated scripts (built here and in runner.py, then run via `python -c`)
+# report results by printing single-line markers on stdout/stderr; the parent
+# parses them (probe_ep below, runner._parse_embed_run). The script text is a
+# string template, so neither the type checker nor a text search can link the
+# two halves -- writer AND reader must be built from these constants. A
+# restated literal drifts silently: the parent then returns an empty embedding
+# with error="" (the #95 defect).
+#
+# The wire strings themselves are protocol: they appear in temp scripts that
+# already exist on disk and in recorded runs, so they are frozen here. A rename
+# is a wire-format change, not a refactor, and must change writer, reader and
+# tests/tests_embed stubs in one commit.
+MARKER_EMBEDDING = "__EMB__"    # parsed by runner._parse_embed_run -> embedding JSON
+MARKER_ELAPSED_MS = "__MS__"    # parsed by runner._parse_embed_run -> wall-clock ms
+MARKER_ERROR = "__ERR__"        # parsed by both parsers -> script-side error line
+MARKER_TOKERR = "__TOKERR__"    # parsed by runner._parse_embed_run -> tokenizer error
+MARKER_IDS = "__IDS__"          # write-only today: runner's tokenizer script emits it
+MARKER_INPUTS = "__INPUTS__"    # write-only today: runner's NPU session script emits it
+MARKER_OUTPUTS = "__OUTPUTS__"  # write-only today: runner's NPU session script emits it
+MARKER_AVPS = "__AVPS__"        # parsed by probe_ep -> available providers
+MARKER_SESSION = "__SESS__"     # parsed by probe_ep -> session providers
+
+# What each parent-side parser consumes. This is the machine-readable half of
+# the protocol that tests/test_marker_protocol.py asserts against the writers
+# (linkage: every marker a reader recognises must have a writer that emits it).
+EMBED_RUN_PARSED: tuple[str, ...] = (
+    MARKER_EMBEDDING, MARKER_ELAPSED_MS, MARKER_ERROR, MARKER_TOKERR,
+)
+EP_PROBE_PARSED: tuple[str, ...] = (MARKER_AVPS, MARKER_SESSION, MARKER_ERROR)
+
+# The EP-probe script fragment: the writer half of the probe channel. Kept at
+# module level so probe_ep stays readable and so the linkage test can reach the
+# writer without a device ('MODEL'/'CACHE' are replaced with real paths by the
+# caller before execution).
+_EP_PROBE_FRAGMENT = (
+    "import onnxruntime as ort, os\n"
+    "avps = ort.get_available_providers()\n"
+    f"print({MARKER_AVPS!r}, ','.join(avps))\n"
+    "so = ort.SessionOptions()\n"
+    "so.add_session_config_entry('dd_root', os.environ['DD_ROOT'])\n"
+    "ok=False; msg=''\n"
+    "try:\n"
+    "    s = ort.InferenceSession('TINY', so, providers=['VitisAIExecutionProvider'],\n"
+    "        provider_options=[{'config_file':'','cache_dir':'CACHE'}])\n"
+    f"    print({MARKER_SESSION!r}, ','.join(s.get_providers())); ok=True\n"
+    "except Exception as e:\n"
+    f"    msg = str(e); print({MARKER_ERROR!r}, msg[:600])\n"
+)
+
+
 @dataclass
 class EpProbe:
     vitisai_available: bool      # EP listed by onnxruntime.get_available_providers()
@@ -149,20 +201,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
 
     env = ep_env(python)
     tmp = tempfile.mkdtemp(prefix="xdna-probe-")
-    probe = (
-        "import onnxruntime as ort, os\n"
-        "avps = ort.get_available_providers()\n"
-        "print('__AVPS__', ','.join(avps))\n"
-        "so = ort.SessionOptions()\n"
-        "so.add_session_config_entry('dd_root', os.environ['DD_ROOT'])\n"
-        "ok=False; msg=''\n"
-        "try:\n"
-        "    s = ort.InferenceSession('TINY', so, providers=['VitisAIExecutionProvider'],\n"
-        "        provider_options=[{'config_file':'','cache_dir':'CACHE'}])\n"
-        "    print('__SESS__', ','.join(s.get_providers())); ok=True\n"
-        "except Exception as e:\n"
-        "    msg = str(e); print('__ERR__', msg[:600])\n"
-    )
+    probe = _EP_PROBE_FRAGMENT
     # build a tiny throwaway model in-process first
     setup = (
         "import numpy as np, onnx\n"
@@ -190,12 +229,12 @@ def probe_ep(python: str | None = None) -> EpProbe:
         sess_providers: list[str] = []
         err = ""
         for line in out.splitlines():
-            if line.startswith("__AVPS__"):
-                avps = [p.strip() for p in line.split("__AVPS__", 1)[1].split(",") if p.strip()]
-            elif line.startswith("__SESS__"):
-                sess_providers = [p.strip() for p in line.split("__SESS__", 1)[1].split(",") if p.strip()]
-            elif line.startswith("__ERR__"):
-                err = line.split("__ERR__", 1)[1].strip()
+            if line.startswith(MARKER_AVPS):
+                avps = [p.strip() for p in line.split(MARKER_AVPS, 1)[1].split(",") if p.strip()]
+            elif line.startswith(MARKER_SESSION):
+                sess_providers = [p.strip() for p in line.split(MARKER_SESSION, 1)[1].split(",") if p.strip()]
+            elif line.startswith(MARKER_ERROR):
+                err = line.split(MARKER_ERROR, 1)[1].strip()
         vitisai = "VitisAIExecutionProvider" in avps
         initialized = "VitisAIExecutionProvider" in sess_providers
         deploy_only = "deployment only installation" in err.lower() or "deployment only" in out.lower()

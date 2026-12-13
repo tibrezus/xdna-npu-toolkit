@@ -47,10 +47,18 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# Reuse the env/loc helpers from embed.py (kept cohesive).
+# Reuse the env/loc helpers from embed.py (kept cohesive), plus the marker
+# protocol constants (#95: one home for the subprocess marker vocabulary).
 from .embed import (
-    find_python312,
+    MARKER_ELAPSED_MS,
+    MARKER_EMBEDDING,
+    MARKER_ERROR,
+    MARKER_IDS,
+    MARKER_INPUTS,
+    MARKER_OUTPUTS,
+    MARKER_TOKERR,
     ep_env,
+    find_python312,
     site_packages_of,
 )
 from .timeouts import MODEL_RUN_TIMEOUT
@@ -165,6 +173,28 @@ def cpu_python_with_transformers() -> str:
 
 # --- the NPU path (requires a compiled PHX model) ------------------------------
 
+def _npu_session_script(compiled: str, vaip: str, cache: str, site: str) -> str:
+    """The NPU-session half of the generated script, extracted so the marker
+    linkage is testable without a device (#95). Marker strings come from
+    embed.py's protocol home -- never restate them here."""
+    return f"""
+import os, time, numpy as np, onnxruntime as ort
+so = ort.SessionOptions()
+so.add_session_config_entry("dd_root", os.environ["DD_ROOT"])
+so.add_session_config_entry("dd_cache", {cache!r})
+try:
+    so.register_custom_ops_library({_custom_op_lib(site)!r})
+except Exception as e:
+    print({MARKER_ERROR!r} + " custom_op: " + str(e)[:300]); raise SystemExit(2)
+s = ort.InferenceSession({compiled!r}, so,
+    providers=["VitisAIExecutionProvider"],
+    provider_options=[{{"config_file": {vaip!r}, "cache_dir": {cache!r}, "enable_preemption":"0"}}])
+# A compiled embedding model's I/O names are model-specific; expose them.
+print({MARKER_INPUTS!r}, ",".join(i.name for i in s.get_inputs()))
+print({MARKER_OUTPUTS!r}, ",".join(o.name for o in s.get_outputs()))
+"""
+
+
 def run_on_npu(text: str, cfg: EmbedConfig, python: str | None = None) -> EmbedResult:
     """Run a *pre-compiled* PHX embedding model on the NPU.
 
@@ -190,22 +220,7 @@ def run_on_npu(text: str, cfg: EmbedConfig, python: str | None = None) -> EmbedR
     env = ep_env(python)
     vaip = _vaip_config(cfg.model_dir / "vitisai_config.json", cfg.device)
     cache = str(cfg.cache_dir)
-    script = f"""
-import os, time, numpy as np, onnxruntime as ort
-so = ort.SessionOptions()
-so.add_session_config_entry("dd_root", os.environ["DD_ROOT"])
-so.add_session_config_entry("dd_cache", {cache!r})
-try:
-    so.register_custom_ops_library({_custom_op_lib(site)!r})
-except Exception as e:
-    print("__ERR__ custom_op: " + str(e)[:300]); raise SystemExit(2)
-s = ort.InferenceSession({str(compiled)!r}, so,
-    providers=["VitisAIExecutionProvider"],
-    provider_options=[{{"config_file": {vaip!r}, "cache_dir": {cache!r}, "enable_preemption":"0"}}])
-# A compiled embedding model's I/O names are model-specific; expose them.
-print("__INPUTS__", ",".join(i.name for i in s.get_inputs()))
-print("__OUTPUTS__", ",".join(o.name for o in s.get_outputs()))
-"""
+    script = _npu_session_script(str(compiled), vaip, cache, site)
     # NOTE: real input ids must be produced by the matching tokenizer. We pass
     # the text through; the model dir is expected to bundle the tokenizer too.
     tokenizer_script = _tokenizer_run_script(cfg)
@@ -250,9 +265,9 @@ def _tokenizer_run_script(cfg: EmbedConfig) -> str:
         "    tok = AutoTokenizer.from_pretrained(tok_dir)\n"
         "    enc = tok(text, padding='max_length', truncation=True, max_length=128, return_tensors='np')\n"
         "    import numpy as np\n"
-        "    print('__IDS__', json.dumps({k: v.tolist() for k,v in enc.items()}))\n"
+        f"    print({MARKER_IDS!r}, json.dumps({{k: v.tolist() for k,v in enc.items()}}))\n"
         "except Exception as e:\n"
-        "    print('__TOKERR__ ' + str(e)[:300])\n"
+        f"    print({MARKER_TOKERR!r} + ' ' + str(e)[:300])\n"
     )
 
 
@@ -260,13 +275,16 @@ def _embed_call_script() -> str:
     return (
         "import numpy as np, time, json\n"
         "ids = None\n"
-        "# read __IDS__ from earlier stdout if present\n"
+        "# the ids marker printed by the tokenizer script above (embed.MARKER_IDS)\n"
+        "# is currently parsed by nothing; kept for the model-I/O discovery flow\n"
     )
 
 
 def _cpu_embed_script(model_onnx: str, tokenizer_dir: str | None) -> str:
     td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))
-    return _CPU_EMBED_TEMPLATE.format(td=td, model_onnx=model_onnx)
+    return _CPU_EMBED_TEMPLATE.format(td=td, model_onnx=model_onnx,
+                                      emb_marker=MARKER_EMBEDDING,
+                                      ms_marker=MARKER_ELAPSED_MS)
 
 
 _CPU_EMBED_TEMPLATE = '''
@@ -293,8 +311,8 @@ h = out_by['last_hidden_state'][0].astype(float)  # (seq, dim)
 m = mask[0].astype(float).reshape(-1, 1)            # (seq, 1)
 emb = (h * m).sum(0) / (m.sum() + 1e-9)
 emb = (emb / (np.linalg.norm(emb) + 1e-12)).tolist()
-print('__EMB__', json.dumps(emb))
-print('__MS__', round(dt, 2))
+print('{emb_marker}', json.dumps(emb))
+print('{ms_marker}', round(dt, 2))
 '''
 
 
@@ -303,24 +321,35 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
     emb = None
     ms = 0.0
     err = ""
+    saw_embedding = False  # an __EMB__ line appeared, even if its payload was bad
     for line in out.splitlines():
         s = line.strip()
-        if s.startswith("__EMB__"):
+        if s.startswith(MARKER_EMBEDDING):
+            saw_embedding = True
             try:
-                emb = json.loads(s.split("__EMB__", 1)[1].strip())
+                emb = json.loads(s.split(MARKER_EMBEDDING, 1)[1].strip())
             except Exception:
                 pass
-        elif s.startswith("__MS__"):
+        elif s.startswith(MARKER_ELAPSED_MS):
             try:
-                ms = float(s.split("__MS__", 1)[1].strip())
+                ms = float(s.split(MARKER_ELAPSED_MS, 1)[1].strip())
             except Exception:
                 pass
-        elif s.startswith("__TOKERR__"):
-            err = "tokenizer error: " + s.split("__TOKERR__", 1)[1].strip()
-        elif s.startswith("__ERR__"):
-            err = s.split("__ERR__", 1)[1].strip()
+        elif s.startswith(MARKER_TOKERR):
+            err = "tokenizer error: " + s.split(MARKER_TOKERR, 1)[1].strip()
+        elif s.startswith(MARKER_ERROR):
+            err = s.split(MARKER_ERROR, 1)[1].strip()
     if proc.returncode not in (0, None) and not err:
         err = f"process exit {proc.returncode}: {out.strip()[-400:]}"
+    if emb is None and not err and not saw_embedding:
+        # Loud, not silent (#95): a clean exit with no marker at all means the
+        # writer and reader halves of the marker protocol have drifted (or the
+        # script died before printing). Returning an empty embedding with
+        # error="" would masquerade as a successful run.
+        err = (f"no {MARKER_EMBEDDING} marker in output (exit {proc.returncode}); "
+               f"the script produced no embedding and reported no error -- "
+               f"possible writer/reader protocol mismatch. output tail: "
+               f"{out.strip()[-400:]}")
     dim = len(emb) if emb else 0
     return EmbedResult(text=text, device=device, embedding=emb, dim=dim, ms=ms,
                        error=err)
