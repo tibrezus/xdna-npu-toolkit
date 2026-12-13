@@ -125,6 +125,15 @@ def test_writing_a_config_leaves_the_template_untouched(tmp_path):
     assert json.loads((tmp_path / "a.json").read_text())["passes"][1]["device"] == "CPU"
 
 
+def test_the_vaip_template_targets_phx():
+    """The template's device field is what selects the silicon. If it drifts
+    (say to "stx"), every _vaip_config test stays green -- they set the device
+    themselves -- while the unpatched pass[0] and the published PHX benchmark
+    numbers no longer describe the same target."""
+    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] == "phx", \
+        runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]
+
+
 def test_custom_op_lib_path_shape():
     """ONNX Runtime loads the VitisAI custom-op library from exactly
     <site-packages>/voe/lib/libcustom_op_library.so, and status() reports
@@ -132,7 +141,7 @@ def test_custom_op_lib_path_shape():
     assert runner._custom_op_lib("/sp") == "/sp/voe/lib/libcustom_op_library.so"
 
 
-def test_status_answers_without_running(monkeypatch):
+def test_status_answers_without_running(monkeypatch, tmp_path):
     """`embed status` is what users run when a run fails, on a machine that may
     have no NPU and no 3.12 at all: it must answer with paths and booleans,
     never by loading a model."""
@@ -143,43 +152,56 @@ def test_status_answers_without_running(monkeypatch):
     assert st["custom_op_lib"] is None
     assert "embed-setup" in st["note"], st["note"]
 
+    # a 3.12 exists but the stack is not installed in it
     monkeypatch.setattr(runner, "find_python312", lambda: "/usr/bin/python3.12")
-    monkeypatch.setattr(runner, "site_packages_of", lambda py: "/nope/sp")
+    monkeypatch.setattr(runner, "site_packages_of", lambda py: str(tmp_path / "nope"))
     st2 = runner.status()
     assert st2["python3.12"] == "/usr/bin/python3.12"
     assert st2["vitisai_stack_installed"] is False, st2
-    assert st2["custom_op_lib"] == "/nope/sp/voe/lib/libcustom_op_library.so"
+    assert st2["custom_op_lib"] == str(tmp_path / "nope" / "voe" / "lib"
+                                       / "libcustom_op_library.so")
+
+    # the READY branch: both the dispatch package and the custom-op library exist
+    sp = tmp_path / "sp"
+    (sp / "ryzenai_dynamic_dispatch").mkdir(parents=True)
+    (sp / "voe" / "lib").mkdir(parents=True)
+    (sp / "voe" / "lib" / "libcustom_op_library.so").write_text("")
+    monkeypatch.setattr(runner, "site_packages_of", lambda py: str(sp))
+    st3 = runner.status()
+    assert st3["vitisai_stack_installed"] is True, st3
+    assert "pre-compiled" in st3["note"], st3
 
 
 # ─── runner.cpu_python_with_transformers: which interpreter runs the CPU path ─
 
-def test_cpu_python_prefers_the_first_candidate_that_imports(monkeypatch, tmp_path):
-    """Candidate precedence is a behavioural choice: the explicit 3.12 first,
-    then likely venvs, then the running interpreter last. It returns the FIRST
-    one whose `import transformers, onnxruntime` succeeds, so a stubbed
-    subprocess decides. Reordering the candidate list, or returning on the
-    first candidate regardless, is what would silently run the CPU reference
-    on the wrong stack."""
-    # /good arrives as a venv candidate, /bad is the running interpreter and
-    # sorts last; the 3.12 slot is empty.
+def test_a_failing_candidate_does_not_end_the_search(tmp_path, monkeypatch):
+    """Candidate precedence is a behavioural choice: the explicit 3.12 slot,
+    then likely venvs, then the running interpreter LAST. The FIRST candidate
+    is made to FAIL so the returncode check is what decides -- a `return py`
+    outside that check would hand back the failing interpreter.
+
+    Paths are tmp files: a dropped `which`/`exists` patch then fails on a
+    nonexistent path instead of probing a real system binary."""
+    good = tmp_path / "goodpy"
+    bad = tmp_path / "badpy"
+    for p_ in (good, bad):
+        p_.write_text("#!/bin/sh\n")
     monkeypatch.setattr(runner, "find_python312", lambda: None)
-    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/good"])
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: [str(bad)])   # sorts first
     monkeypatch.setattr(runner.shutil, "which", lambda p: None)
     monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
-
     probed = []
 
     def fake_run(cmd, *a, **k):
         probed.append(cmd[0])
         r = subprocess.CompletedProcess(cmd, 0, "", "")
-        r.returncode = 0 if cmd[0] == "/good" else 1
+        r.returncode = 0 if cmd[0] == str(good) else 1
         return r
 
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
-    monkeypatch.setattr(runner.sys, "executable", "/bad")
-    assert runner.cpu_python_with_transformers() == "/good", probed
-    # probed IN ORDER: the venv candidate must be tried before sys.executable
-    assert probed == ["/good"], probed
+    monkeypatch.setattr(runner.sys, "executable", str(good))   # tried last
+    assert runner.cpu_python_with_transformers() == str(good), probed
+    assert probed == [str(bad), str(good)], probed   # order + first one failed
 
 
 def test_the_312_candidate_is_tried_first(monkeypatch):
@@ -308,14 +330,9 @@ def test_root_gate_refuses_without_execvp(no_root, monkeypatch):
 def test_root_gate_message_names_the_action(monkeypatch, capsys):
     """The refusal must say WHICH action needs privilege, so the user knows what
     to sudo rather than seeing a bare permission error later."""
-    def boom(*args):
-        raise AssertionError("re-exec")
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    monkeypatch.setattr(os, "execvp", boom)
-    try:
+    with pytest.raises(AssertionError, match="re-exec"):
         enable._ensure_root("installing memlock limits drop-in")
-    except AssertionError:
-        pass
     err = capsys.readouterr().err
     assert "requires root" in err and "memlock" in err, err
 
@@ -422,8 +439,10 @@ def test_set_power_mode_targets_the_bdf_and_fails_loudly(monkeypatch, tmp_path):
         enable.set_power_mode("performance")
     configure = [c for c in calls if "configure" in c]
     assert configure, calls
-    assert "-d" in configure[0] and "0000:c8:00.1" in configure[0], configure[0]
-    assert "performance" in configure[0], configure[0]
+    # exact tail: a swapped ["bdf", "-d"] is a valid-looking argv xrt-smi rejects
+    assert configure[0][-2:] == ["-d", "0000:c8:00.1"], configure[0]
+    assert configure[0][:4] == ["/usr/bin/xrt-smi", "configure", "--pmode",
+                               "performance"], configure[0]
 
 
 def test_enable_collects_both_failures_instead_of_stopping(monkeypatch):

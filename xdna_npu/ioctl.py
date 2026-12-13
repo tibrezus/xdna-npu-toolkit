@@ -165,7 +165,14 @@ def query_aie_metadata(node: str | None = None) -> AieInfo:
     node = node or find_device_node()
     if not node:
         raise NpuIoctlError("no accessible /dev/accel/accelN device node found")
-    fd = os.open(node, os.O_RDWR)
+    try:
+        fd = os.open(node, os.O_RDWR)
+    except OSError as exc:
+        # The node can vanish between discovery and open (module reload, udev
+        # churn). Callers catch NpuIoctlError only, so a bare FileNotFoundError
+        # would crash `xdna-npu detect` on a race rather than reporting it.
+        raise NpuIoctlError(
+            f"cannot open {node}: {exc.strerror or exc} (errno {exc.errno})") from exc
     try:
         meta = _QueryAieMeta()
         _query(fd, DRM_AMDXDNA_QUERY_AIE_METADATA, meta, node=node)
@@ -185,7 +192,11 @@ def query_firmware_version(node: str | None = None) -> FirmwareVersion:
     node = node or find_device_node()
     if not node:
         raise NpuIoctlError("no accessible /dev/accel/accelN device node found")
-    fd = os.open(node, os.O_RDWR)
+    try:
+        fd = os.open(node, os.O_RDWR)
+    except OSError as exc:
+        raise NpuIoctlError(
+            f"cannot open {node}: {exc.strerror or exc} (errno {exc.errno})") from exc
     try:
         fw = (ctypes.c_uint32 * 4)()
         _query(fd, DRM_AMDXDNA_QUERY_FIRMWARE_VERSION, fw, node=node)

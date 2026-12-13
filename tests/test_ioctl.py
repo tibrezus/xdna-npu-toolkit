@@ -6,6 +6,7 @@ math, struct layout) are pinned directly, and the syscall path is faked at the
 only needs an openable path for the fd.
 """
 
+import os
 import ctypes
 
 import pytest
@@ -87,10 +88,19 @@ def test_find_device_node_skips_an_unwritable_node(monkeypatch, tmp_path):
     for n in nodes:
         n.write_text("")
     (nodes[1]).chmod(0o444)   # readable, not writable -> must be skipped
-    monkeypatch.setattr(ioctl.glob, "glob",
-                        lambda pat: [str(n) for n in nodes])
+    if os.access(str(nodes[1]), os.W_OK):
+        # uid 0 ignores the mode bits, so "unwritable" cannot be expressed as
+        # a permission on a root runner (common for docker-based CI): skip
+        # rather than fail. The rest of the test still cannot run meaningfully.
+        pytest.skip("running as root: file modes cannot make a node unwritable")
+    seen_pat = []
+    def fake_glob(pat):
+        seen_pat.append(pat)
+        return [str(n) for n in nodes]
+    monkeypatch.setattr(ioctl.glob, "glob", fake_glob)
     # real sorted() order is accel0 < accel1 < accel2 (string sort)
     assert ioctl.find_device_node() == str(nodes[2]), "accel0 unwritable, accel1 next?"
+    assert seen_pat == [ioctl.DEV_ACCEL_GLOB], seen_pat  # the body uses the constant
     (nodes[1]).chmod(0o644)
     assert ioctl.find_device_node() == str(nodes[1]), "now accel1 is the lowest usable"
 
@@ -160,6 +170,8 @@ def test_queries_pass_the_drivers_own_param_numbers(monkeypatch, tmp_path):
     ioctl.query_aie_metadata(str(node))
     assert seen == [(ioctl.DRM_AMDXDNA_QUERY_AIE_METADATA, "_QueryAieMeta")], seen
     assert ioctl.DRM_AMDXDNA_QUERY_AIE_METADATA == 1, "AIE metadata is param 1"
+    assert ioctl.DRM_AMDXDNA_QUERY_FIRMWARE_VERSION == 8, \
+        "firmware is DRM_AMDXDNA_QUERY_FIRMWARE_VERSION = 8 (amdxdna_accel.h)"
 
     seen.clear()
     def record_fw(fd, param, buf, *, node):
@@ -207,13 +219,15 @@ def test_query_firmware_version_maps_four_u32s(monkeypatch, tmp_path):
 def test_params_close_the_fd_on_error(monkeypatch, tmp_path):
     """Both queries open an fd; if _query raises, the finally must still close
     it (a leak per retry would exhaust fds on a long-running doctor)."""
-    opened = []
-    monkeypatch.setattr(ioctl.os, "open",
-                        lambda path, mode: opened.append(path) or 3)
-    monkeypatch.setattr(ioctl.os, "close", lambda fd: None)
+    opened, closed = [], []
+    node = tmp_path / "accel0"
+    node.write_text("")
+    monkeypatch.setattr(ioctl.os, "open", lambda path, mode: opened.append(path) or 3)
+    monkeypatch.setattr(ioctl.os, "close", lambda fd: closed.append(fd))
     def boom(fd, param, buf, *, node):
         raise ioctl.NpuIoctlError("nope")
     monkeypatch.setattr(ioctl, "_query", boom)
     with pytest.raises(ioctl.NpuIoctlError):
-        ioctl.query_aie_metadata("/dev/accel/accel0")
-    assert opened == ["/dev/accel/accel0"]
+        ioctl.query_aie_metadata(str(node))
+    assert opened == [str(node)], opened
+    assert closed == [3], closed        # the finally MUST have closed the fd
