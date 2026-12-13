@@ -75,10 +75,17 @@ reusable workflows), never copy-pasted jobs. Depth: skill's
   data, not doctrine): edit freely to the project's convention (`make test`,
   `just check`, `pnpm test`, a runner binary — anything). `none` = deliberately
   no local suite (CI-only by design; surface gaps on the issue, never invent one).
-- **Lint command:** `(declare the lint command here, or none if lint lives in the test chain)` — part of the local mirror; `none` when
-  lint lives inside the test chain (note the chain).
-- **Build command:** `(declare the build command here, or none if the test command builds)` — part of the local mirror; `none` when
-  the test command already builds. Session override for all three:
+- **Lint command:** `ruff check xdna_npu tests && ruff check engine && ruff check --select F iron serve && ruff check scripts`
+  — mirrors the CI lint steps one-for-one, in CI's order, so the local mirror and
+  CI cannot disagree. `serve/` and `iron/` stay on the `F` subset only (ADR-0001:
+  frozen measurement records — a style sweep there churns proven benchmark scripts
+  with no behavioural gain). `scripts/` is dev tooling CI itself runs, so it gets
+  the full rule set (#108).
+- **Build command:** `uv build --wheel` — declared, not `none`: the wheel's file
+  list and its derived version are facts the tests assert (#106 dynamic version,
+  #97 `py.typed` packaging), so a build break must be catchable locally. Clean
+  `build/`, `*.egg-info` and `.coverage` first — build residue is importable as
+  metadata and has once faked a version check (#111). Session override for all three:
   `CI_TEST_COMMAND` / `CI_LINT_COMMAND` / `CI_BUILD_COMMAND`; adopt preserves
   declared values and only seeds absent ones.
 - **Coupling policy:** `strict` — `strict` (default) /
