@@ -51,12 +51,15 @@ Terms with a precise meaning in this repo. Where two packages use different word
 for one thing, that is recorded, not smoothed over.
 
 - **compiled M** — the tile-row count baked into an `.xclbin` at design time. The
-  engine pads a batch to `BATCH × seq` and *believes* M; the kernel knows the truth
-  and will not complain if they disagree. Four homes today:
-  `engine/backends.py:277`, `engine/backends.py:337`, `engine/server.py:44`,
-  `engine/cli.py:336`. Cross-checked at load is the fix (#81) — this duplication
-  class produced the retracted "rebuilt qkv is 3.5× slower" claim, see
-  `iron/results/qwen-kernel-rebuild-attempt.md`.
+  engine pads a batch to `BATCH × seq`; the kernel knows the truth. One home since
+  #81: `engine/backends.py` `NPU_COMPILED_M` / `NPU_MAX_SEQ` / `NPU_BATCH`, read by
+  both adapters, `engine/server.py` `DEFAULT_MAX_BATCH` and `engine/cli.py --max-batch`.
+  `check_npu_geometry()` asserts the registry against it, device-free, so CI catches a
+  spec that cannot run instead of a device assert far from the cause. The compiled value
+  itself is provenance in the frozen backends (`serve/qwen_backend.py:8`,
+  `serve/bf16_backend.py:26` ROOTS), pinned by a test because it describes artifacts,
+  not preference. This duplication class produced the retracted "rebuilt qkv is 3.5×
+  slower" claim — see `iron/results/qwen-kernel-rebuild-attempt.md`.
 - **hw_context** — the per-kernel-execution handle obtained from the driver. Not
   interchangeable with "the device". The widely-repeated claim that XDNA 1 allows
   *four* simultaneous contexts is **false as a capacity claim**: 24 distinct
@@ -118,5 +121,8 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    `import qwen_forward` *only because* that side effect already ran.
 2. `engine` duplicates `xdna_npu`'s device discovery rather than consuming it —
    #82, to be resolved by deletion.
-3. The compiled-M belief is coupling to a build artifact that nothing checks —
-   #81, to be resolved by asserting it.
+3. The compiled-M belief was coupling to a build artifact that nothing checked —
+   resolved in #81 by deriving it once and asserting the registry against it
+   device-free (`check_npu_geometry`). Note the frozen backends already failed *loudly*
+   on a geometry mismatch (`serve/qwen_backend.py:50` assert, `serve/bf16_backend.py:42-44`
+   KeyError); what was missing was a check that runs without hardware.
