@@ -164,9 +164,15 @@ def no_root(monkeypatch):
     monkeypatch.setattr(os, "execvp", boom)
 
 
-def test_root_gate_refuses_without_execvp(no_root):
+def test_root_gate_refuses_without_execvp(no_root, monkeypatch):
     """Both root-requiring entry points must stop at the gate. The AssertionError
-    from the patched execvp IS the pass condition: it proves the gate fired."""
+    from the patched execvp IS the pass condition: it proves the gate fired.
+
+    xrt-smi is stubbed present on purpose: set_power_mode checks for the binary
+    BEFORE the gate, so on a host without it the test would end at a
+    RuntimeError and never exercise the gate (it passed locally only because
+    the dev machine has xrt-smi installed)."""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
     with pytest.raises(AssertionError, match="re-exec"):
         enable.install_memlock_limits()
     with pytest.raises(AssertionError, match="re-exec"):

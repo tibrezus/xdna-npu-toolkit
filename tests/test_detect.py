@@ -183,8 +183,14 @@ def test_generation_refined_from_live_columns_when_id_unknown(monkeypatch, tmp_p
         fake_pci(monkeypatch, tmp_path, {
             "0000:c8:00.1": ("0x118000", "0x1022", "0xdead", "amdxdna")},
             name=f"c{cols}")
+        # A node must be present: detection queries geometry only when it has a
+        # node to aim at, so without one aie_info stays None and the live-cols
+        # branch is never reached. (This test passed locally only because the
+        # dev machine really has /dev/accel/accel0.)
+        fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
         stub_live_queries(monkeypatch, cols=cols, rows=16)
         dev = detect.detect()
+        assert dev.aie_info is not None, (cols, dev)
         assert dev.xdna_gen == gen, (cols, dev.xdna_gen)
         assert dev.aie_family == fam, (cols, dev.aie_family)
 
