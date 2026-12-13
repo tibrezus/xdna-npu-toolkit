@@ -27,6 +27,12 @@ import torch
 from torch.nn import functional as F
 
 from .models import ModelSpec
+
+# The frozen `serve/` measurement tree is reachable from engine ONLY through this
+# module: importing it puts serve/ on sys.path (its docstring + ADR-0002 record
+# why the shim exists and why the frozen import lines were not rewritten instead).
+# No other engine file may touch sys.path for serve/.
+from . import _frozen_seam  # noqa: F401  -- importing performs the coupling
 # One home for "where is the NPU, and can we use it?": xdna_npu.ioctl, the same
 # package that reports AIE columns and firmware to `xdna-npu doctor`. engine used
 # to keep its own constant NPU_DEVICE_NODE = "/dev/accel/accel0" plus a duplicate
@@ -109,11 +115,6 @@ def check_npu_geometry(spec: ModelSpec) -> None:
         raise RuntimeError(
             f"compiled M={NPU_COMPILED_M} is not a multiple of {spec.alias} "
             f"max_seq={spec.max_seq}; a batch could not be padded to M.")
-
-# NPU forward code lives in the repo's serve/ dir; add it to the path.
-_SERVE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "serve")
-if _SERVE not in sys.path:
-    sys.path.insert(0, _SERVE)
 
 # ─── device / env helpers ────────────────────────────────────────────────────
 

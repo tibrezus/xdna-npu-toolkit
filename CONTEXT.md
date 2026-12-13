@@ -115,10 +115,19 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
 
 ## Known coupling (must be documented before merge)
 
-1. `engine/backends.py` → frozen `serve/`: six lazy imports
-   (`bf16_backend`, `forward_bf16`, `qwen_forward`, `qwen_backend`) enabled by one
-   `sys.path.insert` — ADR-0002. `tests/test_engine.py:676` also resolves a bare
-   `import qwen_forward` *only because* that side effect already ran.
+1. `engine` -> frozen `serve/`: one mechanism, one site. `engine/_frozen_seam.py`
+   puts the frozen tree on `sys.path`; `engine/backends.py` imports it in its import
+   block and is the only place allowed to. Seven lazy frozen imports depend on it
+   (`bf16_backend`, `forward_bf16` x2, `qwen_backend`, `qwen_forward` x4 names);
+   `tests/test_engine.py` declares the dependency at the use site because a bare
+   `import qwen_forward` fails in a fresh interpreter (measured). The seam resolves
+   from a source checkout *and* an installed wheel (both measured); `sys.path`
+   position 0 is what makes the local tree win when both exist. **Shadowing
+   hazard, currently dormant:** `insert(0)` means a later bare `import X` matching
+   a `serve/` module name gets the frozen file - checked, no stdlib collisions
+   and no such import today; the live near-miss is `serve/embed.py` vs
+   `xdna_npu/embed.py`, so use package-relative imports. See ADR-0002.
+
 2. `engine` depends on `xdna_npu` for device discovery: `engine/backends.py` imports
    `xdna_npu.ioctl` and reaches `find_device_node()` **through the module attribute**
    (not a bound import) so the upstream function stays a real seam. Legal because
