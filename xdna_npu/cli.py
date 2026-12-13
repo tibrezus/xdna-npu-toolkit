@@ -156,8 +156,8 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
     import shutil
     py = args.python
     if not py:
-        from .embed import _find_python312
-        py = _find_python312()
+        from .embed import find_python312
+        py = find_python312()
         if not py:
             print(_c("  ✗ No CPython 3.12 found. Install one first:", RED))
             print("      uv python install 3.12   # fastest")
@@ -194,8 +194,8 @@ def cmd_embed_status(args: argparse.Namespace) -> int:
 
 def cmd_embed_export(args: argparse.Namespace) -> int:
     _box("Export embedding model to ONNX")
-    from .runner import _cpu_python_with_transformers
-    py = args.python or _cpu_python_with_transformers()
+    from .runner import cpu_python_with_transformers
+    py = args.python or cpu_python_with_transformers()
     out = args.out or os.path.join(".", args.model.split("/")[-1])
     print(f"  model : {args.model}")
     print(f"  out   : {out}")

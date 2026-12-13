@@ -11,7 +11,7 @@ from xdna_npu import embed
 
 
 def test_find_python312_consistent():
-    p = embed._find_python312()
+    p = embed.find_python312()
     if p is None:
         return
     r = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=10)
@@ -57,3 +57,45 @@ def test_probe_parses_stub_and_cleans_tmp(tmp_path):
     assert p.vitisai_available and p.session_initialized
     assert "xdna_tiny.onnx" not in os.listdir(tempfile.gettempdir())
     assert not (set(os.listdir(tempfile.gettempdir())) - before)
+
+
+def test_no_dead_helpers_in_embed():
+    """is_stack_installed had zero callers; status_line had one (its own module's
+    __main__ demo, now inlined). A deleted helper must not silently return.
+    Re-verified before deletion with a whole-repo search excluding build/ and
+    .venv/ -- scripts/, install.sh and the frozen trees were checked too."""
+    assert not hasattr(embed, "is_stack_installed")
+    assert not hasattr(embed, "status_line")
+
+
+def test_no_cross_module_private_imports():
+    """An underscore means "not part of the interface". runner.py and cli.py used
+    to import _find_python312 / _cpu_python_with_transformers across the package
+    boundary -- three call sites contradicting the marker, one of them via a
+    MULTILINE import list, which a line-by-line regex cannot see. So this uses
+    the AST: every ImportFrom whose module is inside the package must not name
+    a private symbol."""
+    import ast
+    import pathlib
+
+    pkg = pathlib.Path(__file__).resolve().parent.parent / "xdna_npu"
+    offenders = []
+    for f in pkg.glob("*.py"):
+        tree = ast.parse(f.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1:
+                for a in node.names:
+                    if a.name.startswith("_") and not a.name.startswith("__"):
+                        offenders.append(f"{f.name}:{node.lineno}: {a.name}")
+    assert not offenders, "cross-module private import: " + "; ".join(offenders)
+
+
+def test_embed_result_has_no_unpopulated_notes_field():
+    """EmbedResult.notes was never appended to anywhere, and nothing read it
+    (checked across production, tests and the frozen trees). A field that is
+    always [] is interface noise: it invites callers to expect notes that
+    never arrive. If a future change populates it, this test is the place to
+    update -- with an actual writer."""
+    from xdna_npu.runner import EmbedResult
+    import dataclasses
+    assert "notes" not in {fl.name for fl in dataclasses.fields(EmbedResult)}

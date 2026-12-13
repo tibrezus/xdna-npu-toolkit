@@ -43,12 +43,12 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 # Reuse the env/loc helpers from embed.py (kept cohesive).
 from .embed import (
-    _find_python312,
+    find_python312,
     ep_env,
     site_packages_of,
 )
@@ -94,7 +94,6 @@ class EmbedResult:
     dim: int = 0
     ms: float = 0.0
     error: str = ""
-    notes: list[str] = field(default_factory=list)
 
 
 def _custom_op_lib(site: str) -> str:
@@ -110,7 +109,7 @@ def _vaip_config(path: Path, device: str) -> str:
 
 def _py_in_this_or_py312() -> str:
     """The interpreter that has the AMD stack. We assume embed-setup ran."""
-    py = _find_python312()
+    py = find_python312()
     if not py:
         raise RuntimeError(
             "No CPython 3.12 with the AMD VitisAI stack found. "
@@ -119,7 +118,7 @@ def _py_in_this_or_py312() -> str:
     return py
 
 
-def _cpu_python_with_transformers() -> str:
+def cpu_python_with_transformers() -> str:
     """Find an interpreter that can run transformers (for the CPU reference path).
 
     Checks, in order: any explicit override (caller), common venv locations,
@@ -130,7 +129,7 @@ def _cpu_python_with_transformers() -> str:
     import glob
     candidates: list[str] = []
     # 1. uv-managed CPython 3.12 base interpreters
-    py312 = _find_python312()
+    py312 = find_python312()
     if py312:
         candidates.append(py312)
     # 2. likely venvs that embed-setup or the user created (have transformers)
@@ -218,7 +217,7 @@ def run_on_cpu(text: str, model_onnx: str, *, tokenizer_dir: str | None = None,
     ``python`` defaults to a venv that has transformers; pass ``--python`` if
     your system interpreter lacks it.
     """
-    python = python or _cpu_python_with_transformers()
+    python = python or cpu_python_with_transformers()
     if not os.path.exists(model_onnx):
         return EmbedResult(text=text, device="CPU",
                            error=f"ONNX model not found: {model_onnx}")
@@ -293,7 +292,6 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
     out = proc.stdout + proc.stderr
     emb = None
     ms = 0.0
-    notes: list[str] = []
     err = ""
     for line in out.splitlines():
         s = line.strip()
@@ -315,14 +313,14 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
         err = f"process exit {proc.returncode}: {out.strip()[-400:]}"
     dim = len(emb) if emb else 0
     return EmbedResult(text=text, device=device, embedding=emb, dim=dim, ms=ms,
-                       error=err, notes=notes)
+                       error=err)
 
 
 # --- CLI-facing entry ----------------------------------------------------------
 
 def status() -> dict:
     """Report NPU-run readiness without actually running (for `embed status`)."""
-    py = _find_python312()
+    py = find_python312()
     site = site_packages_of(py) if py else None
     has_dd = bool(site and os.path.isdir(os.path.join(site, "ryzenai_dynamic_dispatch")))
     has_cop = bool(site and os.path.exists(_custom_op_lib(site)))
