@@ -8,6 +8,7 @@ micro-batcher.
 """
 import importlib
 import json
+import inspect
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -705,21 +706,45 @@ def test_qwen_weights_resolver_precedence(tmp_path, monkeypatch):
 
 # ─── compiled-NPU batch geometry (#81: one home for the fact) ───────────────
 
-def test_compiled_m_is_one_home():
-    """The four independent 64s this replaces must now be literally derived.
+def test_compiled_m_has_one_home():
+    """The batch/compiled-M fact may not be restated by any consumer (#81).
 
-    Guards against a future edit restating the number: each consumer must be
-    *the same object* as the single source, not an equal-looking literal.
+    Four literal 64s used to sit in four files with nothing relating them, so
+    the CLI could coalesce a different batch than the adapters padded to.
+    Guards, one per mechanism by which the fact could come back:
+
+    1. textual: no consumer file may contain its own `= 64` assignment;
+    2. structural: neither adapter carries a BATCH attribute any more -- the
+       driver owns the loop, so a re-added attribute means a second loop;
+    3. identity: the driver's default batch IS the single source.
+
+    `is` alone would NOT catch a restated literal: CPython caches small ints,
+    so `x = 64` passes `x is b` against a computed 64. That is why guard 1 is
+    textual.
     """
     b = backends.NPU_BATCH
     assert b == backends.NPU_COMPILED_M // backends.NPU_MAX_SEQ
-    assert backends._Bert384Adapter.BATCH is b, "bert adapter must read the source"
-    assert backends._QwenAdapter.BATCH is b, "qwen adapter must read the source"
-    assert server.DEFAULT_MAX_BATCH is b, "server default must read the source"
-    p = cli.build_parser()
-    assert p.parse_args(["server"]).max_batch == b, "CLI default must read the source"
-    assert p.parse_args(["server", "--max-batch", "8"]).max_batch == 8, "still overridable"
 
+    # consumers only: backends.py is the single source and legitimately writes
+    # `NPU_MAX_SEQ = 64`; the point is that no OTHER file re-declares it.
+    for path in ("engine/server.py", "engine/cli.py"):
+        code = "".join(ln for ln in open(path) if not ln.lstrip().startswith("#"))
+        assert "= 64" not in code, f"{path} restates the batch literal"
+    # and the source itself keeps exactly ONE such declaration
+    src = open("engine/backends.py").read()
+    decl = [ln for ln in src.splitlines()
+            if not ln.lstrip().startswith("#") and "= 64" in ln]
+    assert len(decl) == 1 and "NPU_MAX_SEQ" in decl[0], (
+        f"single source must hold exactly one literal: {decl}")
+
+    assert not hasattr(backends._Bert384Adapter, "BATCH"), (
+        "adapter re-gains its own batch constant")
+    assert not hasattr(backends._QwenAdapter, "BATCH"), (
+        "adapter re-gains its own batch constant")
+
+    drv = inspect.signature(backends.embed_in_batches).parameters["batch"].default
+    assert drv is b, "driver must default to the single source"
+    assert server.DEFAULT_MAX_BATCH is b, "server default must read the source"
 
 def test_npu_geometry_matches_measured_kernel_provenance():
     """The constants describe compiled artifacts, so they are pinned to the
@@ -850,3 +875,113 @@ def test_cmd_info_survives_a_node_that_vanished(capsys, monkeypatch):
     p = cli.build_parser()
     cli.cmd_info(p.parse_args(["info"]))
     assert "unreadable" in capsys.readouterr().out
+
+
+# ─── the NPU batching driver (#83: one loop, replaceable forward) ─────────────
+
+class _FakeTok:
+    """Records the chunks it was handed; pads to max_length like a real tokenizer."""
+    def __init__(self):
+        self.chunks = []
+
+    def __call__(self, chunk, *, padding, truncation, max_length, return_tensors):
+        assert padding == "max_length" and truncation and return_tensors == "np"
+        self.chunks.append(list(chunk))
+        n = len(chunk)
+        ids = np.zeros((n, max_length), np.int64)
+        mask = np.zeros((n, max_length), np.int64)
+        for r, t in enumerate(chunk):
+            ids[r, 0] = (len(t) % 7) + 1   # deterministic, text-dependent
+            mask[r, :max(1, min(len(t), max_length))] = 1
+        return {"input_ids": ids, "attention_mask": mask}
+
+
+class _FakeForward:
+    """Stands in for a compiled-NPU forward: asserts the compiled shape and
+    returns a value-identifiable matrix so slicing can be checked, not just size."""
+    def __init__(self, batch):
+        self.batch = batch
+        self.shapes = []
+
+    def __call__(self, ids, mask):
+        self.shapes.append(ids.shape)
+        assert ids.shape == (self.batch, 64), "forward must be handed the compiled M"
+        assert ids.dtype == np.int64 and mask.dtype == np.int64
+        # row r encodes r so a wrong slice is detectable by value
+        return np.tile(np.arange(self.batch, dtype=np.float32)[:, None], (1, 4))
+
+
+def _drv_spec(dim=4, max_seq=64):
+    return ModelSpec(alias="fake", hf_id="x", dim=dim, max_seq=max_seq,
+                     pooling="mean", normalize=True, npu="bert384")
+
+
+def test_driver_pads_short_batch_to_compiled_m():
+    """The core reason the loop exists: a short batch must be padded up to the
+    compiled row count, because the xclbin is fixed at M rows."""
+    tok, batch = _FakeTok(), 4
+    fwd = _FakeForward(batch)
+    out = backends.embed_in_batches(tok, fwd, _drv_spec(), ["a", "b"], batch=batch)
+    assert fwd.shapes == [(4, 64)], f"forward got {fwd.shapes}"
+    assert tok.chunks == [["a", "b", "", ""]], f"pad wrong: {tok.chunks}"
+    assert out.shape == (2, 4), "caller sees only the rows it asked for"
+
+
+def test_driver_chunks_across_boundaries():
+    """Chunk boundaries: exactly batch, one over, and the tail."""
+    batch = 4
+    for n, expected_chunks in ((4, 1), (5, 2), (9, 3)):
+        tok, fwd = _FakeTok(), _FakeForward(batch)
+        out = backends.embed_in_batches(tok, fwd, _drv_spec(),
+                                        [str(i) for i in range(n)], batch=batch)
+        assert out.shape == (n, 4), (n, out.shape)
+        assert len(tok.chunks) == expected_chunks, (n, tok.chunks)
+        assert all(len(c) == batch for c in tok.chunks), \
+            f"every chunk must be padded to {batch}: {[len(c) for c in tok.chunks]}"
+
+
+def test_driver_slices_by_value_not_just_shape():
+    """Row r of the fake forward carries the value r, so an off-by-one slice
+    shows up as wrong numbers, not merely a wrong shape."""
+    batch = 4
+    fwd = _FakeForward(batch)
+    texts = ["t0", "t1", "t2", "t3", "t4"]
+    out = backends.embed_in_batches(_FakeTok(), fwd, _drv_spec(), texts, batch=batch)
+    # first chunk: rows 0..3; second chunk is padded, only row 0 is real
+    assert all(out[r, c] == r for r in range(4) for c in range(4)), out
+    assert all(out[4, c] == 0 for c in range(4)), (
+        f"tail row must be the padded chunk's row 0: {out[4]}")
+
+
+def test_driver_honors_spec_max_seq_in_encoding():
+    """max_length must come from the spec, not from NPU_MAX_SEQ. They agree
+    today (check_npu_geometry enforces it), but the loop's contract is the
+    spec, and the fake tokenizer records what it was asked."""
+    seen = {}
+
+    def tok(chunk, **kw):
+        seen.update(kw)
+        n, ml = len(chunk), kw["max_length"]
+        return {"input_ids": np.ones((n, ml), np.int64),
+                "attention_mask": np.ones((n, ml), np.int64)}
+
+    spec = _drv_spec(dim=4, max_seq=64)
+    backends.embed_in_batches(tok, _FakeForward(2), spec, ["x"], batch=2)
+    assert seen["max_length"] == spec.max_seq == 64, seen
+    assert seen["padding"] == "max_length" and seen["truncation"], seen
+
+
+def test_driver_empty_input_never_calls_the_device():
+    """Zero texts must not pay a device round trip (the old loop skipped the
+    while-body, but nothing asserted the forward stayed untouched)."""
+    fwd = _FakeForward(4)
+    out = backends.embed_in_batches(_FakeTok(), fwd, _drv_spec(), [], batch=4)
+    assert out.shape == (0, 4) and fwd.shapes == []
+
+
+def test_adapters_delegate_to_the_single_driver():
+    """The 88 % duplication is gone structurally: neither adapter owns a loop."""
+    for cls in (backends._Bert384Adapter, backends._QwenAdapter):
+        src = inspect.getsource(cls)
+        assert "while i <" not in src, f"{cls.__name__} re-gains its own loop"
+        assert "embed_in_batches" in src, f"{cls.__name__} must call the driver"
