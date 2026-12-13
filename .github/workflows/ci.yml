@@ -24,6 +24,14 @@ jobs:
       # (F: undefined/unused imports, unused locals); a style sweep there
       # would churn proven benchmark scripts with no behavioural gain.
       - run: ruff check engine && ruff check --select F iron serve
+      # scripts/ is dev tooling that CI itself runs (scripts/check_doc_citations.py
+      # is what keeps CONTEXT.md honest), so it gets the full rule set too. Added
+      # as its OWN step rather than folded into the one above: dw_ci_conformance
+      # treats a modified check as a REMOVED one (checks shift, never vanish), and
+      # "lint scripts/" is a distinct purpose from "lint the shipped surface".
+      # Without this, an F841 in the checker went unnoticed -- found only by hand
+      # during #100 review.
+      - run: ruff check scripts
 
   test:
     runs-on: self-hosted
