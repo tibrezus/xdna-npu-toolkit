@@ -20,6 +20,20 @@ import pytest
 from xdna_npu import enable, runner
 
 
+@pytest.fixture(autouse=True)
+def _never_exec(request, monkeypatch):
+    """Global guard: enable.py re-execs under sudo, and os.execvp would replace
+    the pytest process (or hang on a password prompt). Tests that simulate root
+    rely on production's gate to avoid execvp -- which means a broken gate
+    hangs the suite instead of failing it. This fixture makes any re-exec a
+    loud failure, so the gate becomes a testable behaviour rather than a
+    safety dependency of the suite itself.
+    """
+    def boom(*args):
+        raise AssertionError(f"enable.py attempted a re-exec: {args}")
+    monkeypatch.setattr(os, "execvp", boom)
+
+
 # ─── runner._parse_embed_run: the contract with the subprocess scripts ──────
 
 def run_out(stdout, stderr="", returncode=0):
@@ -145,9 +159,9 @@ def no_root(monkeypatch):
 def test_root_gate_refuses_without_execvp(no_root):
     """Both root-requiring entry points must stop at the gate. The AssertionError
     from the patched execvp IS the pass condition: it proves the gate fired."""
-    with pytest.raises(AssertionError, match="would re-exec"):
+    with pytest.raises(AssertionError, match="re-exec"):
         enable.install_memlock_limits()
-    with pytest.raises(AssertionError, match="would re-exec"):
+    with pytest.raises(AssertionError, match="re-exec"):
         enable.set_power_mode("performance")
 
 
