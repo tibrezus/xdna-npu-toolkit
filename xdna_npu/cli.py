@@ -18,7 +18,7 @@ import sys
 
 from . import __version__
 from .detect import detect
-from .embed import probe_ep
+from .embed import AMD_INDEX, probe_ep
 from .export_model import export_to_onnx
 from .runner import EmbedConfig, run_on_cpu, run_on_npu, status as runner_status
 from .enable import enable
@@ -166,10 +166,10 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
     print(f"  Using Python: {py}")
     uv = shutil.which("uv")
     pip = [uv, "pip", "install", "--python", py, "--extra-index-url",
-           "https://pypi.amd.com/ryzenai_llm/1.7.1/linux/simple/",
+           AMD_INDEX,
            "--index-strategy", "unsafe-best-match"] if uv \
         else [py, "-m", "pip", "install", "--extra-index-url",
-              "https://pypi.amd.com/ryzenai_llm/1.7.1/linux/simple/"]
+              AMD_INDEX]
     print(f"  Installing: {', '.join(['numpy<2'] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS)}")
     rc = subprocess.call(pip + ["numpy<2"] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS)
     if rc != 0:

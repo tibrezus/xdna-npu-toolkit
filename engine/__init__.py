@@ -17,4 +17,8 @@ The NPU path requires GEMM xclbins compiled for a model's specific Linear shapes
 (unlike llama.cpp's universal GGUF loader). See `xdna-embed list` for what is
 compiled, and `xdna-embed info` for device/backend status.
 """
-__version__ = "0.1.0"
+
+# The version's single home is xdna_npu/__init__.py (#94); re-exported here so
+# `xdna-embed --version` cannot drift from `xdna-npu --version`. Intentional
+# cross-package coupling: both packages ship in the one xdna-npu-toolkit wheel.
+from xdna_npu import __version__ as __version__

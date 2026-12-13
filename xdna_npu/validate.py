@@ -53,15 +53,15 @@ def _pacman_installed(pkg: str) -> bool:
     return False
 
 
-def _xrt_plugin_present() -> bool:
-    return os.path.exists("/usr/lib/libxrt_driver_xdna.so.2")
-
-
 XRT_PLUGIN = "/usr/lib/libxrt_driver_xdna.so.2"
 # One of the remedies for an ABI-mismatched plugin needs no root: the mismatch
 # is a user-space problem, so the repo ships a container-local stack. Named
 # in the hint because it is the only remedy runnable on the spot.
 NPU_STACK_SH = "containers/npu-stack/run.sh"
+
+
+def _xrt_plugin_present() -> bool:
+    return os.path.exists(XRT_PLUGIN)
 
 
 def _xrt_plugin_loadable(xrt_smi: str | None = None,
