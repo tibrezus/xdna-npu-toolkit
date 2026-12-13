@@ -111,7 +111,7 @@ def test_writing_a_config_never_mutates_the_template(tmp_path):
     NPU run after a CPU run would silently run on CPU."""
     runner._vaip_config(tmp_path / "a.json", "CPU")
     runner._vaip_config(tmp_path / "b.json", "NPU")
-    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] != "CPU", \
+    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] == original, \
         "a _vaip_config call mutated the module template"
     assert json.loads((tmp_path / "b.json").read_text())["passes"][1]["device"] == "NPU"
     assert json.loads((tmp_path / "a.json").read_text())["passes"][1]["device"] == "CPU"
@@ -189,12 +189,21 @@ def test_memlock_dropin_is_written_and_world_readable(monkeypatch, tmp_path):
     monkeypatch.setattr(enable, "LIMITS_DROPIN",
                         str(tmp_path / "limits.d" / "99-amd-npu.conf"))
     monkeypatch.setattr(enable, "PAM_SUDO", str(tmp_path / "sudo"))
-    path, note = enable.install_memlock_limits()
-    assert path == str(tmp_path / "limits.d" / "99-amd-npu.conf"), path
-    body = open(path).read()
-    assert "memlock   unlimited" in body and "@render" in body, body
-    assert os.stat(path).st_mode & 0o777 == 0o644, oct(os.stat(path).st_mode)
-    assert note == "", note
+
+    # A restrictive umask is what makes the explicit chmod observable: under the
+    # default 022 umask the file is created 0644 either way, so the assertion
+    # could not distinguish "chmod ran" from "chmod was deleted". Set and
+    # restore the real process umask around the call.
+    prior = os.umask(0o077)
+    try:
+        path, note = enable.install_memlock_limits()
+        assert path == str(tmp_path / "limits.d" / "99-amd-npu.conf"), path
+        body = open(path).read()
+        assert "memlock   unlimited" in body and "@render" in body, body
+        assert os.stat(path).st_mode & 0o777 == 0o644, oct(os.stat(path).st_mode)
+        assert note == "", note
+    finally:
+        os.umask(prior)
 
 
 def test_pam_sudo_gets_pam_limits_only_when_missing(monkeypatch, tmp_path):
