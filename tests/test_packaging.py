@@ -49,7 +49,7 @@ nothing in the shipped packages calls it); tests/ and scripts/, which are dev
 tooling outside the wheel (scripts/ needs tomllib itself, so it is NOT
 3.8-safe by design and outside the floor claim stated in pyproject.toml);
 serve/, which SHIPS but is frozen measurement provenance (ADR-0001) -- its
-syntax floor can be neither claimed nor fixed here, so the scan covers the 18
+syntax floor can be neither claimed nor fixed here, so the scan covers every shipped module of
 modules of engine/ + xdna_npu/ and says so.
 
 The metadata tests read pyproject/uv.lock with ``tomllib`` (stdlib 3.11+) and,
@@ -97,6 +97,11 @@ def _name_and_specifier(requirement: str) -> tuple[str, str]:
     m = re.match(r"[A-Za-z0-9._-]+", requirement)
     assert m is not None, f"unparseable requirement {requirement!r}"
     return m.group(0).lower().replace("_", "-"), requirement[m.end():].strip()
+
+
+def _project_name(pyproject: dict) -> str:
+    """PEP 503 name of this project, from its own pyproject."""
+    return pyproject["project"]["name"].replace("_", "-").lower()
 
 
 def _normalize(requirement: str) -> str:
@@ -206,8 +211,10 @@ def test_setuptools_config_ships_the_py_typed_markers():
     assert {"engine", "xdna_npu"} <= set(tool["packages"]), tool["packages"]
     for pkg in ("engine", "xdna_npu"):
         assert "py.typed" in tool.get("package-data", {}).get(pkg, []), (
-            f"[tool.setuptools.package-data] must include \"py.typed\" for "
-            f"{pkg!r}: without it the wheel ships untyped (#97 finding 3)."
+            f"[tool.setuptools.package-data] must name \"py.typed\" for "
+            f"{pkg!r}: this table is the explicit setuptools>=61 floor pin "
+            f"(the artifact test proves the marker ships) -- do not claim a "
+            f"behaviour this declaration does not own (#97 finding 8)."
         )
 
 
@@ -272,7 +279,8 @@ def test_built_wheel_ships_the_py_typed_markers(tmp_path):
     outdir = tmp_path / "dist"
     outdir.mkdir()
     wheel = _build_wheel(outdir, tree)
-    names = zipfile.ZipFile(wheel).namelist()
+    with zipfile.ZipFile(wheel) as zf:
+        names = zf.namelist()
     for pkg in ("engine", "xdna_npu"):
         assert f"{pkg}/py.typed" in names, (
             f"built wheel {wheel.name} does not ship {pkg}/py.typed "
@@ -389,7 +397,7 @@ def test_declared_python_floor_holds_for_the_shipped_packages():
 
     Reads the claim from pyproject.toml so a floor change re-aims the guard;
     only the ">=X.Y" form is understood -- anything else fails loudly rather
-    than being silently accepted. Scope: the 18 modules of engine/ +
+    than being silently accepted. Scope: every module of engine/ +
     xdna_npu/ -- the packages this repo authors. serve/ SHIPS too (it is in
     the wheel), but ADR-0001 freezes it as measurement provenance: it may not
     be rewritten, so its syntax floor can be neither claimed nor fixed here;
@@ -434,6 +442,19 @@ def test_declared_python_floor_holds_for_the_shipped_packages():
                             violations.append(
                                 f"{where} import {mod} needs >={_v(_STDLIB_IMPORTS[root])}"
                             )
+                if (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module in {m for m, _a in _NAMED_APIS}
+                    and any(
+                        a.name in {an for am, an in _NAMED_APIS if am == node.module}
+                        for a in node.names)):
+                    worst = max(
+                        _NAMED_APIS[(node.module, a.name)]
+                        for a in node.names if (node.module, a.name) in _NAMED_APIS)
+                    if floor < worst:
+                        violations.append(
+                            f"{where} from {node.module} import ... "
+                            f"needs >={_v(worst)}")
                 if (
                     isinstance(node, ast.Attribute)
                     and isinstance(node.value, ast.Name)
@@ -547,9 +568,38 @@ def test_uv_lock_resolves_what_pyproject_declares():
         "regenerate with `uv lock`"
     )
 
-    requirements = list(pyproject["project"].get("dependencies", []))
+    # The lock's OWN record of what the project declares, not a global grep.
+    # A global `lock["package"]` scan passed BOTH of the round-1 blockers on
+    # CI: re-introducing `huggingface_hub>=2.6` (the lock forks it to 0.36.2
+    # for <3.10 and 2.6.0 for >=3.10) satisfied `any(...)`, and adding a
+    # dependency that merely happens to appear as someone's transitive dep
+    # (`requests`) was "found" in the lock. Both are invisible drift, and a
+    # guard that passes on the drift it exists to catch is the defect class
+    # this repo fights. So: the NAME SET must agree with pyproject, and EVERY
+    # version the lock pinned for a declared dep must satisfy the declared
+    # specifier -- not just one of them, because the lock may pin several
+    # forks, one per supported Python, and an unsatisfiable fork IS the
+    # unsatisfiable-project bug (#115 finding 2).
+    declared_names = set()
+    requirements = []
+    for req in list(pyproject["project"].get("dependencies", [])):
+        requirements.append(req)
     for extra in pyproject["project"].get("optional-dependencies", {}).values():
         requirements.extend(extra)
+    for req in requirements:
+        declared_names.add(_name_and_specifier(req)[0].replace("_", "-").lower())
+
+    root = [pkg for pkg in lock.get("package", [])
+            if pkg.get("name") == _project_name(pyproject)]
+    assert root, "uv.lock has no entry for this project"
+    locked_names = {pkg["name"] for pkg in
+                    root[0].get("metadata", {}).get("requires-dist", [])}
+    assert locked_names == declared_names, (
+        "uv.lock records a different dependency set than pyproject declares: "
+        f"lock-only {sorted(locked_names - declared_names)}, "
+        f"declared-only {sorted(declared_names - locked_names)} -- "
+        "regenerate with `uv lock`"
+    )
 
     locked_versions: dict[str, set[str]] = {}
     for pkg in lock.get("package", []):
@@ -559,19 +609,22 @@ def test_uv_lock_resolves_what_pyproject_declares():
     problems = []
     for req in requirements:
         name, spec = _name_and_specifier(req)
-        versions = locked_versions.get(name)
+        key = name.replace("_", "-").lower()
+        versions = locked_versions.get(key)
         if not versions:
             problems.append(f"{req}: not in uv.lock at all")
             continue
-        if spec and not any(v in SpecifierSet(spec) for v in versions):
-            problems.append(
-                f"{req}: locked versions {sorted(versions)} satisfy no part of {spec!r}"
-            )
+        if spec:
+            bad = sorted(v for v in versions if v not in SpecifierSet(spec))
+            if bad:
+                problems.append(
+                    f"{req}: the lock pins {sorted(versions)} but "
+                    f"{bad} violates {spec!r} -- a fork of this dependency is "
+                    f"unsolvable under the declared specifier (#115 finding 2)")
     assert not problems, (
         "uv.lock does not resolve what pyproject declares -- regenerate with "
-        "`uv lock` (#115 review finding 2):\n" + "\n".join(problems)
+        "`uv lock` (#115 finding 2):\n" + "\n".join(problems)
     )
-
     uv = shutil.which("uv")
     if uv is None:
         return  # tier 2 above is the assertion; CI never reaches past it

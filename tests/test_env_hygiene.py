@@ -12,9 +12,13 @@ Every mutation probe in this repo's history is only valid if it probed the
 SECOND. A probe that loads the first reports GREEN for a fix that is absent --
 a false pass, worse than a false failure because it ends the investigation.
 
-No `Path.is_relative_to` here: that is 3.9+, and `pyproject.toml` still declares
-`requires-python = ">=3.8"` (the claim #97 is about), so a 3.9-only call in the
-suite would contradict it. Nor is "inside the repo tree" the right predicate:
+No `Path.is_relative_to` here: that API is 3.9+, and the suite must not use a
+construct newer than the floor `pyproject.toml` declares (a claim #97 audits,
+and which `tests/test_packaging.py` checks for the shipped packages) -- a
+3.9-only call would contradict a 3.8 floor. The reason is stated WITHOUT the
+version number on purpose: the declared floor moved to >=3.9 under #97, and
+prose that restates it goes stale on the next change. Nor is "inside the repo
+tree" the right predicate:
 a repo-local `.venv/lib/.../site-packages/xdna_npu` IS inside the tree and IS
 the wrong copy. The assertion is the EXACT expected path.
 """
