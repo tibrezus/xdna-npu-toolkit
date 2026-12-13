@@ -273,9 +273,9 @@ def cmd_list(args):
         print(f"{s.alias:<14} {s.hf_id:<46} {s.dim:>5} {s.pooling:<11} {npu_state:<5}")
     print()
     print(_c("Models with an NPU adapter name have compiled bf16 GEMM kernels "
-                     "and run on the NPU. Others are CPU-only (use --backend cpu). "
-                     "Arbitrary HuggingFace ids also work on CPU, e.g. "
-                     "-m intfloat/multilingual-e5-small."))
+             "and run on the NPU. Others are CPU-only (use --backend cpu). "
+             "Arbitrary HuggingFace ids also work on CPU, e.g. "
+             "-m intfloat/multilingual-e5-small.", DIM))
 
 
 def cmd_info(args):
@@ -312,8 +312,8 @@ def cmd_info(args):
         if s.npu:
             print(f"    - {s.alias:<12} (adapter: {s.npu})  {_c('ready', GREEN) if present else _c('device missing', YELLOW)}")
     print()
-    print(_c("dim", "Tip: run `xdna-npu doctor` for the full stack diagnostic, "
-                     "`xdna-npu enable` (root) to fix memlock/power."))
+    print(_c("Tip: run `xdna-npu doctor` for the full stack diagnostic, "
+             "`xdna-npu enable` (root) to fix memlock/power.", DIM))
 
 
 # ─── arg parser ──────────────────────────────────────────────────────────────

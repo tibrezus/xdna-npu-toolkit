@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 
 from xdna_npu import ansi
+from engine import cli as engine_cli
+from xdna_npu import cli as ansi_home_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = "xdna_npu/ansi.py"
@@ -104,3 +106,106 @@ def test_both_clis_resolve_the_same_function_object():
     assert xdna_npu.cli._c is ansi.c
     assert engine.cli._c is ansi.c
     assert xdna_npu.cli._c.__module__ == "xdna_npu.ansi"
+
+
+def _colour_calls(mod):
+    """Every `_c(...)` call site in a CLI module, from its source AST.
+
+    The two blockers #98 shipped with were call-site errors, not signature
+    errors: one call lost its code argument (`TypeError` at runtime) and one
+    was never flipped at all (the old `(code, text)` order, so the colour NAME
+    "dim" became the payload and the payload lost its colour). A helper-level
+    test cannot see either, so the call sites themselves are the unit under
+    test.
+    """
+    tree = ast.parse(Path(mod.__file__).read_text(encoding="utf-8"))
+    return [n for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id == "_c"]
+
+
+COLOUR_NAMES = {"GREEN", "RED", "YELLOW", "BLUE", "CYAN", "BOLD", "DIM", "RESET"}
+
+
+def test_every_colour_call_takes_exactly_text_and_code():
+    """Arity, not just order: a call that drops the code argument type-checks
+    nowhere and crashes the command at run time."""
+    offenders = []
+    for mod in (ansi_home_cli, engine_cli):
+        for call in _colour_calls(mod):
+            if len(call.args) != 2 or call.keywords:
+                offenders.append(f"{mod.__name__}:{call.lineno} "
+                                 f"{len(call.args)} args, {len(call.keywords)} kwargs")
+    assert not offenders, "_c() must be called with exactly (text, code): " + \
+        "; ".join(offenders)
+
+
+def test_no_colour_call_passes_a_colour_NAME_as_the_text():
+    """The inverted-order signature: the old engine helper took the colour NAME
+    (`'dim'`) first, so an unflipped site renders the literal word `dim` and
+    silently drops the styling. Both parameters are str, so nothing else can
+    catch it -- and the two CLIs' opposite orders is exactly the hazard this
+    issue exists to remove, so the check is pinned while the vocabulary is
+    unified rather than left to review."""
+    offenders = []
+    for mod in (ansi_home_cli, engine_cli):
+        for call in _colour_calls(mod):
+            first = call.args[0]
+            if (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                    and first.value.strip().lower() in {n.lower() for n in COLOUR_NAMES}):
+                offenders.append(f"{mod.__name__}:{call.lineno} text={first.value!r}")
+    assert not offenders, "colour NAME passed as the text (old (code, text) order): " + \
+        "; ".join(offenders)
+
+
+def test_no_colour_call_inlines_an_escape_or_a_colour_literal():
+    """The code argument must be a name, never a string literal: a fresh
+    `"\\033[32m"` or `"dim"` at a call site re-forks the vocabulary where the
+    escape-bytes scan alone cannot see it (a bare `"dim"` IS the old order's
+    payload/argument confusion). A name is not resolved further: `xdna_npu/cli.py`
+    legitimately binds `color = GREEN if ... ` into a local, and requiring the
+    name itself to be a shared constant would be a claim the test cannot make.
+    """
+    offenders = []
+    for mod in (ansi_home_cli, engine_cli):
+        for call in _colour_calls(mod):
+            if isinstance(call.args[1], ast.Constant):
+                offenders.append(f"{mod.__name__}:{call.args[1].lineno} "
+                                 f"literal code {call.args[1].value!r}")
+    assert not offenders, "code argument must be a shared constant name, not a " \
+        f"literal: {offenders}"
+
+
+def test_engine_list_and_info_render_the_styled_text(monkeypatch):
+    """The two commands that carried the defects, EXECUTED, not inspected.
+
+    A helper-level test passes for both shipped bugs: one call dropped its
+    code argument (a TypeError only at run time) and one was never flipped
+    (the literal word `dim` printed instead of dimmed prose). Redirecting
+    into a stream that reports isatty() lets the TTY branch run for real,
+    which capsys alone cannot do (it is never a tty).
+    """
+    import argparse
+    import io
+    from engine import cli as ecli
+
+    def render(fn):
+        class _Tty(io.StringIO):
+            def isatty(self_inner):
+                return True
+
+        buf = _Tty()
+        monkeypatch.setattr(sys, "stdout", buf)
+        try:
+            fn(argparse.Namespace())
+        finally:
+            monkeypatch.undo()      # restore stdout even if the command raises
+        return buf.getvalue()
+
+    out = render(ecli.cmd_list)
+    assert "\033[2mModels with an NPU adapter name" in out, repr(out[-200:])
+    assert "\033[2mdim\033[0m" not in out, repr(out[-200:])
+
+    out = render(ecli.cmd_info)
+    assert "\033[2mTip: run `xdna-npu doctor`" in out, repr(out[-200:])
+    assert "\033[2mdim\033[0m" not in out, repr(out[-200:])
