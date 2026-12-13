@@ -31,7 +31,8 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
 | `engine/backends.py` | 649 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
 | `engine/server.py` | 414 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
-| `engine/cli.py` | 406 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+
+| `engine/cli.py` | 398 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 205 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 
@@ -39,9 +40,11 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/validate.py` | 268 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 157 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 142 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+
 | `xdna_npu/embed.py` | 292 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
 | `xdna_npu/runner.py` | 469 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 353 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/cli.py` | 341 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
 
 Untested entirely: `xdna_npu/{cli,enable,runner,export_model}.py`, all of `ioctl.py`
@@ -162,6 +165,17 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    it dynamically (`[tool.setuptools.dynamic] version = {attr = ...}`), and a test
    asserts no production module ASSIGNS `__version__` except that one -- a value scan
    cannot catch a re-export of a DIFFERENT version, a binding scan can.
+
+   A THIRD, same-direction reason (#98): `engine/cli.py` and `xdna_npu/cli.py` import
+   the colour vocabulary from `xdna_npu/ansi.py` (`c` plus the escape constants; both
+   keep the local name `_c` as a thin alias for call-site readability). Before #98 two
+   private `_c` helpers existed with OPPOSITE parameter orders (engine `(code, text)`,
+   xdna_npu `(text, color)`), both params `str`, so a swapped call site type-checked and
+   rendered garbage. The TTY gate is preserved verbatim (`sys.stdout.isatty()` only —
+   no NO_COLOR/TERM handling ever existed; unifying the vocabulary is not non-tty-safety,
+   that follow-up would need its own issue). `ansi.py` is stdlib-only; no cycle (still:
+   `xdna_npu` imports nothing from `engine`), and `tests/test_ansi.py` pins the order,
+   the single home (AST scan) and the shared function identity.
 3. "Is the AMD VitisAI stack installed?" has **three** answers with **different
    criteria**: `xdna_npu/embed.py` `probe_ep` checks `site` + `voe` only (it wants
    one actionable message); `xdna_npu/runner.py`'s `__main__` demo checks
@@ -180,10 +194,14 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    `xdna_npu/timeouts.py` (`PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT`; ADR-0004).
    Inside `xdna_npu`, `enable`, `validate`, `verdict`, `embed` and `runner`
    import it — plain intra-package imports. Across the boundary, `engine/cli.py`
-   imports `MODEL_RUN_TIMEOUT`: the THIRD direct `engine -> xdna_npu` import
-   site, alongside `engine/backends.py`'s `xdna_npu.ioctl` and `engine/__init__.py`'s
-   version re-export (items 2 and 3), legal for the same reasons (no reverse
-   import; `xdna_npu.timeouts` is stdlib-only). Single-site bounds deliberately
+   imports `MODEL_RUN_TIMEOUT`, legal for the same reasons (no reverse
+   import; `xdna_npu.timeouts` is stdlib-only). Listed by SET, not by ordinal:
+   the direct `engine -> xdna_npu` edges are `engine/backends.py`'s
+   `xdna_npu.ioctl` (item 2), `engine/__init__.py`'s version re-export (the
+   other reason under item 2 above), `engine/cli.py`'s `xdna_npu.ansi` (the
+   third reason under item 2), and `engine/cli.py`'s `xdna_npu.timeouts` (here).
+   An ordinal for that list went stale the moment #98 added an edge, which is
+   why it is written as a set. Single-site bounds deliberately
    stay local (`IMPORT_PROBE_TIMEOUT` in `runner.py`, `INSTALL_TIMEOUT` in
    `xdna_npu/embed.py`, the EP probe's 240, `export_model.py`'s 600): centralising a
    fact with no second consumer is indirection, not de-duplication.
