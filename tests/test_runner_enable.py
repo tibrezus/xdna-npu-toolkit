@@ -1,0 +1,275 @@
+"""Device-independent tests for runner.py and enable.py (#86).
+
+Both modules are mostly subprocess calls into the AMD stack, which cannot be
+covered without a device. What can be covered -- and what matters -- is the
+decision layer around them: parsing the subprocess output that decides whether
+an embed run worked, the VAIP config whose device field selects the target,
+the `xrt-smi examine` BDF extraction, and enable.py's root gate.
+
+WARNING honoured by construction: enable._ensure_root calls os.execvp, which
+would REPLACE the pytest process. Every test below patches os.geteuid and/or
+os.execvp before any enable code runs, so no test can re-exec or write /etc.
+"""
+
+import json
+import os
+import subprocess
+
+import pytest
+
+from xdna_npu import enable, runner
+
+
+# ─── runner._parse_embed_run: the contract with the subprocess scripts ──────
+
+def run_out(stdout, stderr="", returncode=0):
+    proc = subprocess.CompletedProcess(args=["x"], returncode=returncode,
+                                       stdout=stdout, stderr=stderr)
+    return runner._parse_embed_run(proc, "the text", device="NPU")
+
+
+def test_markers_are_parsed_from_stdout_or_stderr():
+    """__EMB__/__MS__ are the channel between the embed script and the caller,
+    and the parser scans both streams: a script that logs to stderr is still
+    understood."""
+    ok = run_out("__EMB__ [0.1, 0.2, 0.3]\n__MS__ 12.5")
+    assert ok.dim == 3 and ok.ms == 12.5 and not ok.error, ok
+    assert ok.embedding == [0.1, 0.2, 0.3] and ok.device == "NPU"
+
+    to_stderr = run_out("", "__EMB__ [1.0, 2.0]\n__MS__ 0.25")
+    assert to_stderr.dim == 2 and to_stderr.ms == 0.25 and not to_stderr.error, to_stderr
+
+
+def test_malformed_marker_degrades_instead_of_raising():
+    """A non-numeric __MS__ or non-JSON __EMB__ must not crash the caller: the
+    run reports nothing produced (dim 0), and the raw output still reaches
+    `embed --json` for the user to read."""
+    bad = run_out("__EMB__ not-json\n__MS__ not-a-float")
+    assert bad.dim == 0 and bad.ms == 0.0 and not bad.error, bad
+
+
+def test_nonzero_exit_without_a_marker_becomes_an_error():
+    """Returncode != 0 with no marker: the output tail becomes the error, so a
+    segfault or an ImportError is surfaced instead of an empty embedding that
+    looks like a successful run."""
+    crash = run_out("Traceback...\nImportError: no onnxruntime", returncode=1)
+    assert crash.error and "exit 1" in crash.error, crash.error
+    assert crash.dim == 0
+
+
+def test_specific_markers_win_over_the_generic_exit_message():
+    """__ERR__ / __TOKERR__ carry the script's own diagnosis (wrong model,
+    missing tokenizer) and must not be overwritten by 'process exit N' -- that
+    generic message is what hid the real cause when #5 first surfaced."""
+    e = run_out("__ERR__ no onnx model found", returncode=3)
+    assert e.error == "no onnx model found", e.error
+
+    t = run_out("__TOKERR__ tokenizer.json missing")
+    assert t.error == "tokenizer error: tokenizer.json missing", t.error
+
+
+def test_exit_zero_and_repeated_markers():
+    """Returncode 0 and None must not synthesise an error. Repeated markers:
+    the last one wins, because the scripts print progress lines before the
+    final value."""
+    assert run_out("__EMB__ [1.0]", returncode=0).error == ""
+    assert run_out("__EMB__ [1.0]", returncode=None).error == ""
+    twice = run_out("__MS__ 100\n__MS__ 7.5\n__EMB__ [1.0]")
+    assert twice.ms == 7.5, twice.ms
+
+
+# ─── runner._vaip_config: selects the device the run uses ──────────────────
+
+def test_vaip_config_targets_the_requested_device(tmp_path):
+    """The device is patched into passes[1].device of a copy of the PHX
+    template -- the field that, pointing at the wrong target, is what made a
+    CPU reference run pretend to be an NPU run (#5's failure class)."""
+    path = tmp_path / "vaip_config.json"
+    written = runner._vaip_config(path, "CPU")
+    assert written == str(path)
+    cfg = json.loads(path.read_text())
+    assert cfg["passes"][1]["device"] == "CPU", cfg["passes"]
+
+
+def test_writing_a_config_never_mutates_the_template(tmp_path):
+    """The template is a module constant shared by every call. A shallow copy
+    would leave the first call's device baked in for every later run, so an
+    NPU run after a CPU run would silently run on CPU."""
+    runner._vaip_config(tmp_path / "a.json", "CPU")
+    runner._vaip_config(tmp_path / "b.json", "NPU")
+    assert runner.VAIP_CONFIG_DEVICE_PHX["passes"][1]["device"] != "CPU", \
+        "a _vaip_config call mutated the module template"
+    assert json.loads((tmp_path / "b.json").read_text())["passes"][1]["device"] == "NPU"
+    assert json.loads((tmp_path / "a.json").read_text())["passes"][1]["device"] == "CPU"
+
+
+def test_custom_op_lib_path_shape():
+    """ONNX Runtime loads the VitisAI custom-op library from exactly
+    <site-packages>/voe/lib/libcustom_op_library.so, and status() reports
+    presence from this path -- a wrong guess reads as 'stack not installed'."""
+    assert runner._custom_op_lib("/sp") == "/sp/voe/lib/libcustom_op_library.so"
+
+
+def test_status_answers_without_running(monkeypatch):
+    """`embed status` is what users run when a run fails, on a machine that may
+    have no NPU and no 3.12 at all: it must answer with paths and booleans,
+    never by loading a model."""
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    st = runner.status()
+    assert st["python3.12"] is None
+    assert st["vitisai_stack_installed"] is False
+    assert st["custom_op_lib"] is None
+    assert "embed-setup" in st["note"], st["note"]
+
+    monkeypatch.setattr(runner, "find_python312", lambda: "/usr/bin/python3.12")
+    monkeypatch.setattr(runner, "site_packages_of", lambda py: "/nope/sp")
+    st2 = runner.status()
+    assert st2["python3.12"] == "/usr/bin/python3.12"
+    assert st2["vitisai_stack_installed"] is False, st2
+    assert st2["custom_op_lib"] == "/nope/sp/voe/lib/libcustom_op_library.so"
+
+
+# ─── enable.py ─────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def no_root(monkeypatch):
+    """Claim non-root, and make any re-exec loud instead of replacing the
+    pytest process. Without the execvp patch, a test of the root gate would
+    sudo-re-exec the test runner."""
+    def boom(*args):
+        raise AssertionError(f"would re-exec: {args}")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "execvp", boom)
+
+
+def test_root_gate_refuses_without_execvp(no_root):
+    """Both root-requiring entry points must stop at the gate. The AssertionError
+    from the patched execvp IS the pass condition: it proves the gate fired."""
+    with pytest.raises(AssertionError, match="would re-exec"):
+        enable.install_memlock_limits()
+    with pytest.raises(AssertionError, match="would re-exec"):
+        enable.set_power_mode("performance")
+
+
+def test_root_gate_message_names_the_action(monkeypatch, capsys):
+    """The refusal must say WHICH action needs privilege, so the user knows what
+    to sudo rather than seeing a bare permission error later."""
+    def boom(*args):
+        raise AssertionError("re-exec")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "execvp", boom)
+    try:
+        enable._ensure_root("installing memlock limits drop-in")
+    except AssertionError:
+        pass
+    err = capsys.readouterr().err
+    assert "requires root" in err and "memlock" in err, err
+
+
+def test_memlock_dropin_is_written_and_world_readable(monkeypatch, tmp_path):
+    """As root (simulated), the drop-in must land at the limits.d path, be
+    mode 0644 (pam reads it as any user), and carry the memlock lines -- an
+    empty or unreadable file is the silent half of 'enable did nothing'."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(enable, "LIMITS_DIR", str(tmp_path / "limits.d"))
+    monkeypatch.setattr(enable, "LIMITS_DROPIN",
+                        str(tmp_path / "limits.d" / "99-amd-npu.conf"))
+    monkeypatch.setattr(enable, "PAM_SUDO", str(tmp_path / "sudo"))
+    path, note = enable.install_memlock_limits()
+    assert path == str(tmp_path / "limits.d" / "99-amd-npu.conf"), path
+    body = open(path).read()
+    assert "memlock   unlimited" in body and "@render" in body, body
+    assert os.stat(path).st_mode & 0o777 == 0o644, oct(os.stat(path).st_mode)
+    assert note == "", note
+
+
+def test_pam_sudo_gets_pam_limits_only_when_missing(monkeypatch, tmp_path):
+    """`sudo` must honour limits.d, else the drop-in has no effect for sudo
+    invocations. Appending twice would corrupt the PAM stack, so an existing
+    pam_limits.so line means 'add nothing'."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(enable, "LIMITS_DIR", str(tmp_path / "limits.d"))
+    monkeypatch.setattr(enable, "LIMITS_DROPIN", str(tmp_path / "limits.d" / "x.conf"))
+    pam = tmp_path / "sudo"
+    monkeypatch.setattr(enable, "PAM_SUDO", str(pam))
+
+    pam.write_text("session required pam_limits.so\n")
+    _, note = enable.install_memlock_limits()
+    assert note == "", note
+    assert pam.read_text() == "session required pam_limits.so\n"
+
+    pam.write_text("auth include sudo\n")
+    _, note = enable.install_memlock_limits()
+    assert "pam_limits.so" in note, note
+    assert pam.read_text().count("pam_limits.so") == 1, pam.read_text()
+
+
+def test_missing_pam_file_is_not_fatal(monkeypatch, tmp_path):
+    """Arch without /etc/pam.d/sudo: the memlock drop-in is still the deliverable
+    and must be reported; a missing PAM file is a note-less success, not an
+    error that loses the drop-in."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(enable, "LIMITS_DIR", str(tmp_path / "limits.d"))
+    monkeypatch.setattr(enable, "LIMITS_DROPIN", str(tmp_path / "limits.d" / "x.conf"))
+    monkeypatch.setattr(enable, "PAM_SUDO", str(tmp_path / "absent"))
+    path, note = enable.install_memlock_limits()
+    assert os.path.exists(path), path
+    assert note == "", note
+
+
+def test_power_mode_needs_xrt_smi_before_root(monkeypatch):
+    """xrt-smi missing -> a clear 'install the xrt package' error. This check
+    runs BEFORE the root gate on purpose: telling a user to install a package
+    should not require them to sudo first."""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="xrt-smi not found"):
+        enable.set_power_mode("performance")
+
+
+def test_bdf_is_extracted_from_examine_output():
+    """configure needs the device BDF; without it xrt-smi may target another
+    accelerator, and a mangled regex silently produces a device-less command."""
+    assert enable._parse_bdf("Available devices: [0000:c8:00.1] amdnpu") == "0000:c8:00.1"
+    assert enable._parse_bdf("no device here") is None
+    assert enable._parse_bdf("[zzzz:c8:00.1]") is None      # not hex
+
+
+def test_set_power_mode_targets_the_bdf_and_fails_loudly(monkeypatch, tmp_path):
+    """As root (simulated), the configure call must carry -d <bdf> and the
+    mode, and a non-zero return must raise rather than report success -- a
+    silently failed power mode leaves clocks at 'default', which is the
+    slow-runs symptom rather than an obvious error."""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    calls = []
+
+    def fake_run(cmd, *a, **k):
+        calls.append(cmd)
+        # examine answers with the BDF the real xrt-smi prints; configure fails
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "examine":
+            r.stdout = "Available devices: [0000:c8:00.1] amdnpu"
+        if cmd[1] == "configure":
+            r.returncode = 1
+            r.stderr = "device busy"
+        return r
+
+    monkeypatch.setattr(enable.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="configure failed"):
+        enable.set_power_mode("performance")
+    configure = [c for c in calls if "configure" in c]
+    assert configure, calls
+    assert "-d" in configure[0] and "0000:c8:00.1" in configure[0], configure[0]
+    assert "performance" in configure[0], configure[0]
+
+
+def test_enable_collects_both_failures_instead_of_stopping(monkeypatch):
+    """memlock and power mode are independent fixes: `enable` reports each
+    outcome so one failure does not hide whether the other worked."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: (_ for _ in ()).throw(PermissionError("read-only /etc")))
+    monkeypatch.setattr(enable, "set_power_mode", lambda mode: "performance")
+    res = enable.enable()
+    assert res["power_mode"] == "performance", res
+    assert "read-only /etc" in res["memlock_error"], res
+    assert "login shell" in res["note"], res
