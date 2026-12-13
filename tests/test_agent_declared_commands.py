@@ -1,0 +1,430 @@
+"""AGENTS.md's declared commands are the local CI mirror (gate 9).
+
+`#113`: the Test command was filled in, but Lint and Build were still the
+adopt template's placeholder text, so the preflight had nothing to run for
+lint and the local mirror silently covered only tests. The consequence of an
+undeclared mirror is that lint breakage is discovered in CI -- exactly what
+Local-first forbids -- and nobody records which ruff invocation is the
+project's.
+
+So the declaration is checked the same way CONTEXT.md's citations are (#100):
+drift in the prose that is supposed to keep the system honest is a failure,
+not a preference.
+
+Two structural facts this file pins (both measured, not assumed):
+
+* adopt's own value capture (`_dw_cfg_declared` in the dev-workflow skill's
+  scripts/adopt.sh) reads ``^- **<Label> command:** `([^`]*)``` -- the FIRST
+  backticked span, with backticks inside a value unrepresentable -- and a
+  re-adopt replaces everything between the BEGIN/END markers with the skill
+  template, preserving only the backticked values. So the parser here MUST
+  be backtick-span-delimited (trailing prose on the line is adopt's template
+  text, regenerated on every re-adopt, never part of the declaration), and
+  every load-bearing rationale must live BELOW the END marker or the next
+  re-adopt silently deletes it.
+* ci.yml run steps come in three shapes -- inline (``- run: cmd``), named
+  (``- name: x`` with ``run:`` on its own line) and block scalars
+  (``run: |`` / ``run: >-``) -- and a parser that only matches
+  ``- run: <one line>`` silently under-reads the workflow. Every equality
+  check below is therefore only as honest as the parser, so the parser's
+  completeness is itself tested.
+"""
+
+import re
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def declared(label: str, text: str | None = None) -> str:
+    """The backticked value after ``- **<label> command:**`` in AGENTS.md.
+
+    Matches adopt's own capture shape (scripts/adopt.sh `_dw_cfg_declared`):
+    the FIRST backticked span on the line, and nothing else. Trailing prose
+    after the closing backtick is template text a re-adopt regenerates, never
+    part of the declaration; a backtick inside a value is unrepresentable
+    (adopt's sed truncates at the first one), so the value grammar is
+    "no backticks, no newlines".
+    """
+    if text is None:
+        text = (REPO / "AGENTS.md").read_text()
+    m = re.search(rf"^- \*\*{label} command:\*\* `([^`\n]+)`", text, flags=re.M)
+    assert m, (
+        f"AGENTS.md has no `- **{label} command:** `value`` line in adopt's "
+        "grammar (first backticked span). adopt cannot read the declaration "
+        "either -- _dw_cfg_declared uses the same shape -- so re-adopt would "
+        "seed a placeholder over whatever is on that line."
+    )
+    return m.group(1)
+
+
+# ── ci.yml run-step extraction ──────────────────────────────────────────────
+
+RUN_LINE = re.compile(r"^(\s*)(?:- )?run:(?: (.+))?$")
+BLOCK_INTRO = {"|", "|-", "|+", ">", ">-", ">+"}
+
+
+def ci_run_values(wf: str) -> list[str]:
+    """Every `run:` value in a GitHub Actions workflow, in file order.
+
+    Covers the three step shapes CI actually uses: inline (``- run: cmd``),
+    named (``- name: x`` with ``run:`` on the next line) and block scalars
+    (``run: |``, ``run: >-`` -- continuation lines are indented deeper than
+    the key). Returns one shell text per step; use shell_parts() to split it.
+    """
+    lines = wf.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        m = RUN_LINE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        key_indent = len(m.group(1))
+        inline = (m.group(2) or "").strip()
+        if inline and inline not in BLOCK_INTRO:
+            out.append(inline)
+            i += 1
+            continue
+        # block scalar (or a bare `run:` key): consume the deeper-indented
+        # continuation lines wholesale, so a `run:`-shaped line inside the
+        # block is content, not a new step.
+        chunk: list[str] = []
+        j = i + 1
+        while j < len(lines):
+            line = lines[j]
+            if not line.strip():
+                j += 1
+                continue
+            if len(line) - len(line.lstrip()) <= key_indent:
+                break
+            chunk.append(line.strip())
+            j += 1
+        if chunk:
+            out.append("\n".join(chunk))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def shell_parts(step: str) -> list[str]:
+    """Split a run value into its shell commands (newlines and `&&`)."""
+    parts: list[str] = []
+    for chunk in step.splitlines():
+        parts.extend(p.strip() for p in chunk.split("&&"))
+    return [p for p in parts if p]
+
+
+def ci_job_lines(wf: str, job: str) -> str:
+    """One top-level job's slice of the workflow (its `  <job>:` key onward)."""
+    lines = wf.splitlines()
+    start = next(
+        (i for i, ln in enumerate(lines) if re.match(rf"^  {job}:\s*$", ln)), None
+    )
+    assert start is not None, f"no `  {job}:` job in the workflow"
+    end = next(
+        (i for i in range(start + 1, len(lines)) if re.match(r"^  \S", lines[i])),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+def ci_workflow() -> str:
+    return (REPO / ".github" / "workflows" / "ci.yml").read_text()
+
+
+# ── the declarations themselves ─────────────────────────────────────────────
+
+
+def test_declared_commands_are_not_adopt_placeholders():
+    for label in ("Lint", "Build", "Test"):
+        value = declared(label)
+        assert not value.startswith("("), (
+            f"{label} command is still adopt's placeholder text: {value!r} -- "
+            "an undeclared mirror means lint/build breakage is found in CI, "
+            "which the Local-first rule forbids (#113)"
+        )
+
+
+def test_declared_value_is_the_backticked_span_not_the_line():
+    """declared() must see the value adopt preserves, not everything to
+    end-of-line. adopt writes template prose AFTER the value (every re-adopt
+    re-prints it), and that prose may itself contain `none` or a real
+    command -- neither is the declaration. Measured on the pre-fix parser:
+    `Build command: `uv build --wheel` -- declared, not `none`: ...` parsed
+    as the whole line, so a literal `none` later in the prose was invisible
+    and a real command earlier in the prose counted as declared."""
+    # `none` FIRST in the prose, the real command later: the parser must see
+    # `none`, not the command.
+    none_first = (
+        "- **Build command:** `none` -- CI builds via `pip install .`; "
+        "was: `uv build --wheel`\n"
+    )
+    assert declared("Build", none_first) == "none"
+    # a real command with trailing prose: the prose is not part of the value.
+    with_prose = (
+        "- **Lint command:** `ruff check .` -- mirrors CI's lint steps\n"
+    )
+    assert declared("Lint", with_prose) == "ruff check ."
+    # adopt's placeholder form stays detectable.
+    placeholder = (
+        "- **Test command:** `(declare the test command here, or none if "
+        "CI-only by design)`\n"
+    )
+    assert declared("Test", placeholder).startswith("(")
+
+
+def test_lint_and_test_are_real_local_commands():
+    # `none` is adopt's marker for "no local suite"; for Lint/Test that would
+    # disable the local mirror entirely -- the defect this file exists for.
+    for label in ("Lint", "Test"):
+        assert declared(label) != "none", f"{label} command declared 'none'"
+
+
+def test_build_is_deliberately_none_because_ci_builds():
+    """Build is CI-first by decision, recorded in AGENTS.md below the managed
+    block. Two facts make the decision checkable here instead of prose:
+
+    * the declaration really is `none` -- a declared local builder runs in
+      dw_preflight immediately before pytest and leaves `build/` +
+      `*.egg-info` residue importable as metadata, the exact mechanism behind
+      #111's faked version check;
+    * CI's test job really does build the project from source, so a build
+      break is still caught on every push (the `pip install .` install lines).
+    """
+    assert declared("Build") == "none", (
+        "Build must stay `none` (CI-first: ci.yml's test job builds via "
+        "`pip install .`) unless CI gains a dedicated build step -- then "
+        "declare that builder here. A local builder in the preflight "
+        "re-creates #111's importable-residue hazard."
+    )
+    builds = [
+        p
+        for s in ci_run_values(ci_workflow())
+        for p in shell_parts(s)
+        if re.match(r"pip install \.( |$)", p)
+    ]
+    assert builds, (
+        "ci.yml no longer installs the project from source, so the 'Build: "
+        "none' justification is void -- add the build back to CI and declare "
+        "the builder, or revert to a declared local builder. A justification "
+        "that nothing checks is prose, not a decision."
+    )
+
+
+# ── lint: one-for-one with CI, in CI's order ────────────────────────────────
+
+
+def test_declared_lint_equals_ci_ruff_invocations_in_order():
+    """The declaration mirrors ci.yml's ruff steps one-for-one, in CI's
+    order, compared as ORDERED lists in BOTH directions.
+
+    A set-membership check (`invocation in declared_string`) cannot see
+    reordering, a stale extra declaration, or a prefix collision
+    (`ruff check scripts_extra` contains `ruff check scripts`), so none of
+    those may pass. The declaration must also be ruff-only: no other tool's
+    scope may ride the Lint line. And the job must not contain anything this
+    check silently ignores -- a renamed runner (`uvx ruff ...`) would
+    otherwise drop out of the comparison invisibly.
+    """
+    wf = ci_workflow()
+    lint_job = ci_job_lines(wf, "lint")
+    ci_ruff = [
+        p for s in ci_run_values(lint_job) for p in shell_parts(s)
+        if p.startswith("ruff check")
+    ]
+    assert ci_ruff, "no ruff step found in ci.yml's lint job -- parser broken"
+    ignored = [
+        p for s in ci_run_values(lint_job) for p in shell_parts(s)
+        if not (p.startswith("ruff check") or p.startswith("pip install"))
+    ]
+    assert not ignored, (
+        f"ci.yml's lint job runs steps this check ignores: {ignored} -- "
+        "extend the comparison; a silently-skipped step is an invisible miss"
+    )
+    declared_ruff = [p.strip() for p in declared("Lint").split("&&")]
+    non_ruff = [p for p in declared_ruff if not p.startswith("ruff check")]
+    assert not non_ruff, (
+        f"non-ruff commands on the declared Lint line: {non_ruff} -- the "
+        "Lint line declares the lint scope, nothing else"
+    )
+    assert ci_ruff == declared_ruff, (
+        "the declared Lint command and ci.yml's ruff invocations diverged "
+        "(content or order):\n"
+        f"  ci.yml:   {ci_ruff}\n"
+        f"  declared: {declared_ruff}\n"
+        "the declaration must mirror CI one-for-one, in CI's order"
+    )
+
+
+def _rule_set(part: str) -> str | None:
+    """The value of `--select` in a ruff invocation (both `--select F` and
+    `--select=F`), or None when the step names no rule set."""
+    tokens = part.split()
+    for i, t in enumerate(tokens):
+        if t == "--select":
+            return tokens[i + 1] if i + 1 < len(tokens) else ""
+        if t.startswith("--select="):
+            return t.split("=", 1)[1]
+    return None
+
+
+def test_declared_lint_respects_the_frozen_boundary():
+    """ADR-0001: serve/ and iron/ are frozen measurement records, so EVERY
+    declared step that names one must carry EXACTLY the F subset -- parsed
+    as the flag's own value, not a substring (`--select F` is a prefix of
+    `--select F,E,W`; the substring check let a style sweep pass)."""
+    parts = [p.strip() for p in declared("Lint").split("&&")]
+    for frozen in ("serve", "iron"):
+        steps = [
+            p for p in parts
+            if any(t.rstrip("/") == frozen for t in p.split())
+        ]
+        assert steps, f"{frozen} missing from the declared lint command entirely"
+        for p in steps:
+            rs = _rule_set(p)
+            assert rs is not None, (
+                f"{frozen} linted without an explicit rule set; ADR-0001 "
+                f"freezes it to the F subset: {p}"
+            )
+            assert rs == "F", (
+                f"{frozen} must be linted with exactly the F subset "
+                f"(ADR-0001), got rule set {rs!r}: {p}"
+            )
+
+
+# ── test: the honest local form of CI's test purpose ────────────────────────
+
+# CI-side checks of the test job, each with the reason it is not mirrored
+# locally. Pinned by name and kept fresh by the test below: a pin ci.yml no
+# longer runs is a stale excuse, and a CI check absent from both the
+# declaration and this set is a silent mirror gap.
+CI_ONLY_TEST_STEPS = {
+    # coverage ratchet (#104): instruments the SAME suite; --cov-fail-under
+    # needs pytest-cov, a CI-side dependency, and the floor only ever moves
+    # up. Not a second pass/fail gate, so it is not duplicated locally.
+    "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
+    "--cov-fail-under=79 tests",
+    # entry-point smokes need the console scripts installed; locally the same
+    # surface is exercised by tests/test_cli.py.
+    "xdna-npu --help > /dev/null",
+    "xdna-embed --help > /dev/null",
+}
+
+
+def test_declared_test_mirrors_ci_test_job_in_order():
+    """The Test declaration is CI's test purpose, mirrored locally exactly
+    where local can honestly run it (`python -m pytest -q tests`, CI's pass
+    step). Ordered, both directions: every declared invocation must run in
+    CI with identical args (bare `pytest` is not the mirror), and every CI
+    check must be either declared or pinned CI-only with a reason."""
+    ci_checks = [
+        p
+        for s in ci_run_values(ci_job_lines(ci_workflow(), "test"))
+        for p in shell_parts(s)
+        if not p.startswith("pip install")  # provisioning, not a check
+    ]
+    assert ci_checks, "no check steps in ci.yml's test job -- parser broken"
+    declared_steps = [p.strip() for p in declared("Test").split("&&")]
+
+    # direction 1: the declaration runs in CI, in order, with identical args
+    pos = 0
+    for d in declared_steps:
+        while pos < len(ci_checks) and ci_checks[pos] != d:
+            pos += 1
+        assert pos < len(ci_checks), (
+            f"declared `{d}` does not appear in ci.yml's test job in order: "
+            f"{ci_checks}"
+        )
+        pos += 1
+
+    # direction 2: every CI check is declared or pinned CI-only (with reason)
+    for p in ci_checks:
+        if p in declared_steps:
+            continue
+        assert p in CI_ONLY_TEST_STEPS, (
+            f"ci.yml check `{p}` is neither in the declared Test command nor "
+            "pinned in CI_ONLY_TEST_STEPS with a reason -- extend the "
+            "declaration or record why it is CI-side; the mirror must not "
+            "silently diverge from CI"
+        )
+
+    # direction 3: pins stay fresh -- a pin CI stopped running is a dead excuse
+    stale = CI_ONLY_TEST_STEPS - set(ci_checks)
+    assert not stale, (
+        f"CI_ONLY_TEST_STEPS pins steps ci.yml no longer runs: {stale} -- "
+        "update the pin or the declaration; never leave a dead excuse"
+    )
+
+
+# ── the parser's completeness is itself a fact ──────────────────────────────
+
+SYNTHETIC_WF = """\
+name: synthetic
+on: push
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: a named step
+        run: echo named
+      - run: |
+          echo block-one
+          echo block-two && echo block-three
+      - run: echo inline
+      - run: >
+          echo folded
+"""
+
+
+def test_ci_run_parser_sees_every_step_shape():
+    """An equality check on an under-read workflow is a check that cannot see
+    the drift it exists for: `- run: <one line>` alone misses named steps and
+    block scalars, and `assert invocations` only fires when ZERO steps match."""
+    assert ci_run_values(SYNTHETIC_WF) == [
+        "echo named",
+        "echo block-one\necho block-two && echo block-three",
+        "echo inline",
+        "echo folded",
+    ]
+    real = ci_run_values(ci_workflow())
+    assert len(real) == 7, real  # 3 lint + 4 test-job run steps, in order
+
+
+# ── the rationale's home: below the managed block ───────────────────────────
+
+# One token per load-bearing fact, as written in AGENTS.md's hygiene note.
+RATIONALE_FACTS = (
+    "ADR-0001",  # serve/ + iron/ frozen to the F subset
+    "#108",      # scripts/ gets the full rule set
+    "#104",      # the coverage floor is CI-side
+    "#111",      # why no local build: importable residue faked a version check
+    "#106",      # dynamic version facts (CI's pip install . provides them)
+    "#97",       # py.typed packaging facts (same)
+)
+
+
+def test_project_rationale_lives_outside_the_managed_block():
+    """adopt replaces EVERYTHING between the BEGIN/END markers with the skill
+    template (measured: scripts/adopt.sh case 2 splices the whole rendered
+    template in), preserving only the backticked command values. Rationale
+    written on the in-block declaration lines is therefore deleted by the
+    next re-adopt. The why lives below the END marker -- one home, where
+    re-adopt cannot reach -- and this test pins it there."""
+    text = (REPO / "AGENTS.md").read_text()
+    begin = text.index("<!-- BEGIN dev-workflow")
+    end = text.index("<!-- END dev-workflow -->")
+    managed, own = text[begin:end], text[end:]
+    for fact in RATIONALE_FACTS:
+        assert fact not in managed, (
+            f"{fact} rationale sits inside the dev-workflow managed block; "
+            "the next re-adopt silently deletes it -- move it below the "
+            "END marker (Platform hygiene)"
+        )
+        assert fact in own, (
+            f"{fact} rationale has no home below the managed block -- it is "
+            "neither in the block (wiped by re-adopt) nor anywhere else. "
+            "One fact, one home."
+        )
