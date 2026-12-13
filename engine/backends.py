@@ -55,6 +55,50 @@ _BF16_SINGLETON = None
 # NPU inference regardless of how many backends/workers exist.
 _NPU_LOCK = threading.Lock()
 
+# ─── one home for the compiled-NPU batch geometry ────────────────────────────
+
+# THE SINGLE SOURCE for "how many texts go into one NPU forward". Everything
+# else reads this: both adapters' padding loop, the server's batching default
+# (engine/server.py) and the CLI's --max-batch default (engine/cli.py).
+#
+# It is a *fact about the published xclbins*, not a knob: the kernels under
+# XDNA_HOME/iron/gemms were compiled at M=4096 rows (frozen provenance:
+# serve/qwen_backend.py:8 "M=4096 (batch 64 x seq 64)", and bf16_backend.py:26
+# ROOTS offers one directory per compiled M). Changing this number changes no
+# kernel; it only changes how often the frozen backend's own guard fires --
+# serve/qwen_backend.py:50 (`assert M == self.M`) and serve/bf16_backend.py:42-44
+# (KeyError for an M with no compiled directory).
+#
+# What was wrong before: the value existed FOUR times (both adapters, the server
+# default, the CLI default) with nothing relating them, so the CLI could coalesce
+# a different batch than the adapters padded to; and nothing checked it against
+# the registry, so a spec with max_seq != 64 would make every NPU call for it
+# assert deep inside frozen device code, far from the cause.
+NPU_COMPILED_M = 4096   # rows in every published bf16 xclbin, both families
+NPU_MAX_SEQ = 64        # tokens padded per text; == ModelSpec.max_seq for all specs
+NPU_BATCH = NPU_COMPILED_M // NPU_MAX_SEQ   # texts per forward
+
+
+def check_npu_geometry(spec: ModelSpec) -> None:
+    """Raise if `spec` cannot run on the compiled NPU kernels.
+
+    Device-free by design: it compares the registry against the compiled geometry,
+    so it runs in CI with no /dev/accel and no XRT stack -- which is exactly where
+    the mismatch would otherwise go unnoticed until a device call asserted inside
+    frozen backend code with no pointer back to the cause.
+    """
+    if spec.max_seq != NPU_MAX_SEQ:
+        raise RuntimeError(
+            f"model '{spec.alias}' has max_seq={spec.max_seq} but the published "
+            f"NPU kernels are compiled at M={NPU_COMPILED_M} with seq={NPU_MAX_SEQ} "
+            f"(batch {NPU_BATCH}); a different seq length needs its own compiled "
+            f"design. See iron/designs/ for the geometry, or `xdna-embed compile "
+            f"{spec.alias}` for an ONNX export path.")
+    if NPU_COMPILED_M % spec.max_seq:
+        raise RuntimeError(
+            f"compiled M={NPU_COMPILED_M} is not a multiple of {spec.alias} "
+            f"max_seq={spec.max_seq}; a batch could not be padded to M.")
+
 # NPU forward code lives in the repo's serve/ dir; add it to the path.
 _SERVE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "serve")
 if _SERVE not in sys.path:
@@ -234,6 +278,9 @@ class NpuBackend:
                 f"Use --backend cpu for this model.")
         if spec.npu not in _NPU_ADAPTERS:
             raise RuntimeError(f"NPU adapter '{spec.npu}' not implemented.")
+        # Ordering is deliberate: this check only means anything once the model
+        # *has* compiled kernels, so it comes after both guards above.
+        check_npu_geometry(spec)
         self.spec = spec
         self._adapter = _NPU_ADAPTERS[spec.npu](spec)
         self._ready = False
@@ -272,9 +319,12 @@ class _Bert384Adapter:
     ffn1 384->1536, ffn2 1536->384), so one set of compiled xclbins serves
     the whole family. Layer count + pooling come from the ModelSpec / weights.
     The Bf16Backend is a process-wide SINGLETON, so minilm + bge + e5 can all be
-    resident at once using only 4 NPU contexts (the amdxdna driver limit).
+    resident at once sharing one set of kernels and contexts. (The "4 contexts"
+    figure is measured FALSE as a capacity claim -- 24+ hw_contexts hold at once;
+    what is real is serialised execution. See
+    iron/results/npu-capability-coverage.md.)
     """
-    BATCH = 64  # compiled M=4096 = batch64 x seq64
+    BATCH = NPU_BATCH    # derived; single home above
 
     def __init__(self, spec):
         self._spec = spec
@@ -334,7 +384,7 @@ class _Bert384Adapter:
 
 class _QwenAdapter:
     """Qwen3-Embedding-0.6B on NPU: decoder forward (RMSNorm/GQA/SwiGLU, last-token pool)."""
-    BATCH = 64  # compiled M=4096
+    BATCH = NPU_BATCH    # derived; single home above
 
     def __init__(self, spec):
         self._spec = spec

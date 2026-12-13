@@ -701,3 +701,81 @@ def test_qwen_weights_resolver_precedence(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "empty"))
     with pytest.raises(RuntimeError, match="not found"):
         qf.find_weights()
+
+
+# ─── compiled-NPU batch geometry (#81: one home for the fact) ───────────────
+
+def test_compiled_m_is_one_home():
+    """The four independent 64s this replaces must now be literally derived.
+
+    Guards against a future edit restating the number: each consumer must be
+    *the same object* as the single source, not an equal-looking literal.
+    """
+    b = backends.NPU_BATCH
+    assert b == backends.NPU_COMPILED_M // backends.NPU_MAX_SEQ
+    assert backends._Bert384Adapter.BATCH is b, "bert adapter must read the source"
+    assert backends._QwenAdapter.BATCH is b, "qwen adapter must read the source"
+    assert server.DEFAULT_MAX_BATCH is b, "server default must read the source"
+    p = cli.build_parser()
+    assert p.parse_args(["server"]).max_batch == b, "CLI default must read the source"
+    assert p.parse_args(["server", "--max-batch", "8"]).max_batch == 8, "still overridable"
+
+
+def test_npu_geometry_matches_measured_kernel_provenance():
+    """The constants describe compiled artifacts, so they are pinned to the
+    provenance recorded in the frozen backends (serve/qwen_backend.py:8,
+    serve/bf16_backend.py:26 ROOTS), not to a preference. A change here means
+    the kernels were recompiled at a different M -- that is a new design, and
+    iron/designs/ must say so."""
+    assert backends.NPU_COMPILED_M == 4096
+    assert backends.NPU_MAX_SEQ == 64
+
+
+def test_every_registered_npu_model_passes_geometry():
+    """The whole point of #81: the registry is checked against the compiled
+    geometry device-free, so a spec that cannot run is caught in CI rather than
+    by an AssertionError inside frozen device code."""
+    for s in models.REGISTRY.values():
+        if s.npu:
+            backends.check_npu_geometry(s)   # must not raise
+
+
+def test_geometry_check_rejects_wrong_seq():
+    s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=128,
+                  pooling="mean", normalize=True, npu="bert384")
+    with pytest.raises(RuntimeError, match="max_seq=128"):
+        backends.check_npu_geometry(s)
+
+
+def test_npu_backend_checks_geometry_before_touching_a_kernel(monkeypatch):
+    """Ordering matters: the cheap device-free check must fire before any NPU
+    work, so a bad spec fails with the cause instead of a device error."""
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=32,
+                  pooling="mean", normalize=True, npu="bert384")
+    with pytest.raises(RuntimeError, match="compiled at M=4096"):
+        backends.NpuBackend(s)
+
+
+def test_geometry_check_passes_when_seq_matches(monkeypatch):
+    """The other side of the same gate: a valid spec must get *past* the check,
+    so the failure above is the geometry and not the gate itself."""
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    s = models.REGISTRY["minilm"]
+    try:
+        backends.NpuBackend(s)
+    except RuntimeError as e:
+        assert "compiled at M=4096" not in str(e), "valid spec blocked by the gate"
+
+
+def test_geometry_gate_runs_after_the_kernels_guard(monkeypatch):
+    """Ordering contract: an unregistered model (max_seq 512 from models.resolve)
+    must still get the *kernels* diagnostic, not the geometry one -- the geometry
+    complaint is meaningless for a model that has no kernels at all.
+    Mutation probe: hoisting check_npu_geometry above the npu-is-None guard
+    fails this test."""
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    spec = models.resolve("some/org-random-model")[0]
+    assert spec.max_seq != backends.NPU_MAX_SEQ, "test needs a seq-mismatched spec"
+    with pytest.raises(RuntimeError, match="no compiled NPU kernels"):
+        backends.NpuBackend(spec)

@@ -19,7 +19,7 @@ import numpy as np
 from . import __version__
 from .models import REGISTRY, resolve
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
-                        AutoBackend, compile_requested)
+                        AutoBackend, compile_requested, NPU_BATCH)
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -333,8 +333,8 @@ def build_parser():
     ps.add_argument("-b", "--backend", default="auto", choices=BACKENDS)
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
-    ps.add_argument("--max-batch", type=int, default=64,
-                    help="max texts coalesced into one embed() call (default 64 = one NPU forward)")
+    ps.add_argument("--max-batch", type=int, default=NPU_BATCH,
+                    help=f"max texts coalesced into one embed() call (default {NPU_BATCH} = one NPU forward)")
     ps.add_argument("--batch-window-ms", type=float, default=5.0,
                     help="coalesce window in ms (0 disables batching; calls still serialised)")
     ps.add_argument("--max-input-items", type=int, default=4096)
