@@ -37,11 +37,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Queue
 
 from .backends import (BACKENDS, make_backend, gpu_available, npu_available,
-                        compile_requested, EmbedBackend)
+                        compile_requested, NPU_BATCH, EmbedBackend)
 from .models import REGISTRY, resolve
 
 # defaults tunable via CLI
-DEFAULT_MAX_BATCH = 64          # one NPU batch-64 forward; CPU benefits too
+DEFAULT_MAX_BATCH = NPU_BATCH     # one NPU forward; CPU benefits too. Derived
+# from engine.backends.NPU_COMPILED_M -- do not restate a literal here (#81).
 DEFAULT_BATCH_WINDOW_MS = 5.0   # coalesce window; 0 = no batching (still serialised)
 DEFAULT_MAX_INPUT_ITEMS = 4096  # max texts per request
 DEFAULT_MAX_TEXT_CHARS = 32768  # per-text char cap (tokenizer truncates anyway)
