@@ -1,7 +1,9 @@
 # xdna-npu-toolkit
 
 **Detect, validate, enable and assess the AMD XDNA NPU on Linux — and embed text
-with it.** The diagnostics are dependency-free (stdlib Python ≥3.8). The bundled
+with it.** The diagnostics are dependency-free (stdlib Python ≥3.9 — the
+project's declared floor; on 3.8 the engine CLI dies at `argparse
+.BooleanOptionalAction`). The bundled
 engine `xdna-embed` needs `pip install '.[serve]'`, plus `pyxrt` and the `mlir-aie`
 (IRON) wheels to run on the NPU itself.
 
