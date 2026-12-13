@@ -6,9 +6,8 @@ decision layer around them: parsing the subprocess output that decides whether
 an embed run worked, the VAIP config whose device field selects the target,
 the `xrt-smi examine` BDF extraction, and enable.py's root gate.
 
-WARNING honoured by construction: enable._ensure_root calls os.execvp, which
-would REPLACE the pytest process. Every test below patches os.geteuid and/or
-os.execvp before any enable code runs, so no test can re-exec or write /etc.
+The os.execvp re-exec in enable._ensure_root would REPLACE the pytest process;
+the autouse guard that makes it a failure lives in tests/conftest.py (#102).
 """
 
 import json
@@ -20,18 +19,8 @@ import pytest
 from xdna_npu import enable, runner
 
 
-@pytest.fixture(autouse=True)
-def _never_exec(request, monkeypatch):
-    """Global guard: enable.py re-execs under sudo, and os.execvp would replace
-    the pytest process (or hang on a password prompt). Tests that simulate root
-    rely on production's gate to avoid execvp -- which means a broken gate
-    hangs the suite instead of failing it. This fixture makes any re-exec a
-    loud failure, so the gate becomes a testable behaviour rather than a
-    safety dependency of the suite itself.
-    """
-    def boom(*args):
-        raise AssertionError(f"enable.py attempted a re-exec: {args}")
-    monkeypatch.setattr(os, "execvp", boom)
+# The execvp guard (_never_exec) now lives in tests/conftest.py, where it
+# covers every test module -- see #102.
 
 
 # ─── runner._parse_embed_run: the contract with the subprocess scripts ──────
@@ -310,13 +299,11 @@ def test_the_enablement_paths_are_the_system_locations():
 
 @pytest.fixture
 def no_root(monkeypatch):
-    """Claim non-root, and make any re-exec loud instead of replacing the
-    pytest process. Without the execvp patch, a test of the root gate would
-    sudo-re-exec the test runner."""
-    def boom(*args):
-        raise AssertionError(f"would re-exec: {args}")
+    """Claim non-root so the root gate fires. The execvp guard itself is the
+    autouse fixture in tests/conftest.py (#102): redefining `boom` here was a
+    second home for the same safety, and a fixture in THIS file could never
+    protect a test in another one."""
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    monkeypatch.setattr(os, "execvp", boom)
 
 
 def test_root_gate_refuses_without_execvp(no_root, monkeypatch):
