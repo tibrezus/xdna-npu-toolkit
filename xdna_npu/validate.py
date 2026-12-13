@@ -53,15 +53,15 @@ def _pacman_installed(pkg: str) -> bool:
     return False
 
 
-def _xrt_plugin_present() -> bool:
-    return os.path.exists("/usr/lib/libxrt_driver_xdna.so.2")
-
-
 XRT_PLUGIN = "/usr/lib/libxrt_driver_xdna.so.2"
 # One of the remedies for an ABI-mismatched plugin needs no root: the mismatch
 # is a user-space problem, so the repo ships a container-local stack. Named
 # in the hint because it is the only remedy runnable on the spot.
 NPU_STACK_SH = "containers/npu-stack/run.sh"
+
+
+def _xrt_plugin_present() -> bool:
+    return os.path.exists(XRT_PLUGIN)
 
 
 def _xrt_plugin_loadable(xrt_smi: str | None = None,
@@ -213,7 +213,10 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
             checks.append(Check("XRT amdxdna plugin", Status.FAIL, detail, hint))
     else:
         checks.append(Check("XRT amdxdna plugin", Status.FAIL,
-                            "libxrt_driver_xdna.so.2 missing",
+                            # Derived, not restated (#94): this was a second home
+                            # for the plugin soname, so it kept saying ".so.2" even
+                            # after an ABI bump changed the constant above.
+                            f"{os.path.basename(XRT_PLUGIN)} missing",
                             "Arch: `sudo pacman -S xrt-plugin-amdxdna`."))
 
     # 6. memlock limit -- the single most common NPU runtime blocker.

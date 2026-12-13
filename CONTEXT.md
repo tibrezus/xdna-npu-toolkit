@@ -34,7 +34,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/cli.py` | 387 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 205 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
-| `xdna_npu/validate.py` | 236 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
+| `xdna_npu/validate.py` | 239 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 130 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 114 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 218 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84) |
@@ -134,6 +134,15 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    `xdna_npu` never imports `engine` (no cycle) and `xdna_npu.ioctl` is stdlib-only
    (~13 ms). Availability means readable AND writeable — the driver refuses an
    unreadable node, so "the node exists" is not the same question.
+
+   A SECOND, narrower reason for the same direction (#94): `engine/__init__.py`
+   re-exports `from xdna_npu import __version__`, so `import engine` now executes
+   `xdna_npu/__init__.py`. Checked: no cycle (`xdna_npu` imports nothing from `engine`),
+   and `xdna_npu/__init__.py` is docstring + one assignment + `__all__`, so the cost is
+   nil. This is deliberate: the release version has ONE home, `pyproject.toml` derives
+   it dynamically (`[tool.setuptools.dynamic] version = {attr = ...}`), and a test
+   asserts no production module ASSIGNS `__version__` except that one -- a value scan
+   cannot catch a re-export of a DIFFERENT version, a binding scan can.
 3. "Is the AMD VitisAI stack installed?" has **three** answers with **different
    criteria**: `xdna_npu/embed.py` `probe_ep` checks `site` + `voe` only (it wants
    one actionable message); `xdna_npu/runner.py`'s `__main__` demo checks
