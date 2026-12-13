@@ -12,9 +12,14 @@ prevent drift (#100).
 
 Accepted citation forms:
 
-    file.py#symbol                preferred -- survives edits
-    file.py:NN  /  file.py:NN-MM   allowed; the cited range must still contain
-                                    the symbol the prose names beside it
+    file.py#token                preferred -- survives edits. The token must
+                                    occur in that file (a def, class, constant
+                                    or a string such as an env-var name), so the
+                                    doc stays precise about WHERE to look without
+                                    pinning a line number that edits move.
+    file.py:NN  /  file.py:NN-MM   allowed when precision is wanted; the cited
+                                    range must still contain the symbol the
+                                    prose names beside it, else it is stale.
     file.py                       existence only
 
 A bare basename (`detect.py`) resolves when it is unique in the repo, so docs
@@ -40,10 +45,14 @@ CIT = re.compile(
     r"([A-Za-z0-9_./-]+\.py)"
     r"(?::([0-9]+(?:-[0-9]+)?)|#([A-Za-z_][A-Za-z0-9_]*))?"
 )
-# The backticked identifier the prose names just before a citation is the claim
-# about that location. LOOKBEHIND lets a citation continued onto its own line
-# still bind to the name it belongs to.
-NEAR = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{2,})`[^`]*$")
+# BACKTICKS mark claims: "`XDNA_SYSTEM_SITE` (`engine/backends.py:56`)" asserts
+# that the name is at that line; prose that only names a file asserts nothing
+# about a line and is not judged. The last backticked name before the citation
+# is the claim -- taken from a window rather than by an anchored pattern, because
+# the citation's OWN opening backtick sits between name and location ("name` (`")
+# and would break a [^`]*$ pattern. LOOKBEHIND bounds the window so a name two
+# paragraphs up cannot vouch for a citation here.
+BACKTICK = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{2,})`")
 LOOKBEHIND = 200
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "build", "dist", ".pytest_cache"}
@@ -120,8 +129,23 @@ def check(doc: Path) -> tuple[int, list[str]]:
             continue
 
         if sym:
-            if sym not in symbol_ranges(str(target)).values():
-                problems.append(f"{doc}:{lineno}: {fname}#{sym} is not a def/class in {target}")
+            # `#token` is the edit-surviving form: it only has to exist in the
+            # file, so it cannot drift the way a line number does. Accepts defs
+            # and classes, and also names that exist only as strings (env keys
+            # such as XDNA_SYSTEM_SITE, which live inside a call, not a def).
+            if sym not in set(symbol_ranges(str(target)).values()):
+                if sym not in split(str(target)):
+                    joined = "\n".join(split(str(target)))
+                    hits = sum(sym in ln for ln in split(str(target)))
+                    if not hits:
+                        problems.append(
+                            f"{doc}:{lineno}: {fname}#{sym} does not occur in {target}"
+                        )
+                    elif hits > 3:
+                        problems.append(
+                            f"{doc}:{lineno}: {fname}#{sym} occurs {hits}x in {target} "
+                            f"-- too vague to guide a reader"
+                        )
             continue
         if spec is None:
             continue
@@ -139,10 +163,11 @@ def check(doc: Path) -> tuple[int, list[str]]:
             problems.append(f"{doc}:{lineno}: {fname}:{spec} -> blank line(s)")
             continue
 
-        named = NEAR.search(text[max(0, m.start() - LOOKBEHIND): m.start()])
-        if not named:
+        window = text[max(0, m.start() - LOOKBEHIND): m.start()]
+        claims = BACKTICK.findall(window)
+        if not claims:
             continue
-        name = named.group(1)
+        name = claims[-1]
         rng = "\n".join(src[lo - 1: hi])
         if name in rng:
             continue

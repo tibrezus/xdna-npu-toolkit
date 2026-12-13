@@ -29,16 +29,16 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | module | LOC | public surface | depth |
 |---|---|---|---|
 | `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
-| `engine/backends.py` | 549 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
-| `engine/server.py` | 413 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
-| `engine/cli.py` | 380 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
-| `xdna_npu/detect.py` | 192 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
-| `xdna_npu/ioctl.py` | 185 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
+| `engine/backends.py` | 649 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
+| `engine/server.py` | 414 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
+| `engine/cli.py` | 387 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
+| `xdna_npu/ioctl.py` | 205 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/validate.py` | 236 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 130 | `assess(dev)` → `Verdict` | deep |
-| `xdna_npu/enable.py` | 98 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-| `xdna_npu/embed.py` | 228 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84) |
-| `xdna_npu/runner.py` | 341 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
+| `xdna_npu/enable.py` | 114 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/embed.py` | 218 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84) |
+| `xdna_npu/runner.py` | 339 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
 | `xdna_npu/cli.py` | 334 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
 
@@ -56,8 +56,8 @@ for one thing, that is recorded, not smoothed over.
   both adapters, `engine/server.py` `DEFAULT_MAX_BATCH` and `engine/cli.py --max-batch`.
   `check_npu_geometry()` asserts the registry against it, device-free, so CI catches a
   spec that cannot run instead of a device assert far from the cause. The compiled value
-  itself is provenance in the frozen backends (`serve/qwen_backend.py:8`,
-  `serve/bf16_backend.py:26` ROOTS), pinned by a test because it describes artifacts,
+  itself is provenance in the frozen backends (`serve/qwen_backend.py:8` shape table,
+  `serve/bf16_backend.py#ROOTS`), pinned by a test because it describes artifacts,
   not preference. This duplication class produced the retracted "rebuilt qkv is 3.5×
   slower" claim — see `iron/results/qwen-kernel-rebuild-attempt.md`.
 - **hw_context** — the per-kernel-execution handle obtained from the driver. Not
@@ -103,15 +103,15 @@ Deliberately *not* unified — the frozen side cannot be edited (ADR-0001) — b
 named here so an operator is not guessing which one a given component reads.
 
 production (`engine/`, `xdna_npu/`): `XDNA_HOME` (`engine/models.py:25`, read at
-import, default `~/source/NPU`), `XDNA_SYSTEM_SITE` (`engine/backends.py:39`),
-`XDNA_DISABLE_GPU` (`engine/backends.py:84`), `XDNA_TORCH_COMPILE`
-(`engine/backends.py:406`), `XDNA_WEIGHTS_<ALIAS>` (`engine/backends.py:293-294`).
+import, default `~/source/NPU`), `XDNA_SYSTEM_SITE` (`engine/backends.py#XDNA_SYSTEM_SITE`),
+`XDNA_DISABLE_GPU` (`engine/backends.py#XDNA_DISABLE_GPU`), `XDNA_TORCH_COMPILE`
+(`engine/backends.py#compile_requested`), `XDNA_WEIGHTS_<ALIAS>` (`engine/backends.py#_resolve_weights`).
 
 frozen (`serve/`): `XDNA_GEMM_ROOT`, `MINILM_GEMM_DIR`, `MINILM_WEIGHTS`,
 `QWEN_WEIGHTS`, `HF_HOME`, `XDNA_QWEN_ROOT`, `XDNA_HOME`.
 
 Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twice
-(`engine/backends.py:292-300` and the frozen `qwen_forward.find_weights`) — see ADR-0002.
+(`engine/backends.py#_resolve_weights` and the frozen `qwen_forward.find_weights`) — see ADR-0002.
 
 ## Known coupling (must be documented before merge)
 
@@ -144,5 +144,5 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
 4. The compiled-M belief was coupling to a build artifact that nothing checked —
    resolved in #81 by deriving it once and asserting the registry against it
    device-free (`check_npu_geometry`). Note the frozen backends already failed *loudly*
-   on a geometry mismatch (`serve/qwen_backend.py:50` assert, `serve/bf16_backend.py:42-44`
+   on a geometry mismatch (`serve/qwen_backend.py#run` assert, `serve/bf16_backend.py#_get` KeyError
    KeyError); what was missing was a check that runs without hardware.

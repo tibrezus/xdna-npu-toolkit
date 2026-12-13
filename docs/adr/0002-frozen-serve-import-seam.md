@@ -19,7 +19,7 @@ if _SERVE not in sys.path:
 
 Six lazy imports depend on it (`bf16_backend`, `forward_bf16` ×2, `qwen_forward`
 ×4 names, `qwen_backend`), all inside function bodies. A **second** consumer is
-invisible in the dependency graph: `tests/test_engine.py:676` does a bare
+invisible in the dependency graph: `tests/test_engine.py#test_qwen_weights_resolver_precedence` does a bare
 `import qwen_forward` and resolves only because importing `engine.backends` already
 mutated `sys.path`. A test whose imports depend on another module's import order
 is a latent failure: reorder the test file and it becomes an `ImportError` with
@@ -74,7 +74,7 @@ puncturing for one import line. Revisit if a future decision lifts the freeze.
   is what makes the local tree win when both a wheel and a checkout are present
   (also measured).
 - Weight resolution remains duplicated on purpose: production has
-  `engine/backends.py:292-300` (`XDNA_WEIGHTS_<ALIAS>` → `XDNA_HOME/weights/<alias>`
+  `engine/backends.py#_resolve_weights` (`XDNA_WEIGHTS_<ALIAS>` → `XDNA_HOME/weights/<alias>`
   → HF cache) while `serve/qwen_forward.find_weights` has the frozen variant.
   `engine` calls the frozen one for Qwen (so the benchmark path stays identical)
   and its own for bert384. Do **not** "de-duplicate" this by rewriting the frozen
