@@ -305,7 +305,22 @@ def test_embed_setup_wires_the_amd_index_and_packages(capsys, monkeypatch, uv_pa
     assert rc == 0
     (cmd,), _ = calls[0]
     assert cmd[:len(head)] == head
-    assert "--extra-index-url" in cmd and "https://pypi.amd.com/ryzenai_llm/1.7.1/linux/simple/" in cmd
+    assert "--extra-index-url" in cmd and embed_mod.AMD_INDEX in cmd
+    # Pinning the uv branch's distinguishing flags. Without these the test
+    # passed while `--index-strategy unsafe-best-match` was deleted (review
+    # finding 1: PR probe #16 reported red but actually stayed green) -- and
+    # that flag is not decoration: uv resolves against the AMD index only with
+    # the unsafe-best-match strategy, so dropping it silently changes which
+    # wheel gets installed.
+    # Branch-specific: --index-strategy and --python are uv-only (the pip form
+    # selects the interpreter by invoking `<py> -m pip`). Asserting them on both
+    # would be wrong; asserting neither is what let the flag vanish.
+    if uv_path:
+        i = cmd.index("--index-strategy")
+        assert cmd[i + 1] == "unsafe-best-match", cmd
+        assert cmd[cmd.index("--python") + 1] == "/opt/py312", cmd
+    else:
+        assert "--index-strategy" not in cmd and "--python" not in cmd, cmd
     assert cmd[-len(AMD_PKGS) - 1:] == ["numpy<2"] + AMD_PKGS
     assert pcalls == [(("/opt/py312",), {})]  # the EP probe uses the same interpreter
 
@@ -316,8 +331,15 @@ def test_embed_setup_propagates_pip_failure_code(capsys, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     call, calls = recorder(42)
     monkeypatch.setattr(cli.subprocess, "call", call)
+    probe, pcalls = recorder(ok_probe())
+    monkeypatch.setattr(cli, "probe_ep", probe)
     rc, out, _ = run_main(capsys, ["embed-setup", "--python", "/opt/py312"])
     assert rc == 42  # pip's exit code must reach the shell
+    # A failure must STOP the command. probe_ep is stubbed and asserted
+    # UNCALLED so that a regression dropping `return rc` -- which would fall
+    # through into a real EP probe on the developer's and CI's machines -- is
+    # caught here instead of hanging on a subprocess (review finding 3).
+    assert pcalls == [], pcalls
     assert "install failed" in out
 
 
@@ -430,6 +452,10 @@ def test_embed_run_npu_mode_pins_config_and_device_flag(capsys, monkeypatch):
                                    "--device", "stx", "--python", "/p/py"])
     assert rc == 0
     (args, kwargs) = calls[0]
+    # args[0] is the TEXT being embedded: the whole point of the subcommand.
+    # Only args[1] (the config) was pinned before, so `run_on_npu("", cfg)` --
+    # embedding nothing -- passed (review finding 2).
+    assert args[0] == "hi", args
     cfg = args[1]
     assert isinstance(cfg, EmbedConfig)
     assert cfg.model_name == "mini-phx"
@@ -443,6 +469,7 @@ def test_embed_run_npu_mode_defaults_device_to_phx(capsys, monkeypatch):
     monkeypatch.setattr(cli, "run_on_npu", stub)
     rc, _, _ = run_main(capsys, ["embed-run", "hi", "--model", "mini-phx"])
     assert rc == 0
+    assert calls[0][0][0] == "hi", calls
     assert calls[0][0][1].device == "phx"
 
 
@@ -461,9 +488,16 @@ def test_embed_run_npu_requires_model_and_hints_model_location(capsys, monkeypat
 def test_status_one_liner_is_machine_readable(capsys, monkeypatch):
     dev = fake_dev()
     monkeypatch.setattr(cli, "detect", lambda: dev)
-    monkeypatch.setattr(cli, "assess",
-                        lambda d: Verdict(can_run_llm=True, summary="", detail="", recommendation=""))
+    seen = []
+    def assess(d):
+        seen.append(d)
+        return Verdict(can_run_llm=True, summary="", detail="", recommendation="")
+    monkeypatch.setattr(cli, "assess", assess)
     rc, out, _ = run_main(capsys, ["status"])
+    # assess must receive THE detected device, not a fresh detect() call or None:
+    # `lambda d:` accepted assess(None), which would print llm_capable=yes off
+    # an unrelated object (review finding 2).
+    assert seen == [dev], seen
     assert rc == 0
     assert out == "npu=/dev/accel/accel0 gen=XDNA 1 cols=5 fw=1.0.0.1 llm_capable=yes\n"
 
