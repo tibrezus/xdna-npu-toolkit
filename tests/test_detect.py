@@ -256,9 +256,23 @@ def test_sysfs_lookup_needs_the_exact_address(monkeypatch, tmp_path):
 def test_the_path_constants_are_the_drivers_real_locations():
     """The scan tests patch these constants, so nothing there pins their
     VALUES -- changing /lib/firmware/amdnpu to a wrong directory would keep
-    every scan test green and break every real host. The constants name
-    locations fixed by the amdxdna driver and the kernel's FFM policy, so they
-    are asserted as absolutes here (and this test deliberately patches nothing)."""
+    every scan test green and break every real host. Asserted as absolutes;
+    this test deliberately patches nothing.
+
+    Each VALUE is justified by where the driver/kernel actually puts it, not
+    by what this repo would like:
+      - /dev/accel/accelN -- the accel character-device family the amdxdna
+        driver uses (major 529 / "accel"), which is also what ls shows here.
+      - /sys/bus/pci/devices -- the standard sysfs PCI device table; entries
+        carry class/vendor/device, the three fields the scan reads.
+      - /sys/class/accel/accelN -- the driver's sysfs class collection; its
+        link basename IS the minor number, which is exactly what makes
+        "/dev/accel/<basename>" a valid node path.
+      - /lib/firmware/amdnpu/<devid>_00 -- the kernel's firmware-for-modules
+        (FFM) directory under sysfs_prefix "amdnpu"; _firmware_files appends
+        the lowercase 4-hex device id plus "_00" and lists the npu*.bin entries
+        found there, so a wrong base or suffix lists nothing and the doctor
+        reports no firmware artifacts on a host that has them."""
     assert ioctl_mod.DEV_ACCEL_BASE == "/dev/accel", ioctl_mod.DEV_ACCEL_BASE
     assert ioctl_mod.DEV_ACCEL_GLOB == "/dev/accel/accel*", ioctl_mod.DEV_ACCEL_GLOB
     assert detect._PCI_BASE == "/sys/bus/pci/devices", detect._PCI_BASE
