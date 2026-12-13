@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import glob
 import shutil
 import subprocess
 import sys
@@ -126,7 +127,6 @@ def cpu_python_with_transformers() -> str:
     succeeds, else the system interpreter (the caller will then get a clear
     ModuleNotFoundError).
     """
-    import glob
     candidates: list[str] = []
     # 1. uv-managed CPython 3.12 base interpreters
     py312 = find_python312()

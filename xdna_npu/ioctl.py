@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import glob
 import os
 from dataclasses import dataclass
 
@@ -52,6 +53,12 @@ def _IOC(direction: int, type_: int, nr: int, size: int) -> int:
         (direction << 30) | (size << 16) | (type_ << 8) | nr
     )
 
+
+# Where the driver exposes the device. Public because this module is the single
+# home for device discovery (#82) and detect.py needs the same path to resolve
+# a sysfs minor to a node; they were duplicated literals before.
+DEV_ACCEL_BASE = "/dev/accel"
+DEV_ACCEL_GLOB = f"{DEV_ACCEL_BASE}/accel*"
 
 # DRM_IOCTL_BASE = 'd'; DRM_COMMAND_BASE = 0x40; DRM_AMDXDNA_GET_INFO = 7.
 # struct amdxdna_drm_get_info is 16 bytes (u32 + u32 + u64).
@@ -129,10 +136,12 @@ class NpuIoctlError(RuntimeError):
 
 
 def find_device_node() -> str | None:
-    """Return the first world-accessible /dev/accel/accelN node, or None."""
-    import glob
+    """Return the first world-accessible /dev/accel/accelN node, or None.
 
-    for path in sorted(glob.glob("/dev/accel/accel*")):
+    glob is imported at module scope (it was imported inside this function) so
+    the discovery seam is patchable in tests without a device (#86).
+    """
+    for path in sorted(glob.glob(DEV_ACCEL_GLOB)):
         if os.access(path, os.R_OK | os.W_OK):
             return path
     return None
@@ -156,7 +165,14 @@ def query_aie_metadata(node: str | None = None) -> AieInfo:
     node = node or find_device_node()
     if not node:
         raise NpuIoctlError("no accessible /dev/accel/accelN device node found")
-    fd = os.open(node, os.O_RDWR)
+    try:
+        fd = os.open(node, os.O_RDWR)
+    except OSError as exc:
+        # The node can vanish between discovery and open (module reload, udev
+        # churn). Callers catch NpuIoctlError only, so a bare FileNotFoundError
+        # would crash `xdna-npu detect` on a race rather than reporting it.
+        raise NpuIoctlError(
+            f"cannot open {node}: {exc.strerror or exc} (errno {exc.errno})") from exc
     try:
         meta = _QueryAieMeta()
         _query(fd, DRM_AMDXDNA_QUERY_AIE_METADATA, meta, node=node)
@@ -176,7 +192,11 @@ def query_firmware_version(node: str | None = None) -> FirmwareVersion:
     node = node or find_device_node()
     if not node:
         raise NpuIoctlError("no accessible /dev/accel/accelN device node found")
-    fd = os.open(node, os.O_RDWR)
+    try:
+        fd = os.open(node, os.O_RDWR)
+    except OSError as exc:
+        raise NpuIoctlError(
+            f"cannot open {node}: {exc.strerror or exc} (errno {exc.errno})") from exc
     try:
         fw = (ctypes.c_uint32 * 4)()
         _query(fd, DRM_AMDXDNA_QUERY_FIRMWARE_VERSION, fw, node=node)

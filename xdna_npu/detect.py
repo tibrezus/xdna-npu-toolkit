@@ -24,6 +24,7 @@ import os
 from dataclasses import dataclass, field
 
 from .ioctl import (
+    DEV_ACCEL_BASE,
     AieInfo,
     FirmwareVersion,
     NpuIoctlError,
@@ -34,6 +35,16 @@ from .ioctl import (
 
 AMD_VENDOR_ID = 0x1022
 ACCEL_PCI_CLASS = 0x118000  # "Signal processing controller" / processing accelerator
+
+# Sysfs / dev / firmware locations, named so the scan can be pointed at a fake
+# tree in tests (#86: device-independent coverage) instead of monkeypatching
+# os.listdir. They used to be literals inlined inside function bodies, which
+# made detection untestable without a device.
+_PCI_BASE = "/sys/bus/pci/devices"
+_ACCEL_SYSFS_GLOB = "/sys/class/accel/accel*"
+# node path built as <DEV_ACCEL_BASE>/<minor> -- imported from ioctl.py, which
+# owns device discovery (#82), rather than restating the path here.
+_FIRMWARE_BASE = "/lib/firmware/amdnpu"  # <base>/<devid>_00/
 
 # device id -> (codename, xdna generation, aie family, nominal cols, nominal tops)
 _DEVICE_TABLE = {
@@ -69,7 +80,7 @@ def _read_sys(p: str) -> str | None:
 
 def _scan_amd_accel() -> list[tuple[str, dict]]:
     """All AMD processing-accelerators (class 0x118000) on the PCI bus."""
-    base = "/sys/bus/pci/devices"
+    base = _PCI_BASE
     out = []
     for addr in sorted(os.listdir(base)):
         cls = _read_sys(f"{base}/{addr}/class")
@@ -110,11 +121,23 @@ def _find_accel_pci() -> tuple[str, dict] | None:
 
 def _find_device_node_for(sysfs: str) -> str | None:
     # /sys/class/accel/accel0 -> ../devices/.../<addr>/accel/accel0
-    for link in sorted(glob.glob("/sys/class/accel/accel*")):
+    #
+    # Both sides must be resolved before comparing. `sysfs` is the bus symlink
+    # /sys/bus/pci/devices/<addr>; the class link resolves to the canonical
+    # /sys/devices/pci0000:00/.../<addr>/accel/accel0, which does NOT contain
+    # the symlink path, so a raw substring test never matches -- measured here,
+    # where it returned None and detection fell back to a generic node lookup
+    # (correct node by luck of there being one, wrong node with two accelerators).
+    sysfs_real = os.path.realpath(sysfs)
+    for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):
+        # Segment-boundary containment: a bare substring match would let an
+        # address that merely PREFIXES another (0000:c8:00.1 vs 0000:c8:00.1x)
+        # claim the wrong block's node. Both sysfs trees are directories, so
+        # equality or a separator-terminated prefix is the exact relation.
         real = os.path.realpath(link)
-        if sysfs in real:
+        if real == sysfs_real or real.startswith(sysfs_real + os.sep):
             minor = os.path.basename(link)
-            devpath = f"/dev/accel/{minor}"
+            devpath = f"{DEV_ACCEL_BASE}/{minor}"
             if os.path.exists(devpath):
                 return devpath
     return None
@@ -124,7 +147,7 @@ def _firmware_files(device_id: int | None) -> list[str]:
     if device_id is None:
         return []
     devid = f"{device_id:04x}"
-    d = f"/lib/firmware/amdnpu/{devid}_00"
+    d = f"{_FIRMWARE_BASE}/{devid}_00"
     if not os.path.isdir(d):
         return []
     files = []

@@ -15,11 +15,21 @@ already root (so `xdna-npu enable` Just Works).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 
-LIMITS_DROPIN = "/etc/security/limits.d/99-amd-npu.conf"
+# Where the fixes land. Named (they were literals inside function bodies) so
+# tests can redirect the writes away from a real system and no test ever needs
+# root or writes outside tmp_path (#86).
+LIMITS_DIR = "/etc/security/limits.d"
+LIMITS_DROPIN = f"{LIMITS_DIR}/99-amd-npu.conf"
+PAM_SUDO = "/etc/pam.d/sudo"
+
+# xrt-smi examine prints the device BDF, e.g. [0000:c8:00.1]; configure needs
+# it to target the NPU rather than whatever device xrt-smi would pick.
+_BDF_RE = re.compile(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])]")
 LIMITS_CONTENT = """# Allow accelerator (AMD Ryzen AI NPU / XRT) runtimes to pin DMA buffers.
 # xrt/amdxdna mmap BOs at a high offset; the default 8MiB memlock -> EAGAIN.
 # Installed by xdna-npu-toolkit.
@@ -40,12 +50,12 @@ def _ensure_root(action: str) -> None:
 
 def install_memlock_limits() -> tuple[str, str]:
     _ensure_root("installing memlock limits drop-in")
-    os.makedirs("/etc/security/limits.d", exist_ok=True)
+    os.makedirs(LIMITS_DIR, exist_ok=True)
     with open(LIMITS_DROPIN, "w") as f:
         f.write(LIMITS_CONTENT)
     os.chmod(LIMITS_DROPIN, 0o644)
     # Make sure `sudo` itself honours limits.d on this Arch setup.
-    pam_sudo = "/etc/pam.d/sudo"
+    pam_sudo = PAM_SUDO
     note = ""
     try:
         with open(pam_sudo) as f:
@@ -78,6 +88,12 @@ def set_power_mode(mode: str = "performance") -> str:
     if res.returncode != 0:
         raise RuntimeError(f"xrt-smi configure failed: {res.stderr.strip() or res.stdout.strip()}")
     return mode
+
+
+def _parse_bdf(text: str) -> str | None:
+    """Pull the device BDF out of `xrt-smi examine` output, or None."""
+    m = _BDF_RE.search(text)
+    return m.group(1) if m else None
 
 
 def enable() -> dict:
