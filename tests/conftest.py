@@ -1,7 +1,8 @@
 """Suite-wide safety fixtures.
 
-`xdna_npu/enable.py` re-execs the process under sudo -- the single `os.execvp`
-call inside `_ensure_root`. Before #102 the guard against that lived in
+`xdna_npu/enable.py` re-execs the process under sudo when `geteuid() != 0` -- the
+single `os.execvp` call in `_ensure_root`, which RETURNS EARLY for root. Before
+#102 the guard against that lived in
 `tests/test_runner_enable.py` as a module-local autouse fixture, so it only
 protected that one file. A test anywhere else that reached `enable()` while
 `geteuid() == 0` (common on container-based CI runners) would call the real
@@ -37,5 +38,8 @@ def _never_exec(monkeypatch):
     monkeypatch.setattr(os, "execvp", boom)
     monkeypatch.setattr(os, "execv", boom)
     monkeypatch.setattr(os, "execve", boom)
-    monkeypatch.setattr(os, "fexecv", boom, raising=False)
-    monkeypatch.setattr(os, "fexecve", boom, raising=False)
+    # execvp / execv / execve are the ONLY exec* forms Python's os module has
+    # (measured on 3.12: hasattr(os, "fexecv") / "fexecve" are both False -- fexecve
+    # is a C library function, not exposed). Patching nonexistent names with
+    # raising=False would INVENT them on `os`, which is what made the "every
+    # exec form" test unfalsifiable for those two (#105 review finding 1).

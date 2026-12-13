@@ -53,9 +53,12 @@ def test_exec_guard_applies_to_every_test_module():
     Without the guard the child is replaced by /bin/echo: it prints the sentinel
     and exits 0 -- which is exactly how a hung CI job hides.
     """
-    target = pathlib.Path(__file__).with_name("_probe_exec_guard_tmp.py")
-    target.write_text(_PROBE)
+    # Unique per process: a fixed name races under -n/xdist or two CI runs, and
+    # "delete in finally" does not survive SIGKILL, which would leave a probe
+    # file in tracked tests/ that the NEXT suite run then collects.
+    target = pathlib.Path(__file__).with_name(f"_probe_exec_guard_{os.getpid()}.py")
     try:
+        target.write_text(_PROBE)
         child = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
              str(target)],
@@ -64,18 +67,19 @@ def test_exec_guard_applies_to_every_test_module():
             timeout=120,
         )
     finally:
-        target.unlink()
+        target.unlink(missing_ok=True)
 
     out = child.stdout + child.stderr
-    assert child.returncode != 0, (
-        "child exited 0 -- it was replaced by /bin/echo, so no exec guard "
-        f"applied to it:\n{out}"
+    # Pin the exit code, do not just require non-zero: an ImportError in conftest,
+    # a bad path or a usage error ALSO exits non-zero (rc=4), and this test would
+    # then "pass" while proving nothing about the guard (#105 review finding 3).
+    # rc==1 is "collected, ran, FAILED"; rc==0 is "the child was REPLACED".
+    assert child.returncode == 1, (
+        f"expected a collected-and-failed child (rc=1); got rc={child.returncode}:\n{out}"
     )
-    assert "re-exec" in out, out
-    # Two assertions are sufficient and both discriminate: with no guard the
-    # child is REPLACED, so it reports rc=0 and no "re-exec" line at all.
-    # (A sentinel grep cannot work: the guard's own message interpolates the
-    # exec args, so any sentinel string appears on BOTH sides.)
+    assert "production code attempted a re-exec" in out, out
+    # A sentinel grep cannot work here: the guard interpolates the exec ARGS
+    # into its own message, so any sentinel appears on both sides.
 
 
 def test_exec_guard_covers_every_exec_form():
@@ -88,8 +92,11 @@ def test_exec_guard_covers_every_exec_form():
     assert getattr(guard, "__name__", "") != "execvp", (
         "os.execvp is unpatched -- conftest's autouse guard is not running"
     )
-    unguarded = [n for n in ("execv", "execve", "fexecv", "fexecve")
-                 if getattr(os, n, guard) is not guard]
+    # The three forms Python actually exposes. Deliberately NOT fexecv/fexecve:
+    # they do not exist, and asserting about a name that only the guard itself
+    # puts on `os` can never fail -- the test would certify code that was deleted.
+    EXISTING = ("execv", "execve")
+    unguarded = [n for n in EXISTING if getattr(os, n, guard) is not guard]
     assert not unguarded, f"exec forms the guard does not cover: {unguarded}"
 
 
@@ -99,21 +106,24 @@ def test_reaching_the_root_gate_from_another_module_is_loud(monkeypatch):
 
     The guard-presence check runs FIRST on purpose. Without it this test would
     reach the real os.execvp when the guard is missing -- replacing the process,
-    so pytest reports nothing and the run exits 0. Measured (probe, #102): a
-    missing or non-autouse guard turned "1 failed" into a green exit. A test
+    so pytest reports NOTHING and the run exits 0. Measured (probe, #102): a
+    missing or non-autouse guard turned "1 failed" into a GREEN exit. A test
     that detects a hazard must never BE the hazard; failing fast on the
     unpatched attribute keeps the failure reportable.
 
-    xrt-smi is stubbed present on purpose: set_power_mode checks for the binary
-    BEFORE the gate, so on a host without it the test would end at a RuntimeError
-    and never exercise the gate (it passed locally only because the dev machine
-    has xrt-smi installed -- recorded in #86, kept here).
+    Both root-requiring entry points are driven, so each gate is proven:
+    install_memlock_limits() gates first, and set_power_mode() checks for the
+    binary BEFORE its gate -- hence xrt-smi is stubbed present, or that call
+    would end at a RuntimeError and never reach the gate (it passed locally
+    only because the dev machine has xrt-smi installed; recorded in #86).
     """
     assert getattr(os.execvp, "__name__", "") != "execvp", (
         "conftest's exec guard is not active -- refusing to call enable(), "
         "which would replace this process"
     )
-    monkeypatch.setattr(os, "geteuid", lambda: 1000)
     monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
     with pytest.raises(AssertionError, match="re-exec"):
         enable.install_memlock_limits()
+    with pytest.raises(AssertionError, match="re-exec"):
+        enable.set_power_mode("performance")
