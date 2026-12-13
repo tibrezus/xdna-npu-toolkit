@@ -37,11 +37,11 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 268 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
-| `xdna_npu/verdict.py` | 130 | `assess(dev)` → `Verdict` | deep |
-| `xdna_npu/enable.py` | 114 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-| `xdna_npu/embed.py` | 283 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
-| `xdna_npu/runner.py` | 459 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 338 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/verdict.py` | 157 | `assess(dev)` → `Verdict` | deep |
+| `xdna_npu/enable.py` | 142 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/embed.py` | 292 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
+| `xdna_npu/runner.py` | 469 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
+| `xdna_npu/cli.py` | 353 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
 
 Untested entirely: `xdna_npu/{cli,enable,runner,export_model}.py`, all of `ioctl.py`
