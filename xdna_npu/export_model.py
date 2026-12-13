@@ -20,6 +20,8 @@ import os
 import subprocess
 import sys
 
+from .errors import StackNotReadyError
+
 
 def export_to_onnx(hf_model: str, out_dir: str, *, python: str | None = None,
                    max_length: int = 128) -> str:
@@ -55,6 +57,9 @@ print('exported', os.path.getsize(out+'/model.onnx')//1024, 'KiB')
 """
     proc = subprocess.run([python, "-c", script], capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
-        raise RuntimeError(f"export failed: {proc.stderr[-800:]}")
+        # StackNotReady, not DeviceOperation: the export stack (torch /
+        # transformers / the HF download) failed -- a machine diagnosis for
+        # `embed-export` to print, not a device refusal (#101).
+        raise StackNotReadyError(f"export failed: {proc.stderr[-800:]}")
     print(proc.stdout.strip())
     return os.path.join(out_dir, "model.onnx")

@@ -36,6 +36,8 @@ import glob
 import os
 from dataclasses import dataclass
 
+from .errors import DeviceOperationError, StackNotReadyError
+
 # --- ioctl number construction (mirrors <asm-generic/ioctl.h> / <drm/drm.h>) ----
 #
 # The Linux _IOC layout is:
@@ -131,8 +133,18 @@ class FirmwareVersion:
         return f"{self.major}.{self.minor}.{self.patch}.{self.build}"
 
 
-class NpuIoctlError(RuntimeError):
-    """Raised when the amdxdna GET_INFO ioctl fails."""
+class NpuIoctlError(DeviceOperationError):
+    """Raised when the amdxdna driver refuses a query on a KNOWN node.
+
+    A ``DeviceOperationError`` because an ioctl failure or a refused open is
+    the device/driver objecting -- the "validate reports" category of the
+    taxonomy (xdna_npu/errors.py). A MISSING node is NOT this class: there
+    is no driver to refuse anything, so the query helpers raise
+    ``StackNotReadyError`` instead -- the same category as
+    ``engine/backends.py``'s no-node gate (one condition, one category,
+    pinned on both sides). detect() catches exactly this class, which is why
+    an unexpected FileNotFoundError used to escape it as a crash (#93).
+    """
 
 
 def find_device_node() -> str | None:
@@ -164,7 +176,10 @@ def query_aie_metadata(node: str | None = None) -> AieInfo:
     """
     node = node or find_device_node()
     if not node:
-        raise NpuIoctlError("no accessible /dev/accel/accelN device node found")
+        # Stack-not-ready, not the device leaf: with no node there is no
+        # driver to refuse a query -- the machine is missing the device
+        # (same condition, same category as backends.py's no-node gate).
+        raise StackNotReadyError("no accessible /dev/accel/accelN device node found")
     try:
         fd = os.open(node, os.O_RDWR)
     except OSError as exc:
@@ -191,7 +206,8 @@ def query_firmware_version(node: str | None = None) -> FirmwareVersion:
     """Query the loaded NPU firmware version from the driver."""
     node = node or find_device_node()
     if not node:
-        raise NpuIoctlError("no accessible /dev/accel/accelN device node found")
+        # Same category as query_aie_metadata's no-node arm (see above).
+        raise StackNotReadyError("no accessible /dev/accel/accelN device node found")
     try:
         fd = os.open(node, os.O_RDWR)
     except OSError as exc:

@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 
+from .errors import DeviceOperationError, StackNotReadyError, XdnaToolkitError
 from .timeouts import PROBE_TIMEOUT
 
 # Where the fixes land. Named (they were literals inside function bodies) so
@@ -96,14 +97,18 @@ def set_power_mode(mode: str = "performance") -> str:
     """Set the NPU power mode via xrt-smi. Needs root (the SET_STATE ioctl is privileged)."""
     xrt_smi = shutil.which("xrt-smi")
     if not xrt_smi:
-        raise RuntimeError("xrt-smi not found; install the `xrt` package")
+        raise StackNotReadyError("xrt-smi not found; install the `xrt` package")
     _ensure_root(f"setting NPU power mode to {mode}")
     # Find the device BDF (one home: _parse_bdf/_BDF_RE above).
     try:
         r = subprocess.run([xrt_smi, "examine"], capture_output=True, text=True,
                            timeout=PROBE_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
+        # DeviceOperationError, not plain RuntimeError: a wedged amdxdna is the
+        # device/driver failing to answer -- the category `validate` diagnoses
+        # and `enable`'s boundary may catch (a plain RuntimeError here would
+        # escape enable() as a traceback, #109's own test pins the catch).
+        raise DeviceOperationError(
             f"xrt-smi examine did not answer within {PROBE_TIMEOUT}s -- the "
             "amdxdna driver is not responding (wedged hw context? check "
             "`dmesg | grep amdxdna`)") from exc
@@ -115,26 +120,51 @@ def set_power_mode(mode: str = "performance") -> str:
         res = subprocess.run(cmd, capture_output=True, text=True,
                              timeout=XRT_SMI_CONFIGURE_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
+        # Same category: a wedged SET_STATE is the device refusing/failing the
+        # operation, diagnosable -- not a design bug to crash on.
+        raise DeviceOperationError(
             f"xrt-smi configure did not answer within {XRT_SMI_CONFIGURE_TIMEOUT}s "
             "-- SET_STATE is wedged (device busy? `dmesg | grep amdxdna`, or "
             "reboot)") from exc
     if res.returncode != 0:
-        raise RuntimeError(f"xrt-smi configure failed: {res.stderr.strip() or res.stdout.strip()}")
+        raise DeviceOperationError(
+            f"xrt-smi configure failed: {res.stderr.strip() or res.stdout.strip()}")
     return mode
 
 
 def enable() -> dict:
     results: dict = {}
+    # The taxonomy split, made observable (#101 test plan: "assert on the
+    # category, not the message string"): a diagnosed failure names its
+    # category's remedy, so `xdna-npu enable` prints the NEXT STEP -- install
+    # (doctor) for machine-missing, driver state (validate/dmesg) for
+    # device-refused -- instead of leaving the class distinction unprinted.
+    _REMEDIES = {
+        StackNotReadyError: "run `xdna-npu doctor` to see what is missing",
+        DeviceOperationError: "check driver state: `xdna-npu validate`, "
+                              "`dmesg | grep amdxdna`",
+    }
+
+    def _diagnose(exc: Exception) -> str:
+        remedy = next((r for cls, r in _REMEDIES.items() if isinstance(exc, cls)), None)
+        return f"{exc} (→ {remedy})" if remedy else str(exc)
+
     try:
         path, note = install_memlock_limits()
         results["memlock"] = f"installed {path} {note}".strip()
-    except Exception as exc:  # noqa: BLE001
+    except OSError as exc:
+        # install_memlock_limits only touches files (makedirs/open/write):
+        # OSError is its entire reachable failure set -- no taxonomy error can
+        # arise here, so catching the base would be dead breadth (#101 review).
         results["memlock_error"] = str(exc)
     try:
         results["power_mode"] = set_power_mode("performance")
-    except Exception as exc:  # noqa: BLE001
-        results["power_mode_error"] = str(exc)
+    except (OSError, XdnaToolkitError) as exc:
+        # Exactly set_power_mode's reachable set: taxonomy (missing xrt-smi,
+        # refused/wedged configure -- incl. #109's timeout diagnoses) plus
+        # OSError from subprocess.run itself. Anything else is a bug and must
+        # propagate instead of degrading into a results key.
+        results["power_mode_error"] = _diagnose(exc)
     results["note"] = (
         "Log out and back in (or start a new login shell) for the memlock "
         "limit to take effect for your user."

@@ -22,6 +22,7 @@ import pytest
 from xdna_npu import cli, embed as embed_mod, runner as runner_mod
 from xdna_npu.detect import NpuDevice
 from xdna_npu.embed import EpProbe, AMD_PKGS
+from xdna_npu.errors import StackNotReadyError
 from xdna_npu.ioctl import AieInfo, FirmwareVersion
 from xdna_npu.runner import EmbedConfig, EmbedResult
 from xdna_npu.validate import Check, Status
@@ -409,13 +410,46 @@ def test_embed_export_default_python_comes_from_runner(capsys, monkeypatch):
 
 
 def test_embed_export_failure_exits_one_with_reason(capsys, monkeypatch):
+    """Re-pinned under #101: the stub raises the class export_to_onnx really
+    raises (StackNotReadyError, the export-stack diagnosis). The user-visible
+    contract is unchanged -- rc 1, the reason on the red line. A plain
+    RuntimeError is no longer reachable here and is covered by the
+    propagates-loudly test below."""
     def boom(model, out, python=None):
-        raise RuntimeError("disk full")
+        raise StackNotReadyError("disk full")
 
     monkeypatch.setattr(cli, "export_to_onnx", boom)
     rc, out, _ = run_main(capsys, ["embed-export", "org/mini", "--python", "/p/py"])
     assert rc == 1
     assert "disk full" in out
+
+
+def test_embed_export_boundary_catches_the_reachable_failures(capsys, monkeypatch):
+    """The boundary catch is (XdnaToolkitError, OSError, SubprocessError):
+    an unwritable out dir (OSError) and a hung export (TimeoutExpired) each
+    render as the red line with rc 1, exactly like the taxonomy case."""
+    for exc in (OSError("read-only fs"),
+                subprocess.TimeoutExpired(cmd="python", timeout=600)):
+        def boom(model, out, python=None, _exc=exc):
+            raise _exc
+
+        monkeypatch.setattr(cli, "export_to_onnx", boom)
+        rc, out, _ = run_main(capsys, ["embed-export", "org/mini", "--python", "/p/py"])
+        assert rc == 1, exc
+        assert str(exc) in out, (exc, out)
+
+
+def test_embed_export_stops_hiding_programming_bugs(capsys, monkeypatch):
+    """Pre-#101 the boundary swallowed every exception, so a bug in the
+    export path printed as if it were a machine diagnosis. A plain
+    RuntimeError is NOT one of the reachable failure classes and must
+    propagate -- the falsifiable direction of the narrowing."""
+    def boom(model, out, python=None):
+        raise RuntimeError("export wiring bug")
+
+    monkeypatch.setattr(cli, "export_to_onnx", boom)
+    with pytest.raises(RuntimeError, match="export wiring bug"):
+        run_main(capsys, ["embed-export", "org/mini", "--python", "/p/py"])
 
 
 # --- embed-run ------------------------------------------------------------------

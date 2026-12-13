@@ -20,6 +20,7 @@ from .ansi import BLUE, BOLD, GREEN, RED, YELLOW
 from .ansi import c as _c  # the one colour vocabulary (#98)
 from .detect import detect
 from .embed import AMD_INDEX, INSTALL_TIMEOUT, probe_ep
+from .errors import XdnaToolkitError
 from .export_model import export_to_onnx
 from .runner import EmbedConfig, run_on_cpu, run_on_npu, status as runner_status
 from .enable import enable
@@ -205,7 +206,11 @@ def cmd_embed_export(args: argparse.Namespace) -> int:
     print(f"  python: {py}")
     try:
         path = export_to_onnx(args.model, out, python=py)
-    except Exception as exc:  # noqa: BLE001
+    except (XdnaToolkitError, OSError, subprocess.SubprocessError) as exc:
+        # Boundary catch (#101): the reachable failures are the taxonomy
+        # (export stack not ready), OSError (out dir unwritable) and a hung
+        # export (SubprocessError). Anything else is a bug and crashes loudly
+        # instead of printing as if it were a diagnosis.
         print(_c(f"  ✗ {exc}", RED))
         return 1
     print(_c(f"  ✓ exported -> {path}", GREEN))

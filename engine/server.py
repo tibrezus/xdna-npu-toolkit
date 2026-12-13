@@ -153,7 +153,10 @@ class BatchWorker:
                 vecs = self.eng.embed(all_texts)
                 ms = (time.monotonic() - t0) * 1000
                 self.metrics.observe(len(all_texts), ms, ok=True)
-            except Exception as e:                # whole batch fails
+            # blind: one poisoned batch must not kill the worker thread;
+            # the exception is TRANSPORTED to each awaiting caller via
+            # fut.set_exception, not swallowed
+            except Exception as e:
                 self.metrics.observe(len(all_texts), 0.0, ok=False)
                 for _, fut in items:
                     if fut is not None:
@@ -258,6 +261,9 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                     w.submit(["health probe"])
                     return _send(self, 200, {"status": "ok", "deep": True,
                                              "model": pool.default_alias})
+                # blind: a deep health probe runs arbitrary backend code;
+                # any failure IS the "degraded" answer, with the reason
+                # preserved in the 503 body
                 except Exception as e:
                     return _send(self, 503, {"status": "degraded", "error": str(e)})
             if path == "/metrics":
@@ -329,6 +335,8 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
 
             try:
                 worker, spec = pool.get(alias, backend)
+            # blind: model/backend load runs arbitrary HF/torch code; any
+            # failure is a 503 whose body carries the reason verbatim
             except Exception as e:
                 return _err(self, 503,
                             f"cannot load model/backend '{alias}/{backend}': {e}",
@@ -336,6 +344,9 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
 
             try:
                 vecs, wall_ms, batch_size = worker.submit(texts)
+            # blind: inference runs arbitrary backend code; the 500 body
+            # carries the reason verbatim (also the future transport from
+            # the batch worker)
             except Exception as e:
                 return _err(self, 500, f"inference failed: {e}", "inference_error")
 

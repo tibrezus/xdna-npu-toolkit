@@ -64,6 +64,7 @@ from .embed import (
     marker_payload,
     site_packages_of,
 )
+from .errors import StackNotReadyError
 from .timeouts import MODEL_RUN_TIMEOUT
 
 # The interpreter capability probe `python -c "import transformers, onnxruntime"`.
@@ -137,7 +138,7 @@ def _py_in_this_or_py312() -> str:
     """The interpreter that has the AMD stack. We assume embed-setup ran."""
     py = find_python312()
     if not py:
-        raise RuntimeError(
+        raise StackNotReadyError(
             "No CPython 3.12 with the AMD VitisAI stack found. "
             "Run `xdna-npu embed-setup` first (needs Python 3.12)."
         )
@@ -173,7 +174,10 @@ def cpu_python_with_transformers() -> str:
                                capture_output=True, timeout=IMPORT_PROBE_TIMEOUT)
             if r.returncode == 0:
                 return py
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
+            # Probe of one interpreter candidate: missing binary (OSError) or
+            # a hung import (SubprocessError) means "candidate unusable" --
+            # the correct-by-design skip #93 pinned. Anything else is a bug.
             continue
     return sys.executable
 

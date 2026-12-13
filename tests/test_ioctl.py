@@ -144,10 +144,13 @@ def test_query_wraps_oserror_into_npu_ioctl_error(monkeypatch):
 
 
 def test_queries_require_a_node(monkeypatch):
-    """No device -> the named error, not a TypeError from os.open(None)."""
+    """No device -> the stack-not-ready category (the machine is missing the
+    node -- same diagnosis as engine/backends.py's no-node gate, NOT the
+    device leaf: with no node there is no driver to refuse a query), and not
+    a TypeError from os.open(None)."""
     monkeypatch.setattr(ioctl, "find_device_node", lambda: None)
     for q in (ioctl.query_aie_metadata, ioctl.query_firmware_version):
-        with pytest.raises(ioctl.NpuIoctlError, match="no accessible"):
+        with pytest.raises(ioctl.StackNotReadyError, match="no accessible"):
             q()
 
 

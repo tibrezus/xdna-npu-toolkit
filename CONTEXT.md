@@ -30,22 +30,20 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 |---|---|---|---|
 | `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
 | `engine/backends.py` | 649 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
-| `engine/server.py` | 414 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
-
-| `engine/cli.py` | 398 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `engine/server.py` | 425 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
+| `engine/cli.py` | 417 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
 | `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
-| `xdna_npu/ioctl.py` | 205 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
-
+| `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 268 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
-| `xdna_npu/verdict.py` | 157 | `assess(dev)` → `Verdict` | deep |
-| `xdna_npu/enable.py` | 142 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-
-| `xdna_npu/embed.py` | 292 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
-| `xdna_npu/runner.py` | 469 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 341 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/verdict.py` | 166 | `assess(dev)` → `Verdict` | deep |
+| `xdna_npu/enable.py` | 172 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/embed.py` | 298 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
+| `xdna_npu/runner.py` | 473 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
+| `xdna_npu/cli.py` | 358 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
-| `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
+| `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
 
 Untested entirely: `xdna_npu/{cli,enable,runner,export_model}.py`, all of `ioctl.py`
 except its dataclasses, and `detect.py`'s logic (#86).
@@ -55,6 +53,7 @@ except its dataclasses, and `detect.py`'s logic (#86).
 Terms with a precise meaning in this repo. Where two packages use different words
 for one thing, that is recorded, not smoothed over.
 
+- **stack-not-ready vs device-refused** — the two failure categories the toolkit distinguishes, one home since #101: `xdna_npu/errors.py#XdnaToolkitError` roots the taxonomy; `StackNotReadyError` is *this machine is missing something* (missing `xrt-smi`, no CPython 3.12 with the AMD stack, no accelerator visible to torch) — what `doctor`/`status`/`enable` diagnose; `DeviceOperationError` is *the device or driver refused the operation* (refused SET_STATE, failing GET_INFO ioctl, `ioctl.NpuIoctlError` as its leaf) — what `validate` reports. Design/config errors (`check_npu_geometry`, "adapter not implemented", unknown pooling) are deliberately OUTSIDE the taxonomy and stay `RuntimeError`/`ValueError` so no degrade path can swallow them (ADR-0005). Every remaining broad `except Exception` in production carries a `blind:` why-marker, enforced by `tests/test_errors.py`.
 - **compiled M** — the tile-row count baked into an `.xclbin` at design time. The
   engine pads a batch to `BATCH × seq`; the kernel knows the truth. One home since
   #81: `engine/backends.py` `NPU_COMPILED_M` / `NPU_MAX_SEQ` / `NPU_BATCH`, read by
@@ -212,3 +211,17 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    timeout reads as WARN (could-not-conclude), never FAIL ("not installed");
    a hung rocminfo suppresses the gfx1100 marketing-name guess — are
    ADR-0004, not folklore in a PR body.
+6. The exception taxonomy has ONE home, `xdna_npu/errors.py`, and `engine`
+   extends it rather than defining its own classes (#101): `engine/backends.py`
+   raises `StackNotReadyError` for the two machine-missing backends (no
+   accelerator, no usable node) and imports it from `xdna_npu.errors` -- the
+   already-legal engine → xdna_npu direction (no cycle; errors.py is stdlib-only,
+   cheaper than the ioctl import backends already pays). The taxonomy must stay
+   stdlib-only because `xdna_npu/ioctl.py` subclasses `DeviceOperationError` on
+   the no-torch path; a torch import in errors.py would break `xdna-npu detect`
+   on a bare host. `NpuIoctlError` stays DEFINED in ioctl.py next to its raisers
+   (its ctypes call sites are the only raisers), so the class hierarchy is rooted
+   in errors.py without a second import path for the leaf. Catch contracts:
+   boundaries catch `(OSError, XdnaToolkitError)` (`enable`, `cmd_embed_export`);
+   the eight remaining broad `except Exception` sites are deliberate and carry
+   the `blind:` why-marker (`tests/test_errors.py` enforces it). See ADR-0005.
