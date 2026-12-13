@@ -274,6 +274,12 @@ scripts/enable-npu.sh    standalone shell enablement (no Python needed)
 tests/                   hardware-independent tests (the CI suite)
 ```
 
+Design context for the two production packages (`xdna_npu/`, `engine/`) is in
+[CONTEXT.md](CONTEXT.md) — module inventory, shared vocabulary, documented coupling —
+with decisions recorded in [docs/adr/](docs/adr/README.md). `serve/` and `iron/`
+are **frozen measurement records** (ADR-0001): they are evidence, not library code,
+and are not refactored. See [ADR-0001](docs/adr/0001-frozen-measurement-records.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
