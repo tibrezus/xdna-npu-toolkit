@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12
-- **Affects:** `xdna_npu/{enable,validate,verdict,embed,runner,cli,ioctl}.py`, `xdna_npu/timeouts.py`, `engine/cli.py`
+- **Affects:** `xdna_npu/{enable,validate,verdict,embed,runner,cli}.py`, `xdna_npu/timeouts.py`, `engine/cli.py`. Not `ioctl.py` — it is ctypes/sysfs only and launches nothing.
 - **Issue:** #99
 
 ## Context

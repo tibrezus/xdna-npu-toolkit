@@ -12,7 +12,9 @@ Deliberately NOT centralised (single-site facts stay at their single site):
 ``INSTALL_TIMEOUT`` lives in ``embed.py`` (an install fact lives with the
 AMD-stack module, next to ``AMD_INDEX``; ``cli.py`` imports it from there),
 ``XRT_SMI_CONFIGURE_TIMEOUT`` in ``enable.py`` (a state write, its own fact),
-the EP session probe's 240 in ``embed.py``, and ``export_model.py``'s export
+the interpreter capability probe's 10 in ``runner.py`` (one consumer, #99
+review: centralising it would be indirection with no second consumer), the
+EP session probe's 240 in ``embed.py``, and ``export_model.py``'s export
 run. Moving those here would be indirection without a second consumer.
 """
 
@@ -24,20 +26,12 @@ from __future__ import annotations
 # `python3.12 --version`, `uv python dir`, `python -c "import site"`. A hang
 # always means a specific wedge (locked package DB, GPU reset, amdxdna stuck
 # in a contended hw context), and no diagnostic command may hang its caller,
-# so every probe of this class carries this bound (#99). 15 s is ~15x the
-# observed healthy worst case (~1 s) on the reference machine (Ryzen 7
-# 7840HS, amdxdna 7.x).
+# so every probe of this class carries this bound (#99). 15 s is ~5x the
+# measured healthy worst case -- `xrt-smi examine` answers in ~1-3 s on the
+# reference machine (Ryzen 7 7840HS, amdxdna 7.x; enable.py:32 records the
+# same range, so the bound is stated against the SLOWEST member, not the
+# fastest).
 PROBE_TIMEOUT = 15
-
-# The interpreter capability probe `python -c "import transformers,
-# onnxruntime"` (runner.cpu_python_with_transformers). NOT a PROBE_TIMEOUT
-# member: a heavyweight import is legitimately seconds-slow (warm `import
-# torch` measured 0.8 s here; cold, and with transformers, several seconds
-# more) -- an order of magnitude above the ~1 s inventory probes, so the
-# 15x-headroom rationale above does not transfer. 10 s bounds a broken or
-# hung interpreter without failing a cold healthy one; it is the bound the
-# finder has always used (pinned by test_runner_enable.py).
-IMPORT_PROBE_TIMEOUT = 10
 
 # One model run in a worker subprocess: a compiled-model embedding
 # (runner.run_on_npu / run_on_cpu) and, borrowed for the same workload

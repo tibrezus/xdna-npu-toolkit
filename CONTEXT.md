@@ -34,12 +34,12 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/cli.py` | 406 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 205 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
-| `xdna_npu/timeouts.py` | 48 | `PROBE_TIMEOUT`, `IMPORT_PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
+| `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 268 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 157 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 142 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 227 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84) |
-| `xdna_npu/runner.py` | 340 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
+| `xdna_npu/runner.py` | 349 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
 | `xdna_npu/cli.py` | 349 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
 
@@ -158,13 +158,17 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    KeyError -- line numbers are STABLE there because those files are frozen
    records per ADR-0001, unlike engine/ and xdna_npu/ where they drift);
    what was missing was a check that runs without hardware.
-5. Timeout policy has one home: `xdna_npu/timeouts.py` (`PROBE_TIMEOUT`,
-   `IMPORT_PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT`; ADR-0004). Inside `xdna_npu`,
-   `enable`, `validate`, `verdict`, `embed` and `runner` import it — plain
-   intra-package imports. Across the boundary, `engine/cli.py` imports
-   `MODEL_RUN_TIMEOUT`: the second direct `engine -> xdna_npu` import site
-   next to `engine/backends.py`'s `xdna_npu.ioctl` (item 2), legal for the
-   same reasons (no reverse import; `xdna_npu.timeouts` is stdlib-only).
+5. Timeout policy has one home for every bound with MORE THAN ONE consumer:
+   `xdna_npu/timeouts.py` (`PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT`; ADR-0004).
+   Inside `xdna_npu`, `enable`, `validate`, `verdict`, `embed` and `runner`
+   import it — plain intra-package imports. Across the boundary, `engine/cli.py`
+   imports `MODEL_RUN_TIMEOUT`: the THIRD direct `engine -> xdna_npu` import
+   site, alongside `engine/backends.py`'s `xdna_npu.ioctl` and `engine/__init__.py`'s
+   version re-export (items 2 and 3), legal for the same reasons (no reverse
+   import; `xdna_npu.timeouts` is stdlib-only). Single-site bounds deliberately
+   stay local (`IMPORT_PROBE_TIMEOUT` in `runner.py`, `INSTALL_TIMEOUT` in
+   `xdna_npu/embed.py`, the EP probe's 240, `export_model.py`'s 600): centralising a
+   fact with no second consumer is indirection, not de-duplication.
    Per-tool bounds were rejected deliberately (#99 review): `pacman -Q`,
    `lspci`, `rocminfo`, `xrt-smi` are one operation class — read-only
    inventory probes whose expiry diagnosis names the tool — so the bound is

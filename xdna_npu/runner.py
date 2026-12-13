@@ -53,7 +53,16 @@ from .embed import (
     ep_env,
     site_packages_of,
 )
-from .timeouts import IMPORT_PROBE_TIMEOUT, MODEL_RUN_TIMEOUT
+from .timeouts import MODEL_RUN_TIMEOUT
+
+# The interpreter capability probe `python -c "import transformers, onnxruntime"`.
+# Not in timeouts.py: one consumer only. A heavyweight import is legitimately
+# seconds-slow (warm `import torch` measured 0.8 s here, cold with transformers
+# several seconds more), an order of magnitude above the ~1-3 s inventory probes,
+# so PROBE_TIMEOUT's headroom rationale does not transfer. 10 s bounds a broken
+# or hung interpreter without failing a cold healthy one (pinned by
+# test_runner_enable.py).
+IMPORT_PROBE_TIMEOUT = 10
 
 VAIP_CONFIG_DEVICE_PHX = {
     "passes": [
