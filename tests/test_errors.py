@@ -87,6 +87,8 @@ def _base_names(bases: list[ast.expr]) -> list[str]:
 def _is_exc_base(name: str) -> bool:
     """True if `name` resolves to a builtin exception type (RuntimeError,
     OSError, ...) -- the seeds of the inheritance walk."""
+    if name.startswith(("builtins.",)):
+        name = name.split(".", 1)[1]
     b = getattr(builtins, name, None)
     return isinstance(b, type) and issubclass(b, BaseException)
 
@@ -96,6 +98,12 @@ def exception_classdefs_in(tree: ast.AST) -> set[str]:
     directly or transitively. Inheritance is the signal -- a name suffix is
     not: ``class Abort(BaseException)`` is as much an exception home as
     ``AbortError`` would be (that bypass is pinned by a test below)."""
+    # Seeding: a builtin exception base, or ANY other base at all. Over-seeding
+    # is deliberate -- the assertion is "production defines no exception home
+    # outside errors.py", so a base this suite cannot resolve (subprocess.
+    # SubprocessError, json.JSONDecodeError, a sibling module class) must still
+    # count; an under-seeded walk is what let `class Klaxon(subprocess.Subprocess
+    # Error)` hide (#117 review).
     classdefs: dict[str, list[str]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
@@ -235,35 +243,81 @@ def _marker_reason(text: str) -> str | None:
     return text[i + len("blind:"):].strip()
 
 
-def _blind_marker_missing(lines: list[str], handler: ast.ExceptHandler) -> str | None:
+def _comment_tokens(src: str) -> list[tuple[int, int, str]]:
+    """(line, col, text) of every REAL COMMENT token, from tokenize.
+
+    Raw string scanning was the bug: `except Exception: _ = "# blind: x"`
+    has no comment at all (the `#` is inside a string literal), a triple-quoted
+    string whose LAST physical line begins with `#` is not a comment, and
+    neither is a comment indented into the try body above the handler.
+    """
+    import io
+    import tokenize
+
+    out = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                out.append((tok.start[0], tok.start[1], tok.string))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return out
+
+
+def _attached_comments(src: str, lines: list[str],
+                       handler: ast.ExceptHandler) -> list[str]:
+    """Comment tokens that can document THIS handler: a trailing comment on
+    its own line, or the contiguous block of comments above it at the SAME
+    indentation. Indentation is what separates a handler's own comment from
+    one that belongs to the last statement of the try body."""
+    col = handler.col_offset
+    out: list[str] = []
+    for lineno, tcol, text in _comment_tokens(src):
+        if lineno == handler.lineno:
+            out.append(text)
+        elif lineno < handler.lineno:
+            # Attached only if EVERY physical line strictly between the comment
+            # (1-indexed token line) and the handler is itself a comment at the
+            # handler's indentation. `lines` is 0-indexed, so the lines between
+            # token line `lineno` and the handler are indices
+            # lineno .. handler.lineno-2 -- an off-by-one here made a
+            # multi-line comment block above a handler look detached (measured:
+            # all 8 legitimate markers failed at once).
+            ok = tcol == col
+            for k in range(lineno, handler.lineno - 1):
+                stripped = lines[k].strip()
+                if not (stripped.startswith("#")
+                        and len(lines[k]) - len(lines[k].lstrip()) == col):
+                    ok = False
+                    break
+            if ok:
+                out.append(text)
+    return out
+
+
+def _blind_marker_missing(src: str, lines: list[str],
+                          handler: ast.ExceptHandler) -> str | None:
     """Reason a catch-all handler is undocumented, or None if it carries a
     valid ``blind:`` marker. Valid = the marker appears (a) in the comment on
     the except line itself, or (b) in the comment block DIRECTLY attached
     above it -- contiguous comment lines, no blank line between marker and
     handler. A marker separated from the handler by a blank line sits inside
     the try body or belongs to earlier code and documents nothing."""
-    line = lines[handler.lineno - 1]
-    if "#" in line:
-        reason = _marker_reason(line.split("#", 1)[1])
+    attached = _attached_comments(src, lines, handler)
+    if not attached:
+        return "no comment token on the except line nor an attached block " \
+               "at the handler's own indentation"
+    for text in attached:
+        reason = _marker_reason(text)
         if reason is not None:
-            return None if reason else f"empty reason in {line.strip()!r}"
-    i = handler.lineno - 2                       # the line directly above
-    if i < 0:
-        return "handler is the first line of the file"
-    if not lines[i].strip().startswith("#"):
-        return (f"no comment on the except line and line {i + 1} above is "
-                f"{lines[i].strip()[:40]!r}, not an attached comment")
-    while i >= 0 and lines[i].strip().startswith("#"):
-        reason = _marker_reason(lines[i].strip())
-        if reason is not None:
-            return None if reason else f"empty reason in {lines[i].strip()!r}"
-        i -= 1
+            return None if reason else f"empty reason in {text!r}"
     return "attached comment block carries no non-empty blind: reason"
 
 
-def blind_catch_problems(tree: ast.AST, lines: list[str], rel: str) -> list[str]:
+def blind_catch_problems(tree: ast.AST, src: str, rel: str) -> list[str]:
     """Violations of the blind-catch invariant in one parsed module."""
     problems: list[str] = []
+    lines = src.splitlines()
     for node in ast.walk(tree):
         if not isinstance(node, ast.ExceptHandler):
             continue
@@ -272,7 +326,16 @@ def blind_catch_problems(tree: ast.AST, lines: list[str], rel: str) -> list[str]
         if node.type is None:
             problems.append(f"{rel}:{node.lineno}: bare `except:`")
             continue
-        missing = _blind_marker_missing(lines, node)
+        names = {n.id for n in ast.walk(node.type) if isinstance(n, ast.Name)}
+        if "BaseException" in names:
+            # No marker makes this acceptable: BaseException also catches
+            # KeyboardInterrupt and SystemExit, so a handler of this kind eats
+            # Ctrl-C. A marker documents a decision; it cannot license this one.
+            problems.append(f"{rel}:{node.lineno}: `except BaseException` is "
+                            "never acceptable (it eats KeyboardInterrupt/"
+                            "SystemExit); catch a named class or Exception")
+            continue
+        missing = _blind_marker_missing(src, lines, node)
         if missing is not None:
             problems.append(f"{rel}:{node.lineno}: catch-all without a valid "
                             f"`blind:` marker ({missing})")
@@ -285,24 +348,29 @@ def documented_blind_sites() -> list[tuple[str, str]]:
     any change to the blind-catch surface must UPDATE this inventory to pass
     (the list is the one home for 'which catches are deliberately broad').
     Keyed by the marker TEXT, not the line number: lines drift with every
-    edit above a handler, the reason does not."""
+    edit above a handler, the reason does not. Uses the same comment-token
+    helpers as the guard, so the inventory and the acceptance rule cannot
+    disagree (the old string-based copy here is what let a marked
+    `except BaseException` be counted as a legitimate site)."""
     sites: list[tuple[str, str]] = []
     for path in production_sources():
         rel = str(path.relative_to(REPO_ROOT))
-        tree = parse(path)
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.ExceptHandler) and _is_catch_all(node.type)
-                    and node.type is not None
-                    and _blind_marker_missing(lines, node) is None):
-                k = node.lineno - 2                    # directly above the except
-                if "#" in lines[node.lineno - 1]:      # trailing on the except line
-                    marker_line = lines[node.lineno - 1].split("#", 1)[1].strip()
-                else:
-                    while k >= 1 and lines[k - 1].strip().startswith("#"):
-                        k -= 1                          # walk to the block's first line
-                    marker_line = lines[k].strip()
-                sites.append((rel, marker_line))
+        src = path.read_text(encoding="utf-8")
+        lines = src.splitlines()
+        for node in ast.walk(parse(path)):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            if node.type is None or not _is_catch_all(node.type):
+                continue
+            names = {n.id for n in ast.walk(node.type) if isinstance(n, ast.Name)}
+            if "BaseException" in names:
+                continue            # never acceptable, so never a "site"
+            if _blind_marker_missing(src, lines, node) is not None:
+                continue
+            marked = [t for t in _attached_comments(src, lines, node)
+                      if _marker_reason(t) is not None]
+            if marked:
+                sites.append((rel, marked[0].strip()))
     return sorted(sites)
 
 
@@ -315,9 +383,8 @@ def test_no_bare_except_and_every_catch_all_is_documented():
     problems: list[str] = []
     for path in production_sources():
         rel = path.relative_to(REPO_ROOT)
-        problems += blind_catch_problems(parse(path),
-                                         path.read_text(encoding="utf-8").splitlines(),
-                                         str(rel))
+        text = path.read_text(encoding="utf-8")
+        problems += blind_catch_problems(parse(path), text, str(rel))
     assert not problems, "\n".join(problems)
 
 
@@ -350,7 +417,7 @@ def test_the_blind_catch_inventory_is_exactly_the_eight_documented_sites():
 
 def _flagged(src: str) -> list[str]:
     tree = ast.parse(src)
-    return blind_catch_problems(tree, src.splitlines(), "synthetic.py")
+    return blind_catch_problems(tree, src, "synthetic.py")
 
 
 @pytest.mark.parametrize("src", [
@@ -366,6 +433,15 @@ def _flagged(src: str) -> list[str]:
     "try:\n    pass\n    # blind: whatever\n\nexcept Exception:\n    pass\n",
     # 6. code directly above the handler, marker nowhere attached
     "# blind: whatever\ndef f():\n    try:\n        pass\n    except Exception:\n        pass\n",
+    # 7. a multi-line STRING whose interior line starts with `#`: it is not a
+    #    comment token at all (raw string scanning accepted this bypass).
+    "try:\n    x = '''\n    # blind: fake\n    '''\nexcept Exception:\n    pass\n",
+    # 8. a comment indented INSIDE the try body, directly above the handler:
+    #    it belongs to the body statement, not the handler.
+    "try:\n    pass\n    # blind: inside the try body\nexcept Exception:\n    pass\n",
+    # 9. BaseException WITH a valid attached marker: a marker documents a
+    #    decision; it cannot make eating KeyboardInterrupt/SystemExit one.
+    "try:\n    pass\n# blind: arbitrary third-party code fails in any way\nexcept BaseException:\n    pass\n",
 ])
 def test_the_guard_rejects_each_bypass(src):
     """Each historically-passing bypass of the marker check must FAIL: a
@@ -422,7 +498,12 @@ def unchained_taxonomy_wraps(tree: ast.AST) -> list[tuple[int, str]]:
         if not isinstance(node, ast.ExceptHandler):
             continue
         for sub in ast.walk(node):
-            if (isinstance(sub, ast.Raise) and sub.cause is None
+            if (isinstance(sub, ast.Raise)
+                    # Missing `from`, OR `from None`, which EXPLICITLY drops the
+                    # cause -- both leave a diagnosis without its evidence.
+                    and (sub.cause is None
+                         or (isinstance(sub.cause, ast.Constant)
+                             and sub.cause.value is None))
                     and isinstance(sub.exc, ast.Call)):
                 fn = sub.exc.func
                 name = (fn.id if isinstance(fn, ast.Name)

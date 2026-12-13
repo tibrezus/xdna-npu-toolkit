@@ -139,15 +139,25 @@ def enable() -> dict:
     # category's remedy, so `xdna-npu enable` prints the NEXT STEP -- install
     # (doctor) for machine-missing, driver state (validate/dmesg) for
     # device-refused -- instead of leaving the class distinction unprinted.
-    _REMEDIES = {
+    remedies = {
         StackNotReadyError: "run `xdna-npu doctor` to see what is missing",
         DeviceOperationError: "check driver state: `xdna-npu validate`, "
                               "`dmesg | grep amdxdna`",
     }
 
     def _diagnose(exc: Exception) -> str:
-        remedy = next((r for cls, r in _REMEDIES.items() if isinstance(exc, cls)), None)
-        return f"{exc} (→ {remedy})" if remedy else str(exc)
+        remedy = next((r for cls, r in remedies.items() if isinstance(exc, cls)), None)
+        if not remedy:
+            return str(exc)
+        # The timeout diagnoses in set_power_mode already name `dmesg | grep
+        # amdxdna`, so appending the category remedy verbatim printed the same
+        # command twice -- one diagnosis reading as two instructions. Only the
+        # parts the message does not already carry are appended.
+        already = str(exc)
+        missing = [part for part in remedy.split(", ") if part not in already]
+        if not missing:
+            return already
+        return f"{already} (→ {', '.join(missing)})"
 
     try:
         path, note = install_memlock_limits()

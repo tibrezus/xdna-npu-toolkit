@@ -29,19 +29,19 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | module | LOC | public surface | depth |
 |---|---|---|---|
 | `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
-| `engine/backends.py` | 649 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
+| `engine/backends.py` | 672 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
 | `engine/server.py` | 425 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
-| `engine/cli.py` | 417 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `engine/cli.py` | 410 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
 | `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
-| `xdna_npu/validate.py` | 268 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
+| `xdna_npu/validate.py` | 271 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 166 | `assess(dev)` → `Verdict` | deep |
-| `xdna_npu/enable.py` | 172 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/enable.py` | 182 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 298 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
 | `xdna_npu/runner.py` | 473 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 358 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/cli.py` | 346 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
 

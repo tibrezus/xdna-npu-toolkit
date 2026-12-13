@@ -630,3 +630,21 @@ def test_cpu_python_timeout_skips_the_candidate(monkeypatch):
 
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
     assert runner.cpu_python_with_transformers() == "/current"
+
+
+def test_enable_does_not_print_the_same_hint_twice(monkeypatch):
+    """#117 review MINOR: the timeout diagnoses already name `dmesg | grep
+    amdxdna`, and appending the category remedy verbatim printed it twice.
+    One diagnosis must read as ONE instruction, so only the parts the message
+    does not already carry may be appended."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    def wedged(mode):
+        raise enable.DeviceOperationError(
+            "xrt-smi configure did not answer within 30s -- SET_STATE is "
+            "wedged (device busy? `dmesg | grep amdxdna`, or reboot)")
+    monkeypatch.setattr(enable, "set_power_mode", wedged)
+    res = enable.enable()
+    msg = res["power_mode_error"]
+    assert msg.count("dmesg") == 1, msg
+    assert "xdna-npu validate" in msg, msg   # the part it lacked is still added
