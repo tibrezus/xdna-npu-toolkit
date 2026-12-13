@@ -192,8 +192,11 @@ def test_a_failing_candidate_does_not_end_the_search(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
     probed = []
 
+    timeouts = []
+
     def fake_run(cmd, *a, **k):
         probed.append(cmd[0])
+        timeouts.append(k.get("timeout"))
         r = subprocess.CompletedProcess(cmd, 0, "", "")
         r.returncode = 0 if cmd[0] == str(good) else 1
         return r
@@ -202,6 +205,10 @@ def test_a_failing_candidate_does_not_end_the_search(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.sys, "executable", str(good))   # tried last
     assert runner.cpu_python_with_transformers() == str(good), probed
     assert probed == [str(bad), str(good)], probed   # order + first one failed
+    # Every probe is bounded: an unbounded `import transformers` on a broken
+    # interpreter can hang for the whole interpreter startup, and the finder
+    # runs on the user's foreground command.
+    assert timeouts == [10, 10], timeouts
 
 
 def test_the_312_candidate_is_tried_first(monkeypatch):
@@ -443,6 +450,60 @@ def test_set_power_mode_targets_the_bdf_and_fails_loudly(monkeypatch, tmp_path):
     assert configure[0][-2:] == ["-d", "0000:c8:00.1"], configure[0]
     assert configure[0][:4] == ["/usr/bin/xrt-smi", "configure", "--pmode",
                                "performance"], configure[0]
+
+
+def test_configure_without_a_bdf_still_targets_the_mode(monkeypatch):
+    """`xrt-smi examine` may print no BDF (older output format). The command
+    must still carry --pmode <mode> and must not append a bare None: an
+    unguarded `cmd += ["-d", bdf]` would pass the literal string None and
+    xrt-smi would fail on an unknown device."""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    calls = []
+
+    def fake_run(cmd, *a, **k):
+        calls.append(cmd)
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        r.stdout = "no device line here" if cmd[1] == "examine" else ""
+        return r
+
+    monkeypatch.setattr(enable.subprocess, "run", fake_run)
+    assert enable.set_power_mode("performance") == "performance"
+    configure = [c for c in calls if "configure" in c]
+    assert configure and "-d" not in configure[0], configure[0]
+    assert "None" not in configure[0], configure[0]
+    assert "--pmode" in configure[0] and "performance" in configure[0], configure[0]
+
+
+def test_a_failed_configure_reports_whichever_stream_has_text(monkeypatch):
+    """xrt-smi writes to stderr OR stdout depending on the failure. Reporting
+    only one of them can raise an empty message and hide the real reason --
+    which is the slow-runs symptom (clocks left at default) with no diagnosis."""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def fake_run(cmd, *a, **k):
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "examine":
+            r.stdout = "Available devices: [0000:c8:00.1] amdnpu"
+            return r
+        r.returncode = 1
+        r.stderr, r.stdout = "", "device busy: EBUSY"
+        return r
+
+    monkeypatch.setattr(enable.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="device busy: EBUSY"):
+        enable.set_power_mode("performance")
+
+
+def test_enable_reports_the_memlock_success_line(monkeypatch):
+    """The success line is what `xdna-npu enable` prints; a broken f-string
+    here loses the path the user needs for the logout reminder."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    monkeypatch.setattr(enable, "set_power_mode", lambda mode: "performance")
+    res = enable.enable()
+    assert res["memlock"] == "installed /etc/security/limits.d/99-amd-npu.conf", res
 
 
 def test_enable_collects_both_failures_instead_of_stopping(monkeypatch):

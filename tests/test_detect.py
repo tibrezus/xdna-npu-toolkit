@@ -244,6 +244,21 @@ def test_two_accelerators_do_not_share_a_node(monkeypatch, tmp_path):
     assert dev.device_node == str(tmp_path / "dev" / "accel" / "accel1"), dev.device_node
 
 
+def test_a_prefixing_address_does_not_steal_another_blocks_node(monkeypatch, tmp_path):
+    """Containment is checked on PATH SEGMENTS, not as a bare substring. An
+    address that merely PREFIXES another (0000:c8:00.1 vs 0000:c8:00.1x) must
+    not claim the longer block's accel node -- a substring test would match,
+    and detection would hand the NPU another accelerator's node."""
+    base = fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1x": NPU}, name="pre")
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1x"}, pci_base=base)
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    # ask about the SHORTER address: it has no class link, so no node
+    assert detect._find_device_node_for(f"{base}/0000:c8:00.1") is None
+    # the longer address still resolves
+    assert detect._find_device_node_for(f"{base}/0000:c8:00.1x") == \
+        str(tmp_path / "dev" / "accel" / "accel0")
+
+
 def test_node_falls_back_when_sysfs_does_not_match(monkeypatch, tmp_path):
     """PCI found but no sysfs link for it (driver bound late, udev race): the
     shared ioctl fallback supplies a node, so the tool still reports a device."""
