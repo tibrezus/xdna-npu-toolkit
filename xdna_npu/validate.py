@@ -213,7 +213,10 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
             checks.append(Check("XRT amdxdna plugin", Status.FAIL, detail, hint))
     else:
         checks.append(Check("XRT amdxdna plugin", Status.FAIL,
-                            "libxrt_driver_xdna.so.2 missing",
+                            # Derived, not restated (#94): this was a second home
+                            # for the plugin soname, so it kept saying ".so.2" even
+                            # after an ABI bump changed the constant above.
+                            f"{os.path.basename(XRT_PLUGIN)} missing",
                             "Arch: `sudo pacman -S xrt-plugin-amdxdna`."))
 
     # 6. memlock limit -- the single most common NPU runtime blocker.

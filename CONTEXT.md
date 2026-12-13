@@ -134,6 +134,15 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    `xdna_npu` never imports `engine` (no cycle) and `xdna_npu.ioctl` is stdlib-only
    (~13 ms). Availability means readable AND writeable — the driver refuses an
    unreadable node, so "the node exists" is not the same question.
+
+   A SECOND, narrower reason for the same direction (#94): `engine/__init__.py`
+   re-exports `from xdna_npu import __version__`, so `import engine` now executes
+   `xdna_npu/__init__.py`. Checked: no cycle (`xdna_npu` imports nothing from `engine`),
+   and `xdna_npu/__init__.py` is docstring + one assignment + `__all__`, so the cost is
+   nil. This is deliberate: the release version has ONE home, `pyproject.toml` derives
+   it dynamically (`[tool.setuptools.dynamic] version = {attr = ...}`), and a test
+   asserts no production module ASSIGNS `__version__` except that one -- a value scan
+   cannot catch a re-export of a DIFFERENT version, a binding scan can.
 3. "Is the AMD VitisAI stack installed?" has **three** answers with **different
    criteria**: `xdna_npu/embed.py` `probe_ep` checks `site` + `voe` only (it wants
    one actionable message); `xdna_npu/runner.py`'s `__main__` demo checks

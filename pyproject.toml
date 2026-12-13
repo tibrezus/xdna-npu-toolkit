@@ -2,9 +2,15 @@
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.dynamic]
+version = {attr = "xdna_npu.__version__"}
+
 [project]
 name = "xdna-npu-toolkit"
-version = "0.1.0"
+# Version is DERIVED from xdna_npu.__version__ (#94: it was a third copy of one
+# fact, and it drifted with the two __init__ literals unnoticed). setuptools>=61
+# (already required by [build-system]) supports dynamic/attr.
+dynamic = ["version"]
 description = "Detect, validate, enable and assess the AMD XDNA NPU on Linux."
 readme = "README.md"
 requires-python = ">=3.8"
