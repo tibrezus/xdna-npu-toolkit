@@ -73,23 +73,39 @@ AMD_PKGS = [
 # already exist on disk and in recorded runs, so they are frozen here. A rename
 # is a wire-format change, not a refactor, and must change writer, reader and
 # tests/tests_embed stubs in one commit.
-MARKER_EMBEDDING = "__EMB__"    # parsed by runner._parse_embed_run -> embedding JSON
-MARKER_ELAPSED_MS = "__MS__"    # parsed by runner._parse_embed_run -> wall-clock ms
-MARKER_ERROR = "__ERR__"        # parsed by both parsers -> script-side error line
-MARKER_TOKERR = "__TOKERR__"    # parsed by runner._parse_embed_run -> tokenizer error
-MARKER_IDS = "__IDS__"          # write-only today: runner's tokenizer script emits it
-MARKER_INPUTS = "__INPUTS__"    # write-only today: runner's NPU session script emits it
-MARKER_OUTPUTS = "__OUTPUTS__"  # write-only today: runner's NPU session script emits it
-MARKER_AVPS = "__AVPS__"        # parsed by probe_ep -> available providers
-MARKER_SESSION = "__SESS__"     # parsed by probe_ep -> session providers
+MARKER_EMBEDDING = "__EMB__"    # runner._parse_embed_run -> embedding JSON list
+MARKER_ELAPSED_MS = "__MS__"    # runner._parse_embed_run -> wall-clock ms
+MARKER_ERROR = "__ERR__"        # both parsers -> script-side error line
+MARKER_TOKERR = "__TOKERR__"    # runner._parse_embed_run -> tokenizer error
+MARKER_IDS = "__IDS__"          # runner._parse_embed_run -> tokenizer keys (EmbedResult.io)
+MARKER_INPUTS = "__INPUTS__"    # runner._parse_embed_run -> model input names (EmbedResult.io)
+MARKER_OUTPUTS = "__OUTPUTS__"  # runner._parse_embed_run -> model output names (EmbedResult.io)
+MARKER_AVPS = "__AVPS__"        # probe_ep -> available providers
+MARKER_SESSION = "__SESS__"     # probe_ep -> session providers
 
-# What each parent-side parser consumes. This is the machine-readable half of
-# the protocol that tests/test_marker_protocol.py asserts against the writers
-# (linkage: every marker a reader recognises must have a writer that emits it).
-EMBED_RUN_PARSED: tuple[str, ...] = (
-    MARKER_EMBEDDING, MARKER_ELAPSED_MS, MARKER_ERROR, MARKER_TOKERR,
-)
-EP_PROBE_PARSED: tuple[str, ...] = (MARKER_AVPS, MARKER_SESSION, MARKER_ERROR)
+# What each parent-side parser consumes is NOT restated in a list here: the
+# parser's own code is the single home of its vocabulary, and
+# tests/test_marker_protocol.py derives it from the parser's AST (a
+# hand-maintained tuple drifted from the parsers within one review).
+
+
+def marker_payload(line: str, marker: str) -> str | None:
+    """The payload a line carries for ``marker``, or None if it is not one.
+
+    The wire form is ``<MARKER> <payload>`` (the writers' ``print(MARKER, x)``),
+    so matching REQUIRES the delimiter: a log line that merely starts with the
+    marker text (``__EMB__DEBUG ...``) is not the marker -- counting it as one
+    would let a prefix collision disarm the parent-side loud failure (#95,
+    review of #110). An empty-string return means the marker is present but
+    carries no payload: unusable, and every caller must diagnose that rather
+    than return it as a result.
+    """
+    stripped = line.strip()
+    if stripped.startswith(marker + " "):
+        return stripped[len(marker) + 1:].strip()
+    if stripped == marker:
+        return ""
+    return None
 
 # The EP-probe script fragment: the writer half of the probe channel. Kept at
 # module level so probe_ep stays readable and so the linkage test can reach the
@@ -224,21 +240,31 @@ def probe_ep(python: str | None = None) -> EpProbe:
             msgs.append(f"EP probe timed out after 240 s (VitisAI EP hung under {python}?).")
             return EpProbe(False, False, [], False, msgs, False)
         out = proc.stdout + proc.stderr
-        msgs.append(out.strip()[-1200:])
         avps = []
         sess_providers: list[str] = []
         err = ""
         for line in out.splitlines():
-            if line.startswith(MARKER_AVPS):
-                avps = [p.strip() for p in line.split(MARKER_AVPS, 1)[1].split(",") if p.strip()]
-            elif line.startswith(MARKER_SESSION):
-                sess_providers = [p.strip() for p in line.split(MARKER_SESSION, 1)[1].split(",") if p.strip()]
-            elif line.startswith(MARKER_ERROR):
-                err = line.split(MARKER_ERROR, 1)[1].strip()
+            payload = marker_payload(line, MARKER_AVPS)
+            if payload is not None:
+                avps = [p.strip() for p in payload.split(",") if p.strip()]
+                continue
+            payload = marker_payload(line, MARKER_SESSION)
+            if payload is not None:
+                sess_providers = [p.strip() for p in payload.split(",") if p.strip()]
+                continue
+            payload = marker_payload(line, MARKER_ERROR)
+            if payload is not None:
+                err = payload or f"{MARKER_ERROR} marker carried no message"
         vitisai = "VitisAIExecutionProvider" in avps
         initialized = "VitisAIExecutionProvider" in sess_providers
         deploy_only = "deployment only installation" in err.lower() or "deployment only" in out.lower()
         compile_supported = initialized and not deploy_only
+        if not (avps or sess_providers or err):
+            msgs.append(f"probe produced NO protocol markers (exit {proc.returncode}): "
+                        "the result is inconclusive -- the probe script died before "
+                        "reporting anything (possible writer/reader protocol mismatch). "
+                        "Raw output follows.")
+        msgs.append(out.strip()[-1200:])
         if err and not initialized:
             msgs.append(f"EP error: {err[:400]}")
         if deploy_only:

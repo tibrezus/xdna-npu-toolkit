@@ -43,12 +43,15 @@ def test_markers_are_parsed_from_stdout_or_stderr():
     assert to_stderr.dim == 2 and to_stderr.ms == 0.25 and not to_stderr.error, to_stderr
 
 
-def test_malformed_marker_degrades_instead_of_raising():
-    """A non-numeric __MS__ or non-JSON __EMB__ must not crash the caller: the
-    run reports nothing produced (dim 0), and the raw output still reaches
-    `embed --json` for the user to read."""
+def test_malformed_marker_is_diagnosed_not_raised():
+    """A non-numeric __MS__ or non-JSON __EMB__ must not crash the caller --
+    and must not masquerade as a successful run either: an unusable payload is
+    a diagnosed error (review of #110). The old contract degraded quietly to
+    dim 0 with error="", which the CLI then reported as a clean dim-0 success
+    -- the #95 silent-corruption defect through a second door."""
     bad = run_out("__EMB__ not-json\n__MS__ not-a-float")
-    assert bad.dim == 0 and bad.ms == 0.0 and not bad.error, bad
+    assert bad.dim == 0 and bad.ms == 0.0, bad
+    assert "__EMB__" in bad.error and "__MS__" in bad.error, bad.error
 
 
 def test_nonzero_exit_without_a_marker_becomes_an_error():

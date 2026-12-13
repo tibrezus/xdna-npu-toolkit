@@ -3,20 +3,35 @@
 The generated scripts report results by printing single-line markers on the
 subprocess streams; the parent parses them back out. The vocabulary is defined
 exactly once, in ``xdna_npu/embed.py`` (the protocol's one home). Before #95
-the writer and reader halves were spelled independently, so renaming the
-writer left every test green while ``run_on_npu`` returned an empty embedding
-with ``error=""`` -- a silently wrong result. These tests pin the linkage.
+the writer and reader halves were spelled independently, so renaming the writer
+left every test green while ``run_on_npu`` returned an empty embedding with
+``error=""`` -- a silently wrong result. These tests pin the linkage.
 
-Method: the round trips below EXECUTE the writer's own print lines (extracted
-from the built script text, exactly as the subprocess would run them) and feed
-the bytes they produce to the parent-side parser. Writer and reader are thus
-exercised together -- the parser input is never a restatement of the writer.
+Method:
+  * Round trips EXECUTE the writer half -- the run-channel scripts' marker
+    print lines with their inputs stubbed, and the EP-probe fragment as REAL
+    control flow under a fake ``onnxruntime`` (its own try/except decides
+    which markers print) -- and feed the bytes produced to the real parent
+    parser. The parser input is never a restatement of the writer.
+  * Linkage is derived, not hand-maintained: each parser's marker vocabulary
+    is read from the parser's own AST, and each writer's emissions from the
+    generated script's string constants (comments are not AST nodes, so prose
+    in a comment cannot vouch for an emission). BOTH directions are asserted:
+    a marker parsed by nobody is dead protocol; a marker emitted by nobody is
+    a desync.
 """
 
+import ast
+import inspect
 import io
 import json
 import subprocess
+import sys
+import types
 from contextlib import redirect_stdout
+from pathlib import Path
+
+import pytest
 
 from xdna_npu import embed, runner
 
@@ -26,14 +41,97 @@ def _proc(stdout: str, returncode: int | None = 0) -> subprocess.CompletedProces
                                        stdout=stdout, stderr="")
 
 
+def _marker_values() -> dict[str, str]:
+    """Every wire marker the protocol home declares."""
+    return {n: getattr(embed, n) for n in dir(embed) if n.startswith("MARKER_")}
+
+
+def _markers_read_by(func) -> dict[str, str]:
+    """The marker constants a parser feeds to the matcher, read from its own
+    AST (the second argument of each ``marker_payload`` call).
+
+    This is what makes a reader's vocabulary undriftable: there is no
+    hand-maintained list to forget -- the parser IS the list. Restating a
+    literal at a call site removes the constant from the derivation and fails
+    the converse linkage test."""
+    consts = set()
+    for node in ast.walk(ast.parse(inspect.getsource(func))):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "marker_payload"
+                and len(node.args) == 2 and isinstance(node.args[1], ast.Name)):
+            consts.add(node.args[1].id)
+    return {n: getattr(embed, n) for n in sorted(consts)}
+
+
+def _string_constants(script: str) -> set[str]:
+    """String literals in generated-script source. Comments are not AST nodes,
+    so a marker mentioned only in a # comment does NOT count as emitted."""
+    return {n.value for n in ast.walk(ast.parse(script))
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+
+# The run-channel writers as the runner builds them (deterministic paths; the
+# tokenizer builder is given an explicit models_dir so the text is stable).
+RUN_WRITERS = "\n".join([
+    runner._cpu_embed_script("/tmp/fake/model.onnx", None),
+    runner._tokenizer_run_script(runner.EmbedConfig(models_dir=Path("/cfg"),
+                                                    model_name="m")),
+    runner._npu_session_script("/m.onnx", "/v.json", "/cache", "/site"),
+])
+
+
+class _Arr:
+    """Stand-in for a tokenizer tensor: only .tolist() is exercised."""
+
+    def __init__(self, v):
+        self.v = v
+
+    def tolist(self):
+        return self.v
+
+
+class _FakeSessionOptions:
+    def add_session_config_entry(self, *a):
+        pass
+
+
+class _FakeSession:
+    def get_providers(self):
+        return ["VitisAIExecutionProvider"]
+
+
+def _exec_probe_fragment(monkeypatch, session_error: str | None) -> str:
+    """Execute embed's probe fragment as REAL control flow: a fake
+    onnxruntime module is injected and InferenceSession succeeds or raises,
+    so the fragment's own try/except decides which markers are printed --
+    exactly as the subprocess would."""
+    fake = types.ModuleType("onnxruntime")
+    fake.get_available_providers = lambda: ["VitisAIExecutionProvider",
+                                            "CPUExecutionProvider"]
+    fake.SessionOptions = _FakeSessionOptions
+    if session_error is None:
+        fake.InferenceSession = lambda *a, **k: _FakeSession()
+    else:
+        def _raise(*a, **k):
+            raise RuntimeError(session_error)
+        fake.InferenceSession = _raise
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    monkeypatch.setenv("DD_ROOT", "/fake-dd")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        exec(embed._EP_PROBE_FRAGMENT, {})
+    return out.getvalue()
+
+
 def _emit_lines(script: str, values: dict) -> str:
     """Execute the marker-emitting print lines of a generated script and
     return exactly what the subprocess would have printed on stdout.
 
-    The scripts mark failures with ``raise SystemExit(2)`` after the error
-    line; that exit is the subprocess's, not this harness's, so it is caught.
-    """
-    markers = set(embed.EMBED_RUN_PARSED) | set(embed.EP_PROBE_PARSED)
+    A line runs only if it carries a marker VALUE (never a restated literal
+    in the harness). The scripts mark failures with ``raise SystemExit(2)``
+    after the error line; that exit is the subprocess's, not this harness's,
+    so it is caught."""
+    markers = set(_marker_values().values())
     out = io.StringIO()
     glb = {"json": json, **values}
     with redirect_stdout(out):
@@ -61,61 +159,106 @@ def test_cpu_writer_reader_round_trip():
 
 
 def test_error_channels_round_trip():
-    """__TOKERR__ (tokenizer script) and __ERR__ (NPU session + EP probe)
-    carry the script's own diagnosis into the parsed result."""
+    """__TOKERR__/__ERR__ carry the script's own diagnosis into the parsed
+    error; __IDS__/__INPUTS__/__OUTPUTS__ carry the model-I/O diagnostics
+    into EmbedResult.io."""
     printed = _emit_lines(
         runner._tokenizer_run_script(runner.EmbedConfig(model_name="m")),
-        {"e": OSError("tokenizer.json missing")})
-    assert printed == "__TOKERR__ tokenizer.json missing\n", printed
+        {"e": OSError("tokenizer.json missing"),
+         "enc": {"input_ids": _Arr([7, 9])}})
+    assert printed == '__IDS__ {"input_ids": [7, 9]}\n__TOKERR__ tokenizer.json missing\n', printed
     res = runner._parse_embed_run(_proc(printed), "t", device="CPU")
     assert res.error == "tokenizer error: tokenizer.json missing", res.error
+    assert res.io == {"tokenizer_keys": ["input_ids"]}, res.io
 
+    fake_session = type("S", (), {
+        "get_inputs": lambda self: [type("I", (), {"name": "input_ids"})()],
+        "get_outputs": lambda self: [type("O", (), {"name": "last_hidden_state"})()],
+    })()
     printed = _emit_lines(
         runner._npu_session_script("/m.onnx", "/v.json", "/cache", "/site"),
-        {"e": RuntimeError("boom")})
-    assert printed == "__ERR__ custom_op: boom\n", printed
+        {"e": RuntimeError("boom"), "s": fake_session})
+    assert printed == ("__ERR__ custom_op: boom\n"
+                       "__INPUTS__ input_ids\n"
+                       "__OUTPUTS__ last_hidden_state\n"), printed
     res = runner._parse_embed_run(_proc(printed), "t", device="NPU")
     assert res.error == "custom_op: boom", res.error
+    assert res.io == {"model_inputs": ["input_ids"],
+                      "model_outputs": ["last_hidden_state"]}, res.io
 
 
-def test_ep_probe_writer_reader_round_trip(monkeypatch, tmp_path):
-    """probe_ep parses the bytes its own probe fragment emits (stubbed
-    subprocess, no device)."""
+def test_ep_probe_success_round_trip(monkeypatch, tmp_path):
+    """probe_ep parses the bytes its own probe fragment emits -- executed as
+    real control flow, session succeeding -- with a stubbed subprocess and no
+    device. Success emits no __ERR__ line."""
     (tmp_path / "voe").mkdir()
     monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
-
-    printed = _emit_lines(embed._EP_PROBE_FRAGMENT, {
-        "avps": ["VitisAIExecutionProvider", "CPUExecutionProvider"],
-        "s": type("S", (), {"get_providers": lambda self: ["VitisAIExecutionProvider"]})(),
-        "e": RuntimeError("unused"),
-    })
-    assert printed.startswith("__AVPS__ "), printed
+    printed = _exec_probe_fragment(monkeypatch, session_error=None)
+    assert printed == ("__AVPS__ VitisAIExecutionProvider,CPUExecutionProvider\n"
+                       "__SESS__ VitisAIExecutionProvider\n"), printed
 
     monkeypatch.setattr(embed.subprocess, "run", lambda *a, **k: _proc(printed))
     p = embed.probe_ep(python="python3.12")
     assert p.vitisai_available and p.session_initialized
     assert p.providers == ["VitisAIExecutionProvider"]
+    assert p.compile_supported and not p.deployment_only
+    assert not any(m.startswith("EP error") for m in p.messages), p.messages
 
 
-# ── linkage: the test that catches the measured #95 mutation ────────────────
+def test_ep_probe_session_failure_round_trip(monkeypatch, tmp_path):
+    """The probe's error channel is real: the fragment's own except branch
+    prints __ERR__ and probe_ep must surface it -- session not initialized,
+    message in messages. (Before the #110 review this channel was exercised
+    only by a success-shaped run that ALSO carried a dummy __ERR__, so
+    deleting the __ERR__ reader branch left the whole suite green.)"""
+    (tmp_path / "voe").mkdir()
+    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    printed = _exec_probe_fragment(monkeypatch, session_error="boom: device busy")
+    assert "__ERR__ boom: device busy" in printed, printed
+    assert "__SESS__" not in printed, printed
+
+    monkeypatch.setattr(embed.subprocess, "run", lambda *a, **k: _proc(printed))
+    p = embed.probe_ep(python="python3.12")
+    assert p.vitisai_available, p.messages   # AVPS is independent of the session
+    assert not p.session_initialized
+    assert not p.compile_supported
+    assert any("EP error: boom: device busy" in m for m in p.messages), p.messages
+
+
+# ── linkage: derived from the parsers' own AST, both directions ──────────────
 
 def test_linkage_every_parsed_marker_is_emitted_by_its_writers():
-    """Every marker a parent-side parser recognises must appear in the writer
-    fragments of its channel, as built from the constants. Renaming or
-    deleting one half of the protocol fails here AND in the round trips --
-    before #95 this mutation left the whole suite green."""
-    run_channel_writers = "\n".join([
-        runner._cpu_embed_script("/tmp/fake/model.onnx", None),
-        runner._tokenizer_run_script(runner.EmbedConfig(model_name="m")),
-        runner._npu_session_script("/m.onnx", "/v.json", "/cache", "/site"),
-    ])
-    for marker in embed.EMBED_RUN_PARSED:
-        assert marker in run_channel_writers, \
-            f"reader recognises {marker} but no run-channel writer emits it"
+    """Every marker a parser's own AST references must appear as a string
+    literal in its channel's generated scripts. Restating the literal inside
+    the parser shrinks its AST vocabulary and fails the converse test below;
+    deleting or renaming a writer's emission fails here."""
+    for name, value in _markers_read_by(runner._parse_embed_run).items():
+        assert value in _string_constants(RUN_WRITERS), \
+            f"reader parses {name}={value!r} but no run-channel writer emits it as code"
+    for name, value in _markers_read_by(embed.probe_ep).items():
+        assert value in _string_constants(embed._EP_PROBE_FRAGMENT), \
+            f"probe reader parses {name}={value!r} but the probe writer does not emit it"
 
-    for marker in embed.EP_PROBE_PARSED:
-        assert marker in embed._EP_PROBE_FRAGMENT, \
-            f"probe reader recognises {marker} but the probe writer does not emit it"
+
+def test_linkage_no_writer_emits_a_marker_no_reader_parses():
+    """The converse -- and the dead-protocol guard: a marker emitted by a
+    writer but parsed by nobody is dead protocol (the ids/inputs/outputs
+    markers were exactly this before the #110 review). Adding a marker to a
+    writer without a reader, or deleting a reader's branch, fails here."""
+    declared = _marker_values()
+
+    run_parsed = set(_markers_read_by(runner._parse_embed_run))    # constant NAMES
+    emitted = {name for name, wire in declared.items()
+               if wire in _string_constants(RUN_WRITERS)}
+    assert emitted <= run_parsed, \
+        f"run-channel writers emit {sorted(emitted - run_parsed)} " \
+        f"but _parse_embed_run parses none of them"
+
+    probe_parsed = set(_markers_read_by(embed.probe_ep))           # constant NAMES
+    emitted = {name for name, wire in declared.items()
+               if wire in _string_constants(embed._EP_PROBE_FRAGMENT)}
+    assert emitted <= probe_parsed, \
+        f"probe writer emits {sorted(emitted - probe_parsed)} but probe_ep parses none of them"
 
 
 # ── loud failure: the defect the unlinked literals enabled ──────────────────
@@ -130,13 +273,159 @@ def test_missing_marker_is_loud_not_silently_empty():
     assert embed.MARKER_EMBEDDING in res.error, res.error
 
 
-def test_marker_seen_but_malformed_stays_quiet():
-    """The pre-existing lenient contract (owned by test_runner_enable.py) is
-    preserved: a marker line that APPEARS but carries an unparseable payload
-    degrades to dim 0 without synthesising an error. Only a marker that never
-    appears is loud."""
-    res = runner._parse_embed_run(_proc("__EMB__ not-json"), "t", device="CPU")
-    assert res.error == "" and res.dim == 0
+@pytest.mark.parametrize("line", [
+    "__EMB__ ",                     # delimiter but empty payload
+    "__EMB__",                      # bare marker, no payload at all
+    "__EMB__ not-json",             # truncated / not JSON
+    "__EMB__ []",                   # empty embedding
+    "__EMB__ null",                 # JSON null
+    "__EMB__ 1",                    # scalar JSON (used to TypeError on len())
+    '__EMB__ ["a", "b"]',           # non-numeric elements
+    '__EMB__DEBUG {"x": 1}',        # prefix collision: NOT a marker, must not disarm
+])
+def test_unusable_embedding_is_loud_not_silent(line):
+    """Every way an __EMB__-ish line can arrive without a usable vector must
+    produce a diagnosed error. The pre-review contract ('marker seen but
+    malformed stays quiet') returned dim 0 with error="" and exit 0 -- the
+    silent-corruption path this closes; test_runner_enable.py carries the
+    same tightened contract on the parser's own tests."""
+    res = runner._parse_embed_run(_proc(line), "t", device="CPU")
+    assert res.embedding is None and res.dim == 0, res
+    assert res.error, f"{line!r} was accepted silently"
+
+
+@pytest.mark.parametrize("line", ["__ERR__DEBUG boom", "__TOKERR__DEBUG x"])
+def test_prefix_collisions_do_not_become_spurious_errors(line):
+    """A collided log line must be ignored, not parsed into a diagnosis: the
+    old startswith() matching turned '__TOKERR__DEBUG x' into 'tokenizer
+    error: DEBUG x' -- an error the script never made."""
+    res = runner._parse_embed_run(_proc(line), "t", device="CPU")
+    assert res.ms == 0.0 and res.embedding is None, res
+    # the mismatch fired -- not a diagnosis the script never made (the tail
+    # legitimately echoes the collided line, so assert on the diagnosis text)
+    assert "writer/reader protocol mismatch" in res.error, res.error
+    assert "tokenizer error" not in res.error, res.error
+
+
+# ── golden text: the refactor is provably behaviour-preserving ───────────────
+
+def test_generated_scripts_are_byte_identical():
+    """Golden text for every generated script. The #95 refactor claimed
+    byte-identical rendering but only asserted the scripts' stdout; this
+    makes the claim true and keeps it true -- any byte drifting into a script
+    template (marker spellings included) fails here, independently of what
+    the runtime happens to print."""
+    assert runner._cpu_embed_script("/tmp/fake/model.onnx", None) == CPU_GOLDEN
+    assert runner._tokenizer_run_script(
+        runner.EmbedConfig(models_dir=Path("/cfg"), model_name="m")) == TOK_GOLDEN
+    assert runner._npu_session_script("/m.onnx", "/v.json", "/cache", "/site") == NPU_GOLDEN
+    assert embed._EP_PROBE_FRAGMENT == FRAG_GOLDEN
+
+
+CPU_GOLDEN = (
+    "\n"
+    "import sys, time, json, numpy as np\n"
+    "from transformers import AutoTokenizer\n"
+    "import onnxruntime as ort\n"
+    "\n"
+    "text = sys.argv[1]\n"
+    "tok = AutoTokenizer.from_pretrained('/tmp/fake')\n"
+    "enc = tok([text], padding='max_length', truncation=True, max_length=128, return_tensors='np')\n"
+    "s = ort.InferenceSession('/tmp/fake/model.onnx', providers=['CPUExecutionProvider'])\n"
+    "feeds = {k: v for k, v in enc.items() if k in {i.name for i in s.get_inputs()}}\n"
+    "t0 = time.perf_counter()\n"
+    "out = s.run(None, feeds)\n"
+    "dt = (time.perf_counter() - t0) * 1000\n"
+    "\n"
+    "out_by = dict(zip([o.name for o in s.get_outputs()], out))\n"
+    "mask = feeds.get('attention_mask')\n"
+    "# Masked mean-pool over token states (the standard sentence-transformers recipe).\n"
+    "# We deliberately ignore a raw BERT 'pooler' output: on a base (non-sentence-\n"
+    "# tuned) model it is dominated by the [CLS] train-head and produces near-identical\n"
+    "# vectors for any input, which is useless for similarity/RAG.\n"
+    "h = out_by['last_hidden_state'][0].astype(float)  # (seq, dim)\n"
+    "m = mask[0].astype(float).reshape(-1, 1)            # (seq, 1)\n"
+    "emb = (h * m).sum(0) / (m.sum() + 1e-9)\n"
+    "emb = (emb / (np.linalg.norm(emb) + 1e-12)).tolist()\n"
+    "print('__EMB__', json.dumps(emb))\n"
+    "print('__MS__', round(dt, 2))\n"
+)
+
+TOK_GOLDEN = (
+    "import sys, json\n"
+    "tok_dir = '/cfg/m/tokenizer'\n"
+    "text = sys.argv[1] if len(sys.argv)>1 else ''\n"
+    "try:\n"
+    "    from transformers import AutoTokenizer\n"
+    "    tok = AutoTokenizer.from_pretrained(tok_dir)\n"
+    "    enc = tok(text, padding='max_length', truncation=True, max_length=128, return_tensors='np')\n"
+    "    import numpy as np\n"
+    "    print('__IDS__', json.dumps({k: v.tolist() for k,v in enc.items()}))\n"
+    "except Exception as e:\n"
+    "    print('__TOKERR__' + ' ' + str(e)[:300])\n"
+)
+
+NPU_GOLDEN = (
+    "\n"
+    "import os, time, numpy as np, onnxruntime as ort\n"
+    "so = ort.SessionOptions()\n"
+    'so.add_session_config_entry("dd_root", os.environ["DD_ROOT"])\n'
+    'so.add_session_config_entry("dd_cache", \'/cache\')\n'
+    "try:\n"
+    "    so.register_custom_ops_library('/site/voe/lib/libcustom_op_library.so')\n"
+    "except Exception as e:\n"
+    "    print('__ERR__' + \" custom_op: \" + str(e)[:300]); raise SystemExit(2)\n"
+    "s = ort.InferenceSession('/m.onnx', so,\n"
+    '    providers=["VitisAIExecutionProvider"],\n'
+    '    provider_options=[{"config_file": \'/v.json\', "cache_dir": \'/cache\', "enable_preemption":"0"}])\n'
+    "# A compiled embedding model's I/O names are model-specific; expose them.\n"
+    "print('__INPUTS__', \",\".join(i.name for i in s.get_inputs()))\n"
+    "print('__OUTPUTS__', \",\".join(o.name for o in s.get_outputs()))\n"
+)
+
+FRAG_GOLDEN = (
+    "import onnxruntime as ort, os\n"
+    "avps = ort.get_available_providers()\n"
+    "print('__AVPS__', ','.join(avps))\n"
+    "so = ort.SessionOptions()\n"
+    "so.add_session_config_entry('dd_root', os.environ['DD_ROOT'])\n"
+    "ok=False; msg=''\n"
+    "try:\n"
+    "    s = ort.InferenceSession('TINY', so, providers=['VitisAIExecutionProvider'],\n"
+    "        provider_options=[{'config_file':'','cache_dir':'CACHE'}])\n"
+    "    print('__SESS__', ','.join(s.get_providers())); ok=True\n"
+    "except Exception as e:\n"
+    "    msg = str(e); print('__ERR__', msg[:600])\n"
+)
+
+
+# ── inconclusive probe: loud, not silent (#110 review finding 6) ─────────────
+
+def test_probe_with_no_markers_is_loud(monkeypatch, tmp_path):
+    """Exit 0 with zero markers: an inconclusive probe must SAY so, not sit
+    silently at vitisai_available=False / session_initialized=False."""
+    (tmp_path / "voe").mkdir()
+    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    monkeypatch.setattr(embed.subprocess, "run",
+                        lambda *a, **k: _proc("harmless log line\n"))
+    p = embed.probe_ep(python="python3.12")
+    assert not p.vitisai_available and not p.session_initialized
+    assert any("protocol markers" in m for m in p.messages), p.messages
+    assert any("harmless log line" in m for m in p.messages), p.messages
+
+
+def test_probe_prefix_collision_is_not_a_marker(monkeypatch, tmp_path):
+    """__AVPS__DEBUG ... is a collided log line, not the AVPS marker: without
+    the delimiter rule it 'listed' the provider and made the probe look
+    conclusive when no real marker ever arrived."""
+    (tmp_path / "voe").mkdir()
+    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    monkeypatch.setattr(embed.subprocess, "run", lambda *a, **k: _proc(
+        "__AVPS__DEBUG VitisAIExecutionProvider\n"
+        "__SESS__DEBUG VitisAIExecutionProvider\n"))
+    p = embed.probe_ep(python="python3.12")
+    assert not p.vitisai_available and not p.session_initialized
+    assert any("protocol markers" in m for m in p.messages), p.messages
 
 
 # ── wire stability ──────────────────────────────────────────────────────────

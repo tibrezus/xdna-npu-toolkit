@@ -44,11 +44,12 @@ import glob
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Reuse the env/loc helpers from embed.py (kept cohesive), plus the marker
-# protocol constants (#95: one home for the subprocess marker vocabulary).
+# protocol constants and matcher (#95: one home for the subprocess marker
+# vocabulary).
 from .embed import (
     MARKER_ELAPSED_MS,
     MARKER_EMBEDDING,
@@ -59,6 +60,7 @@ from .embed import (
     MARKER_TOKERR,
     ep_env,
     find_python312,
+    marker_payload,
     site_packages_of,
 )
 from .timeouts import MODEL_RUN_TIMEOUT
@@ -113,6 +115,10 @@ class EmbedResult:
     dim: int = 0
     ms: float = 0.0
     error: str = ""
+    # Model-I/O diagnostics as reported by the scripts' ids/inputs/outputs
+    # markers: the tokenizer's feed keys and the live session's input/output
+    # names -- what a failed compiled-PHX run needs to be diagnosable.
+    io: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _custom_op_lib(site: str) -> str:
@@ -275,8 +281,8 @@ def _embed_call_script() -> str:
     return (
         "import numpy as np, time, json\n"
         "ids = None\n"
-        "# the ids marker printed by the tokenizer script above (embed.MARKER_IDS)\n"
-        "# is currently parsed by nothing; kept for the model-I/O discovery flow\n"
+        "# the tokenizer/session scripts' ids/inputs/outputs markers are parsed\n"
+        "# by the parent into EmbedResult.io (model-I/O diagnostics)\n"
     )
 
 
@@ -317,31 +323,98 @@ print('{ms_marker}', round(dt, 2))
 
 
 def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: str) -> EmbedResult:
+    """Turn a generated script's marker output into an EmbedResult.
+
+    Desync/corruption contract -- every failure is loud, never a silently
+    wrong result (review of #110; this TIGHTENS the pre-review behaviour,
+    which left a seen-but-malformed marker quiet):
+      * the script declares a failure (__ERR__/__TOKERR__) -> that message;
+      * a marker is present but its payload is unusable (empty, not JSON, not
+        a non-empty list of numbers, not a float) -> a diagnosed error. A
+        prefix-collided log line (__EMB__DEBUG ...) is not a marker at all
+        (marker_payload enforces the delimiter) and cannot disarm the checks
+        below;
+      * clean exit with the embedding marker never seen -> writer/reader
+        protocol mismatch error.
+    """
     out = proc.stdout + proc.stderr
-    emb = None
+    emb: list | None = None
     ms = 0.0
-    err = ""
-    saw_embedding = False  # an __EMB__ line appeared, even if its payload was bad
+    io: dict[str, list[str]] = {}
+    err = ""            # script-declared (__ERR__/__TOKERR__); last one wins
+    emb_problem = ""    # per-channel, last-occurrence-wins payload diagnoses
+    ms_problem = ""
+    io_problem = ""
     for line in out.splitlines():
-        s = line.strip()
-        if s.startswith(MARKER_EMBEDDING):
-            saw_embedding = True
+        payload = marker_payload(line, MARKER_EMBEDDING)
+        if payload is not None:
             try:
-                emb = json.loads(s.split(MARKER_EMBEDDING, 1)[1].strip())
-            except Exception:
-                pass
-        elif s.startswith(MARKER_ELAPSED_MS):
+                parsed = json.loads(payload)
+            except ValueError as exc:
+                emb, emb_problem = None, (f"unusable {MARKER_EMBEDDING} payload "
+                                          f"(not JSON: {exc.__class__.__name__}): "
+                                          f"{payload[:200]!r}")
+                continue
+            if not isinstance(parsed, list) or not parsed:
+                emb, emb_problem = None, (f"unusable {MARKER_EMBEDDING} payload "
+                                          f"(expected a non-empty list, got "
+                                          f"{type(parsed).__name__}): {payload[:200]!r}")
+                continue
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                       for v in parsed):
+                emb, emb_problem = None, (f"unusable {MARKER_EMBEDDING} payload "
+                                          f"(non-numeric elements): {payload[:200]!r}")
+                continue
+            emb, emb_problem = parsed, ""
+            continue
+        payload = marker_payload(line, MARKER_ELAPSED_MS)
+        if payload is not None:
             try:
-                ms = float(s.split(MARKER_ELAPSED_MS, 1)[1].strip())
-            except Exception:
-                pass
-        elif s.startswith(MARKER_TOKERR):
-            err = "tokenizer error: " + s.split(MARKER_TOKERR, 1)[1].strip()
-        elif s.startswith(MARKER_ERROR):
-            err = s.split(MARKER_ERROR, 1)[1].strip()
+                ms = float(payload)
+                ms_problem = ""
+            except ValueError:
+                ms_problem = (f"unusable {MARKER_ELAPSED_MS} payload "
+                              f"(not a float): {payload[:200]!r}")
+            continue
+        payload = marker_payload(line, MARKER_IDS)
+        if payload is not None:
+            try:
+                io["tokenizer_keys"] = list(json.loads(payload))
+                io_problem = ""
+            except (ValueError, TypeError):
+                io_problem = (f"unusable {MARKER_IDS} payload "
+                              f"(not a JSON object): {payload[:200]!r}")
+            continue
+        payload = marker_payload(line, MARKER_INPUTS)
+        if payload is not None:
+            names = [x.strip() for x in payload.split(",") if x.strip()]
+            if names:
+                io["model_inputs"], io_problem = names, ""
+            else:
+                io_problem = f"{MARKER_INPUTS} marker carried no names"
+            continue
+        payload = marker_payload(line, MARKER_OUTPUTS)
+        if payload is not None:
+            names = [x.strip() for x in payload.split(",") if x.strip()]
+            if names:
+                io["model_outputs"], io_problem = names, ""
+            else:
+                io_problem = f"{MARKER_OUTPUTS} marker carried no names"
+            continue
+        payload = marker_payload(line, MARKER_TOKERR)
+        if payload is not None:
+            err = ("tokenizer error: " + payload) if payload \
+                else f"{MARKER_TOKERR} marker carried no message"
+            continue
+        payload = marker_payload(line, MARKER_ERROR)
+        if payload is not None:
+            err = payload or f"{MARKER_ERROR} marker carried no message"
+
+    if not err:
+        err = "; ".join(p for p in (emb_problem, ms_problem, io_problem) if p)
     if proc.returncode not in (0, None) and not err:
         err = f"process exit {proc.returncode}: {out.strip()[-400:]}"
-    if emb is None and not err and not saw_embedding:
+    if emb is None and not err:
         # Loud, not silent (#95): a clean exit with no marker at all means the
         # writer and reader halves of the marker protocol have drifted (or the
         # script died before printing). Returning an empty embedding with
@@ -352,7 +425,7 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
                f"{out.strip()[-400:]}")
     dim = len(emb) if emb else 0
     return EmbedResult(text=text, device=device, embedding=emb, dim=dim, ms=ms,
-                       error=err)
+                       error=err, io=io)
 
 
 # --- CLI-facing entry ----------------------------------------------------------
