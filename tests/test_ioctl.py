@@ -141,6 +141,38 @@ def test_queries_require_a_node(monkeypatch):
             q()
 
 
+def test_queries_pass_the_drivers_own_param_numbers(monkeypatch, tmp_path):
+    """The param NUMBER is half the ABI contract: the driver answers GET_INFO
+    with the payload for whichever DRM_AMDXDNA_* constant it is given. Swapping
+    AIE for FIRMWARE compiles, runs, and fills the wrong struct -- cols/rows
+    come back as four u32s, so the XDNA 1/2 verdict and tile geometry are
+    wrong numbers rather than an error. The fakes below record the param so
+    the mapping from query -> param is pinned, not assumed."""
+    seen = []
+
+    def record(fd, param, buf, *, node):
+        seen.append((param, type(buf).__name__))
+        buf.cols, buf.rows, buf.col_size, buf.v_major, buf.v_minor = 5, 16, 4096, 1, 5
+
+    monkeypatch.setattr(ioctl, "_query", record)
+    node = tmp_path / "accel0"
+    node.write_text("")
+    ioctl.query_aie_metadata(str(node))
+    assert seen == [(ioctl.DRM_AMDXDNA_QUERY_AIE_METADATA, "_QueryAieMeta")], seen
+    assert ioctl.DRM_AMDXDNA_QUERY_AIE_METADATA == 1, "AIE metadata is param 1"
+
+    seen.clear()
+    def record_fw(fd, param, buf, *, node):
+        seen.append((param, len(buf)))
+        for i, v in enumerate((1, 5, 5, 391)):
+            buf[i] = v
+
+    monkeypatch.setattr(ioctl, "_query", record_fw)
+    ioctl.query_firmware_version(str(node))
+    assert seen == [(ioctl.DRM_AMDXDNA_QUERY_FIRMWARE_VERSION, 4)], seen
+    assert ioctl.DRM_AMDXDNA_QUERY_AIE_METADATA != ioctl.DRM_AMDXDNA_QUERY_FIRMWARE_VERSION
+
+
 def test_query_aie_metadata_maps_struct_to_dataclass(monkeypatch, tmp_path):
     """The whole point of the module: kernel bytes -> AieInfo. Faked at _query so
     the ctypes buffer is filled with known values, then the mapping is checked

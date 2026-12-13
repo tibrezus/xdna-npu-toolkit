@@ -14,6 +14,7 @@ import os
 
 
 from xdna_npu import detect
+from xdna_npu import ioctl as ioctl_mod
 from xdna_npu.ioctl import AieInfo, FirmwareVersion
 
 
@@ -250,6 +251,19 @@ def test_sysfs_lookup_needs_the_exact_address(monkeypatch, tmp_path):
     hit = detect._find_device_node_for(f"{base}/0000:c8:00.1")
     assert hit == str(tmp_path / "dev" / "accel" / "accel0"), hit
     assert detect._find_device_node_for(f"{base}/9999:11:00.0") is None
+
+
+def test_the_path_constants_are_the_drivers_real_locations():
+    """The scan tests patch these constants, so nothing there pins their
+    VALUES -- changing /lib/firmware/amdnpu to a wrong directory would keep
+    every scan test green and break every real host. The constants name
+    locations fixed by the amdxdna driver and the kernel's FFM policy, so they
+    are asserted as absolutes here (and this test deliberately patches nothing)."""
+    assert ioctl_mod.DEV_ACCEL_BASE == "/dev/accel", ioctl_mod.DEV_ACCEL_BASE
+    assert ioctl_mod.DEV_ACCEL_GLOB == "/dev/accel/accel*", ioctl_mod.DEV_ACCEL_GLOB
+    assert detect._PCI_BASE == "/sys/bus/pci/devices", detect._PCI_BASE
+    assert detect._ACCEL_SYSFS_GLOB == "/sys/class/accel/accel*", detect._ACCEL_SYSFS_GLOB
+    assert detect._FIRMWARE_BASE == "/lib/firmware/amdnpu", detect._FIRMWARE_BASE
 
 
 # ─── firmware artifacts ─────────────────────────────────────────────────────
