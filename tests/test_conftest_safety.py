@@ -94,15 +94,25 @@ def test_exec_guard_covers_every_exec_form():
 
 
 def test_reaching_the_root_gate_from_another_module_is_loud(monkeypatch):
-    """The realistic path: a test in THIS file drives enable()'s root gate.
-    The AssertionError from conftest's guard IS the pass condition -- it proves
-    the gate fired and that the suite-wide guard caught it.
+    """The realistic path: a test in THIS file drives enable()'s root gate, and
+    the AssertionError from conftest's guard IS the pass condition.
+
+    The guard-presence check runs FIRST on purpose. Without it this test would
+    reach the real os.execvp when the guard is missing -- replacing the process,
+    so pytest reports nothing and the run exits 0. Measured (probe, #102): a
+    missing or non-autouse guard turned "1 failed" into a green exit. A test
+    that detects a hazard must never BE the hazard; failing fast on the
+    unpatched attribute keeps the failure reportable.
 
     xrt-smi is stubbed present on purpose: set_power_mode checks for the binary
     BEFORE the gate, so on a host without it the test would end at a RuntimeError
     and never exercise the gate (it passed locally only because the dev machine
     has xrt-smi installed -- recorded in #86, kept here).
     """
+    assert getattr(os.execvp, "__name__", "") != "execvp", (
+        "conftest's exec guard is not active -- refusing to call enable(), "
+        "which would replace this process"
+    )
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
     with pytest.raises(AssertionError, match="re-exec"):
