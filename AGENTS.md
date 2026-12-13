@@ -71,23 +71,9 @@ reusable workflows), never copy-pasted jobs. Depth: skill's
   branch and issue stay linked.
 - **Milestone convention:** `current`
 - **CI watch:** `dw_watch_ci <PR>  (bounded: 10-min budget, 30-s refresh, live; budget hit = broken → diagnose)`
-- **Test command:** `pytest` — this line IS the declaration (project
-  data, not doctrine): edit freely to the project's convention (`make test`,
-  `just check`, `pnpm test`, a runner binary — anything). `none` = deliberately
-  no local suite (CI-only by design; surface gaps on the issue, never invent one).
+- **Test command:** `python -m pytest -q tests`
 - **Lint command:** `ruff check xdna_npu tests && ruff check engine && ruff check --select F iron serve && ruff check scripts`
-  — mirrors the CI lint steps one-for-one, in CI's order, so the local mirror and
-  CI cannot disagree. `serve/` and `iron/` stay on the `F` subset only (ADR-0001:
-  frozen measurement records — a style sweep there churns proven benchmark scripts
-  with no behavioural gain). `scripts/` is dev tooling CI itself runs, so it gets
-  the full rule set (#108).
-- **Build command:** `uv build --wheel` — declared, not `none`: the wheel's file
-  list and its derived version are facts the tests assert (#106 dynamic version,
-  #97 `py.typed` packaging), so a build break must be catchable locally. Clean
-  `build/`, `*.egg-info` and `.coverage` first — build residue is importable as
-  metadata and has once faked a version check (#111). Session override for all three:
-  `CI_TEST_COMMAND` / `CI_LINT_COMMAND` / `CI_BUILD_COMMAND`; adopt preserves
-  declared values and only seeds absent ones.
+- **Build command:** `none`
 - **Coupling policy:** `strict` — `strict` (default) /
   `documented-exceptions` / `legacy`.
 - **Safety level:** `none` — `none` (default) / `mcdc`: every
@@ -154,4 +140,38 @@ body=$(gh issue view "$N" --json body --jq '.body')
 If the read-back fails, fix the body immediately (`gh issue edit --body-file`)
 and note on the issue that the text was reconstructed rather than inventing
 the original wording.
+
+### Declared commands — the why (kept here because adopt cannot reach it)
+
+`adopt` rewrites everything between the dev-workflow BEGIN/END markers from
+the skill template; only the backticked command values survive a re-adopt
+(`scripts/adopt.sh` case 2 splices the whole rendered block in). So the
+in-block declaration lines stay bare, and this section is the one home for
+the reasoning behind them — `tests/test_agent_declared_commands.py` pins each
+fact here and forbids it inside the block.
+
+- **Test** `python -m pytest -q tests` — CI's pass step, verbatim, so the
+  local mirror cannot disagree with CI about what running the suite means.
+  CI-side checks are pinned, not silently dropped: the coverage ratchet
+  `--cov-fail-under=79` (#104) instruments the same suite under pytest-cov
+  (a CI-side dependency), and the `xdna-npu --help` / `xdna-embed --help`
+  smokes need installed console scripts — locally that surface is
+  `tests/test_cli.py`.
+- **Lint** — mirrors ci.yml's ruff steps one-for-one, in CI's order (the test
+  asserts ordered equality in both directions). `serve/` and `iron/` stay on
+  the `F` subset only (ADR-0001: frozen measurement records — a style sweep
+  there churns proven benchmark scripts with no behavioural gain). `scripts/`
+  is dev tooling CI itself runs, so it gets the full rule set (#108).
+- **Build** `none` — CI-first by decision: ci.yml's test job builds the
+  project from source (`pip install ".[serve]" …`, `pip install . pytest`),
+  so a build break is caught on every push; the #106 dynamic-version and
+  #97 `py.typed` packaging facts are asserted against installed metadata and
+  `pyproject.toml`, which that build produces. A local builder in the
+  preflight runs immediately before pytest and leaves `build/` + `*.egg-info`
+  residue importable as metadata — the exact mechanism that once faked a
+  version check (#111) — so the honest declaration is no local build. If CI
+  ever gains a dedicated build step, declare that builder and the test flips
+  with it. Clean `build/`, `*.egg-info` and `.coverage` before any hand-run
+  of the suite. Session overrides for all three commands:
+  `CI_TEST_COMMAND` / `CI_LINT_COMMAND` / `CI_BUILD_COMMAND`.
 
