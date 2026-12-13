@@ -27,6 +27,17 @@ import torch
 from torch.nn import functional as F
 
 from .models import ModelSpec
+# One home for "where is the NPU, and can we use it?": xdna_npu.ioctl, the same
+# package that reports AIE columns and firmware to `xdna-npu doctor`. engine used
+# to keep its own constant NPU_DEVICE_NODE = "/dev/accel/accel0" plus a duplicate
+# re-declaration in engine/cli.py (whose comment said "mirror backends for cmd_info"),
+# and a constant cannot answer either question: it claims availability for a node
+# that is absent, and for a node that exists but is not world-accessible it claims
+# availability and then fails deeper. find_device_node() globs /dev/accel/accel*
+# and checks os.access R|W, so both cases are answered correctly. No import cycle:
+# xdna_npu never imports engine, and xdna_npu.ioctl is stdlib-only (~13 ms measured). Placed here, above the system-site-packages block below, so it resolves from our own tree.
+from xdna_npu import ioctl as _npu_ioctl
+
 
 # IMPORTANT: pyxrt (the NPU/XRT runtime) ships in the Arch SYSTEM site-packages,
 # not in our venv. We must NOT put that dir on PYTHONPATH before importing torch,
@@ -105,17 +116,6 @@ if _SERVE not in sys.path:
     sys.path.insert(0, _SERVE)
 
 # ─── device / env helpers ────────────────────────────────────────────────────
-
-# One home for "where is the NPU, and can we use it?": xdna_npu.ioctl, the same
-# package that reports AIE columns and firmware to `xdna-npu doctor`. engine used
-# to keep its own constant NPU_DEVICE_NODE = "/dev/accel/accel0" plus a duplicate
-# re-declaration in engine/cli.py (whose comment said "mirror backends for cmd_info"),
-# and a constant cannot answer either question: it claims availability for a node
-# that is absent, and for a node that exists but is not world-accessible it claims
-# availability and then fails deeper. find_device_node() globs /dev/accel/accel*
-# and checks os.access R|W, so both cases are answered correctly. No import cycle:
-# xdna_npu never imports engine, and xdna_npu.ioctl is stdlib-only (~13 ms measured).
-from xdna_npu import ioctl as _npu_ioctl
 
 
 def npu_device_node() -> str | None:
