@@ -1,0 +1,122 @@
+# CONTEXT
+
+Domain vocabulary and module map for the two **production** packages. Written
+to be the thing a reviewer judges "is this coupling documented?" against, and
+to stop the same refactor being proposed twice. Facts here carry a `file:line`
+so they can be re-checked; prose without a location is a claim, not a fact.
+
+`serve/` and `iron/` are **frozen measurement records** — see
+[ADR-0001](docs/adr/0001-frozen-measurement-records.md). They are not production
+surface and are deliberately not inventoried here beyond their coupling.
+
+## The two packages, and why they are two
+
+| package | job | entry point |
+|---|---|---|
+| `xdna_npu` | *can this machine run NPU workloads, and how do I reach it?* Detection, enablement, validation, the raw device interface, and reference CPU/onnx execution. No torch at import time. | `xdna-npu` → `xdna_npu.cli:main` |
+| `engine` | *run the workload*: an embedding server over compiled NPU kernels. Imports torch. | `xdna-embed` → `engine.cli:main` |
+
+The split is a real one, not a directory preference: `xdna_npu` must be importable
+and useful on a host with **no** working XRT stack and no torch (that is the
+"no root needed" path in README.md), while `engine` is meaningless without both.
+`engine` is the consumer of `xdna_npu`'s answers, and today it largely is not
+(see #82 under #80).
+
+## Module inventory (production only)
+
+Depth verdict = how much behaviour a caller gets per name it must know.
+
+| module | LOC | public surface | depth |
+|---|---|---|---|
+| `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
+| `engine/backends.py` | 549 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
+| `engine/server.py` | 413 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
+| `engine/cli.py` | 380 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `xdna_npu/detect.py` | 192 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
+| `xdna_npu/ioctl.py` | 185 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
+| `xdna_npu/validate.py` | 236 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
+| `xdna_npu/verdict.py` | 130 | `assess(dev)` → `Verdict` | deep |
+| `xdna_npu/enable.py` | 98 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/embed.py` | 228 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `is_stack_installed` (116) and `status_line` (216) are dead/demo-only (#84) |
+| `xdna_npu/runner.py` | 341 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
+| `xdna_npu/cli.py` | 334 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
+
+Untested entirely: `xdna_npu/{cli,enable,runner,export_model}.py`, all of `ioctl.py`
+except its dataclasses, and `detect.py`'s logic (#86).
+
+## Vocabulary
+
+Terms with a precise meaning in this repo. Where two packages use different words
+for one thing, that is recorded, not smoothed over.
+
+- **compiled M** — the tile-row count baked into an `.xclbin` at design time. The
+  engine pads a batch to `BATCH × seq` and *believes* M; the kernel knows the truth
+  and will not complain if they disagree. Four homes today:
+  `engine/backends.py:277`, `engine/backends.py:337`, `engine/server.py:44`,
+  `engine/cli.py:336`. Cross-checked at load is the fix (#81) — this duplication
+  class produced the retracted "rebuilt qkv is 3.5× slower" claim, see
+  `iron/results/qwen-kernel-rebuild-attempt.md`.
+- **hw_context** — the per-kernel-execution handle obtained from the driver. Not
+  interchangeable with "the device". The widely-repeated claim that XDNA 1 allows
+  *four* simultaneous contexts is **false as a capacity claim**: 24 distinct
+  xclbins and 96 context objects were measured registering and holding at once
+  (`iron/results/npu-capability-coverage.md`). What is real is that execution is
+  **serialised** — 4 concurrent Qwen GEMMs took 102.6 ms against 103.8 ms serial
+  (no overlap). A separate 7-concurrent-kernel run failed at the 7th with
+  `DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed`, which is a different,
+  still-unexplored boundary.
+- **AIE cols** — the accelerator's parallel execution columns, read from the driver
+  via ioctl (`xdna_npu/ioctl.py`). 5 on this machine's XDNA 1. `verdict.py:23`
+  encodes the policy consequence as `MIN_COLS_FOR_LLM = 8`.
+- **frozen** — a file that is a measurement record: it documents what was true at a
+  SHA, so editing it destroys the record (ADR-0001). CI enforces the difference
+  with a weaker rule set: `.github/workflows/ci.yml:20-21` runs full ruff on
+  `engine` and only `--select F` on `iron serve`.
+- **seam** (to `serve/`) — the mechanism by which production imports frozen code.
+  One mechanism, one location (ADR-0002).
+- **epilogue** — an elementwise op fused onto a GEMM's output. Dialect-level
+  fusion (`aie.mm() + aie.max()`) is refused by XDNA 1 lowering with error 4203;
+  **kernel-source** fusion (one C++ body, cf. `aie_kernels/aie2/conv2dk1.cc`) is
+  supported. These are different questions and the repo conflated them once.
+- **vector op** — an elementwise/reduction kernel in `programming_examples/ml/`.
+  "Runs on XDNA 1" means *compiles a kernel object, builds an xclbin, executes on
+  device, matches a reference numerically*. Resolving a `programming_examples`
+  `.py` resolves **MLIR only** and proves nothing about hardware. Measured truth
+  at AIE2: rope ✓, silu ✓, layernorm compiles but link-fails
+  (`undefined symbol: sqrtf`), rms_norm does not compile. See
+  `iron/results/npu-capability-coverage.md`.
+- **reference / verify** — a claim of correctness needs a per-shape numeric
+  comparison against an independent computation, not "it ran". Upstream `test.cpp`
+  verifiers hardcode `gamma=1.0f, beta=0.0f, theta=10000.0f` and their signatures
+  take no weight tensor (`rms_norm(input, output, cols)`), so they verify the
+  *non-affine* op. Qwen's norms are affine (measured: `layers.0.post_attention_layernorm.weight`
+  spans −1.49…1.07), so a passing upstream verifier does not establish the kernel
+  is Qwen's op.
+
+## Config vocabulary (one concept, two dialects)
+
+Deliberately *not* unified — the frozen side cannot be edited (ADR-0001) — but
+named here so an operator is not guessing which one a given component reads.
+
+production (`engine/`, `xdna_npu/`): `XDNA_HOME` (`engine/models.py:25`, read at
+import, default `~/source/NPU`), `XDNA_SYSTEM_SITE` (`engine/backends.py:39`),
+`XDNA_DISABLE_GPU` (`engine/backends.py:84`), `XDNA_TORCH_COMPILE`
+(`engine/backends.py:406`), `XDNA_WEIGHTS_<ALIAS>` (`engine/backends.py:293-294`).
+
+frozen (`serve/`): `XDNA_GEMM_ROOT`, `MINILM_GEMM_DIR`, `MINILM_WEIGHTS`,
+`QWEN_WEIGHTS`, `HF_HOME`, `XDNA_QWEN_ROOT`, `XDNA_HOME`.
+
+Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twice
+(`engine/backends.py:292-300` and the frozen `qwen_forward.find_weights`) — see ADR-0002.
+
+## Known coupling (must be documented before merge)
+
+1. `engine/backends.py` → frozen `serve/`: six lazy imports
+   (`bf16_backend`, `forward_bf16`, `qwen_forward`, `qwen_backend`) enabled by one
+   `sys.path.insert` — ADR-0002. `tests/test_engine.py:676` also resolves a bare
+   `import qwen_forward` *only because* that side effect already ran.
+2. `engine` duplicates `xdna_npu`'s device discovery rather than consuming it —
+   #82, to be resolved by deletion.
+3. The compiled-M belief is coupling to a build artifact that nothing checks —
+   #81, to be resolved by asserting it.
