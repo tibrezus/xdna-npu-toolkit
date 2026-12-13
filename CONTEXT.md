@@ -144,5 +144,7 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
 4. The compiled-M belief was coupling to a build artifact that nothing checked —
    resolved in #81 by deriving it once and asserting the registry against it
    device-free (`check_npu_geometry`). Note the frozen backends already failed *loudly*
-   on a geometry mismatch (`serve/qwen_backend.py#run` assert, `serve/bf16_backend.py#_get` KeyError
-   KeyError); what was missing was a check that runs without hardware.
+   on a geometry mismatch (`serve/qwen_backend.py:50` assert, `serve/bf16_backend.py:42-44`
+   KeyError -- line numbers are STABLE there because those files are frozen
+   records per ADR-0001, unlike engine/ and xdna_npu/ where they drift);
+   what was missing was a check that runs without hardware.
