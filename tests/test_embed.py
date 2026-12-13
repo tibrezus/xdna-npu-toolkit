@@ -48,8 +48,8 @@ def test_probe_parses_stub_and_cleans_tmp(tmp_path):
     site = _fake_site(tmp_path)
     stub = tmp_path / "stub.sh"
     stub.write_text("#!/bin/sh\n"
-                    "echo '__AVPS__VitisAIExecutionProvider,CPUExecutionProvider'\n"
-                    "echo '__SESS__VitisAIExecutionProvider'\n")
+                    "echo '__AVPS__ VitisAIExecutionProvider,CPUExecutionProvider'\n"
+                    "echo '__SESS__ VitisAIExecutionProvider'\n")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
     before = set(os.listdir(tempfile.gettempdir()))
     with mock.patch.object(embed, "site_packages_of", return_value=site):

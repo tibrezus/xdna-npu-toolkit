@@ -59,6 +59,74 @@ AMD_PKGS = [
 ]
 
 
+# --- subprocess marker protocol (#95): ONE home -------------------------------
+#
+# The generated scripts (built here and in runner.py, then run via `python -c`)
+# report results by printing single-line markers on stdout/stderr; the parent
+# parses them (probe_ep below, runner._parse_embed_run). The script text is a
+# string template, so neither the type checker nor a text search can link the
+# two halves -- writer AND reader must be built from these constants. A
+# restated literal drifts silently: the parent then returns an empty embedding
+# with error="" (the #95 defect).
+#
+# The wire strings themselves are protocol: they appear in temp scripts that
+# already exist on disk and in recorded runs, so they are frozen here. A rename
+# is a wire-format change, not a refactor, and must change writer, reader and
+# tests/tests_embed stubs in one commit.
+MARKER_EMBEDDING = "__EMB__"    # runner._parse_embed_run -> embedding JSON list
+MARKER_ELAPSED_MS = "__MS__"    # runner._parse_embed_run -> wall-clock ms
+MARKER_ERROR = "__ERR__"        # both parsers -> script-side error line
+MARKER_TOKERR = "__TOKERR__"    # runner._parse_embed_run -> tokenizer error
+MARKER_IDS = "__IDS__"          # runner._parse_embed_run -> tokenizer keys (EmbedResult.io)
+MARKER_INPUTS = "__INPUTS__"    # runner._parse_embed_run -> model input names (EmbedResult.io)
+MARKER_OUTPUTS = "__OUTPUTS__"  # runner._parse_embed_run -> model output names (EmbedResult.io)
+MARKER_AVPS = "__AVPS__"        # probe_ep -> available providers
+MARKER_SESSION = "__SESS__"     # probe_ep -> session providers
+
+# What each parent-side parser consumes is NOT restated in a list here: the
+# parser's own code is the single home of its vocabulary, and
+# tests/test_marker_protocol.py derives it from the parser's AST (a
+# hand-maintained tuple drifted from the parsers within one review).
+
+
+def marker_payload(line: str, marker: str) -> str | None:
+    """The payload a line carries for ``marker``, or None if it is not one.
+
+    The wire form is ``<MARKER> <payload>`` (the writers' ``print(MARKER, x)``),
+    so matching REQUIRES the delimiter: a log line that merely starts with the
+    marker text (``__EMB__DEBUG ...``) is not the marker -- counting it as one
+    would let a prefix collision disarm the parent-side loud failure (#95,
+    review of #110). An empty-string return means the marker is present but
+    carries no payload: unusable, and every caller must diagnose that rather
+    than return it as a result.
+    """
+    stripped = line.strip()
+    if stripped.startswith(marker + " "):
+        return stripped[len(marker) + 1:].strip()
+    if stripped == marker:
+        return ""
+    return None
+
+# The EP-probe script fragment: the writer half of the probe channel. Kept at
+# module level so probe_ep stays readable and so the linkage test can reach the
+# writer without a device ('MODEL'/'CACHE' are replaced with real paths by the
+# caller before execution).
+_EP_PROBE_FRAGMENT = (
+    "import onnxruntime as ort, os\n"
+    "avps = ort.get_available_providers()\n"
+    f"print({MARKER_AVPS!r}, ','.join(avps))\n"
+    "so = ort.SessionOptions()\n"
+    "so.add_session_config_entry('dd_root', os.environ['DD_ROOT'])\n"
+    "ok=False; msg=''\n"
+    "try:\n"
+    "    s = ort.InferenceSession('TINY', so, providers=['VitisAIExecutionProvider'],\n"
+    "        provider_options=[{'config_file':'','cache_dir':'CACHE'}])\n"
+    f"    print({MARKER_SESSION!r}, ','.join(s.get_providers())); ok=True\n"
+    "except Exception as e:\n"
+    f"    msg = str(e); print({MARKER_ERROR!r}, msg[:600])\n"
+)
+
+
 @dataclass
 class EpProbe:
     vitisai_available: bool      # EP listed by onnxruntime.get_available_providers()
@@ -149,20 +217,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
 
     env = ep_env(python)
     tmp = tempfile.mkdtemp(prefix="xdna-probe-")
-    probe = (
-        "import onnxruntime as ort, os\n"
-        "avps = ort.get_available_providers()\n"
-        "print('__AVPS__', ','.join(avps))\n"
-        "so = ort.SessionOptions()\n"
-        "so.add_session_config_entry('dd_root', os.environ['DD_ROOT'])\n"
-        "ok=False; msg=''\n"
-        "try:\n"
-        "    s = ort.InferenceSession('TINY', so, providers=['VitisAIExecutionProvider'],\n"
-        "        provider_options=[{'config_file':'','cache_dir':'CACHE'}])\n"
-        "    print('__SESS__', ','.join(s.get_providers())); ok=True\n"
-        "except Exception as e:\n"
-        "    msg = str(e); print('__ERR__', msg[:600])\n"
-    )
+    probe = _EP_PROBE_FRAGMENT
     # build a tiny throwaway model in-process first
     setup = (
         "import numpy as np, onnx\n"
@@ -185,21 +240,31 @@ def probe_ep(python: str | None = None) -> EpProbe:
             msgs.append(f"EP probe timed out after 240 s (VitisAI EP hung under {python}?).")
             return EpProbe(False, False, [], False, msgs, False)
         out = proc.stdout + proc.stderr
-        msgs.append(out.strip()[-1200:])
         avps = []
         sess_providers: list[str] = []
         err = ""
         for line in out.splitlines():
-            if line.startswith("__AVPS__"):
-                avps = [p.strip() for p in line.split("__AVPS__", 1)[1].split(",") if p.strip()]
-            elif line.startswith("__SESS__"):
-                sess_providers = [p.strip() for p in line.split("__SESS__", 1)[1].split(",") if p.strip()]
-            elif line.startswith("__ERR__"):
-                err = line.split("__ERR__", 1)[1].strip()
+            payload = marker_payload(line, MARKER_AVPS)
+            if payload is not None:
+                avps = [p.strip() for p in payload.split(",") if p.strip()]
+                continue
+            payload = marker_payload(line, MARKER_SESSION)
+            if payload is not None:
+                sess_providers = [p.strip() for p in payload.split(",") if p.strip()]
+                continue
+            payload = marker_payload(line, MARKER_ERROR)
+            if payload is not None:
+                err = payload or f"{MARKER_ERROR} marker carried no message"
         vitisai = "VitisAIExecutionProvider" in avps
         initialized = "VitisAIExecutionProvider" in sess_providers
         deploy_only = "deployment only installation" in err.lower() or "deployment only" in out.lower()
         compile_supported = initialized and not deploy_only
+        if not (avps or sess_providers or err):
+            msgs.append(f"probe produced NO protocol markers (exit {proc.returncode}): "
+                        "the result is inconclusive -- the probe script died before "
+                        "reporting anything (possible writer/reader protocol mismatch). "
+                        "Raw output follows.")
+        msgs.append(out.strip()[-1200:])
         if err and not initialized:
             msgs.append(f"EP error: {err[:400]}")
         if deploy_only:

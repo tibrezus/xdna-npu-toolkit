@@ -34,13 +34,14 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/cli.py` | 406 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 205 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
+
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 268 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 157 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 142 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-| `xdna_npu/embed.py` | 227 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84) |
-| `xdna_npu/runner.py` | 349 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
-| `xdna_npu/cli.py` | 349 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/embed.py` | 292 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
+| `xdna_npu/runner.py` | 469 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
+| `xdna_npu/cli.py` | 353 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
 
 Untested entirely: `xdna_npu/{cli,enable,runner,export_model}.py`, all of `ioctl.py`
@@ -97,6 +98,23 @@ for one thing, that is recorded, not smoothed over.
   *non-affine* op. Qwen's norms are affine (measured: `layers.0.post_attention_layernorm.weight`
   spans −1.49…1.07), so a passing upstream verifier does not establish the kernel
   is Qwen's op.
+- **marker protocol** — how a generated script (`python -c`, assembled at
+  runtime) reports to its parent: single-line `<MARKER> <payload>` markers on
+  stdout/stderr. ONE home: the `MARKER_*` constants and the delimiter-required
+  `marker_payload` matcher (`xdna_npu/embed.py#marker_payload`); the generated
+  writers and both parent parsers (`runner._parse_embed_run`, `embed.probe_ep`)
+  are built from them, never restated. The linkage has no hand-maintained list:
+  `tests/test_marker_protocol.py#_markers_read_by` reads each parser's marker
+  vocabulary from the ``marker_payload`` calls in the parser's own AST and each
+  writer's emissions from the generated script's string constants, both
+  directions, so a restated literal on either side fails. Wire spellings are frozen (temp scripts already on
+  disk, recorded runs). The desync contract is loud by design: a clean exit
+  with no embedding marker is a writer/reader-mismatch error; a marker present
+  but with an unusable payload (empty, non-JSON, non-list, non-numeric) is a
+  diagnosed error, never a quiet dim-0 success — that rule TIGHTENED under the
+  #110 review, where the old seen-but-malformed-stays-quiet behaviour returned
+  `error=""` (the #95 defect through a second door); an inconclusive EP probe
+  (zero markers) says so in `EpProbe.messages`.
 
 ## Config vocabulary (one concept, two dialects)
 

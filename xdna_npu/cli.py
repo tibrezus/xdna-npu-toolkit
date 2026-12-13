@@ -242,6 +242,10 @@ def cmd_embed_run(args: argparse.Namespace) -> int:
         r = run_on_npu(text, cfg, python=args.python)
     if r.error:
         print(_c(f"  ✗ error: {r.error}", RED))
+        # Model-I/O diagnostics captured from the scripts' ids/inputs/outputs
+        # markers: the first thing a failed compiled-model run needs.
+        for key, names in r.io.items():
+            print(f"  {key}: {', '.join(names)}")
         return 1
     print(f"  device : {r.device}")
     print(f"  dim    : {r.dim}")
