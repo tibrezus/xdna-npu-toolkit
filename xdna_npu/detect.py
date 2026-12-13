@@ -27,6 +27,7 @@ from .ioctl import (
     AieInfo,
     FirmwareVersion,
     NpuIoctlError,
+    find_device_node,
     query_aie_metadata,
     query_firmware_version,
 )
@@ -144,11 +145,10 @@ def detect() -> NpuDevice:
     if pci.get("sysfs_path"):
         node = _find_device_node_for(pci["sysfs_path"])
     if not node:
-        # fall back to any accessible accel node
-        for cand in sorted(glob.glob("/dev/accel/accel*")):
-            if os.access(cand, os.R_OK | os.W_OK):
-                node = cand
-                break
+        # one home for the fallback (ioctl.find_device_node: sorted glob +
+        # os.access R|W). It used to be re-inlined here, so the two could drift
+        # on what "usable" means.
+        node = find_device_node()
 
     device_id = pci.get("device_id")
     codename = xdna_gen = aie_family = None

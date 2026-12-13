@@ -7,7 +7,7 @@ import stat
 
 
 from xdna_npu.detect import NpuDevice
-from xdna_npu import validate
+from xdna_npu import detect, validate
 
 GOOD_VERSION = ("XRT build version: 2.25.0\nPID: 1\n"
                 "  Version              : 2.25.0\n  Branch               : makepkg\n")
@@ -165,3 +165,24 @@ def test_missing_plugin_still_fails_with_install_hint(monkeypatch):
     plugin = [c for c in validate.validate_stack(_dev())
               if c.name == "XRT amdxdna plugin"][0]
     assert plugin.status.name == "FAIL" and "pacman" in plugin.hint
+
+
+def test_detect_fallback_delegates_to_ioctl_discovery(monkeypatch):
+    """"which accel node is usable" has one home (xdna_npu.ioctl.find_device_node:
+    sorted glob + os.access R|W). detect used to re-inline that loop, so the
+    two could drift on what "usable" means. Stubbing IT must drive detect."""
+    # detect imports it bound (from .ioctl import find_device_node), so the name
+    # that must be stubbed is detect's. That is exactly the claim here: detect
+    # calls the shared function instead of re-inlining a glob+access loop --
+    # had the loop still been local, this stub would be inert and the real
+    # device on the box would come back instead of accel7.
+    monkeypatch.setattr(detect, "find_device_node", lambda: "/dev/accel/accel7")
+    # the fake node does not exist, so the live ioctl queries must be stubbed too
+    # (detect catches only NpuIoctlError; os.open of a vanished node would raise
+    # FileNotFoundError -- a TOCTOU edge case tracked under #86, not here)
+    monkeypatch.setattr(detect, "query_aie_metadata", lambda n: None)
+    monkeypatch.setattr(detect, "query_firmware_version", lambda n: None)
+    # no PCI match -> the fallback path is the only way to get a node
+    monkeypatch.setattr(detect, "_find_accel_pci", lambda: None)
+    dev = detect.detect()
+    assert dev.device_node == "/dev/accel/accel7"

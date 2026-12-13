@@ -106,12 +106,34 @@ if _SERVE not in sys.path:
 
 # ─── device / env helpers ────────────────────────────────────────────────────
 
-NPU_DEVICE_NODE = "/dev/accel/accel0"
+# One home for "where is the NPU, and can we use it?": xdna_npu.ioctl, the same
+# package that reports AIE columns and firmware to `xdna-npu doctor`. engine used
+# to keep its own constant NPU_DEVICE_NODE = "/dev/accel/accel0" plus a duplicate
+# re-declaration in engine/cli.py (whose comment said "mirror backends for cmd_info"),
+# and a constant cannot answer either question: it claims availability for a node
+# that is absent, and for a node that exists but is not world-accessible it claims
+# availability and then fails deeper. find_device_node() globs /dev/accel/accel*
+# and checks os.access R|W, so both cases are answered correctly. No import cycle:
+# xdna_npu never imports engine, and xdna_npu.ioctl is stdlib-only (~13 ms measured).
+from xdna_npu import ioctl as _npu_ioctl
+
+
+def npu_device_node() -> str | None:
+    """The usable amdxdna device node, or None. Delegates to xdna_npu.ioctl.
+
+    Reached through the module attribute (not a bound import) so the upstream
+    function is the seam: stubbing xdna_npu.ioctl.find_device_node changes what
+    engine sees, which is what makes this delegation real instead of a copy.
+    """
+    return _npu_ioctl.find_device_node()
 
 
 def npu_available() -> bool:
-    """True iff the amdxdna device node exists (best-effort, no XRT import)."""
-    return os.path.exists(NPU_DEVICE_NODE)
+    """True iff an accessible amdxdna node exists (best-effort: no ioctl call,
+    no XRT import). Accessible means readable *and* writable -- the driver will
+    refuse an unreadable node, so a node that merely exists is not usable.
+    """
+    return _npu_ioctl.find_device_node() is not None
 
 
 def gpu_available() -> bool:
@@ -269,8 +291,8 @@ class NpuBackend:
     def __init__(self, spec: ModelSpec):
         if not npu_available():
             raise RuntimeError(
-                f"NPU device {NPU_DEVICE_NODE} not found. Run `xdna-npu doctor` "
-                f"and `xdna-npu enable` (needs root).")
+                "no accessible NPU device node (globs /dev/accel/accelN and checks "
+                "read+write). Run `xdna-npu doctor` and `xdna-npu enable` (needs root).")
         if spec.npu is None:
             raise RuntimeError(
                 f"model '{spec.alias}' has no compiled NPU kernels. The NPU is not "
