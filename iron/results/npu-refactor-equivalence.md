@@ -53,8 +53,12 @@ This is the *unexplored* boundary noted in
 registration capacity (that probe succeeded), and it is not "4 contexts". It
 looks like a driver-side resource exhaustion (err=-28 ENOSPC, likely pinned/
 locked memory for DMA buffers) once two backends' worth of xclbin-backed
-contexts are live in one process. Not caused by #83 — the same failure should
-reproduce on `origin/main`, and it is tracked there rather than fixed here.
+contexts are live in one process. **Not caused by #83 — measured on both trees, not predicted.** The identical
+probe (`NpuBackend` for `minilm`, then `qwen3-0.6b`, one process) ran against
+the refactor branch AND against `origin/main` (`17b5cf7`, pre-refactor) through
+a second worktree mounted at `/repo`. Both printed `ok minilm (1, 384)` and
+then the **same** `RuntimeError: DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed
+(err=-28): No space left on device`. The failure predates this change.
 Consequence for users: one NPU model family per process is the safe pattern
 today; `AutoBackend` calibration already builds and releases candidates one at
 a time for exactly this reason.
