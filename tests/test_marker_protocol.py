@@ -449,15 +449,6 @@ def test_wire_strings_unchanged():
 # ─── I/O marker payloads: the crash class (#95 round-3 findings) ───────────────
 
 
-def _proc(stdout: str, code: int = 0):
-    class _P:
-        stdout, stderr, returncode = "", "", 0
-
-    p = _P()
-    p.stdout, p.returncode = stdout, code
-    return p
-
-
 def test_ids_payload_must_be_a_json_object_not_any_iterable():
     """The writer emits `{key: token_ids}` (runner's `json.dumps({k: ...})`);
     the reader wants its KEYS. `list(json.loads(p))` accepted `[1, 2]`, so
@@ -538,34 +529,68 @@ def test_no_writer_hardcodes_a_marker_wire_string():
     """One home, in the direction the other linkage tests cannot see.
 
     `test_linkage_every_parsed_marker_is_emitted_by_its_writers` inspects the
-    RENDERED script text, so a writer that hardcodes `'__EMB__'` instead of
-    interpolating the constant still passes -- the wire bytes are there, the
-    single home is not. That is the regression #95 exists to prevent, so the
-    WRITER SOURCE is scanned too: a MARKER_* value appearing as a string literal
-    in a module that BUILDS a script means that builder forked the fact.
+    RENDERED script text, so a builder that hardcodes `'__EMB__'` instead of
+    interpolating `MARKER_EMBEDDING` still passes -- the wire bytes are there,
+    the single home is not. That is the regression #95 exists to prevent, so
+    the builder's own SOURCE is scanned.
 
-    Scope, stated rather than fudged: `embed.py` is the home, so its own
-    `MARKER_* = "__EMB__"` assignments are definitions, not forks, and are
-    excluded by AST (target name, not value). Every other string literal in
-    either module counts -- so a builder that inlines a wire string, in the
-    home module or anywhere else, fails.
+    Two ways this guard was itself wrong, both the defect class it guards:
+      * exact-value equality (`v in consts`) missed an inline hardcode, because
+        in a template the marker sits INSIDE a longer string (`"print('__EMB__')"`)
+        -- so every code string constant is now substring-matched;
+      * subtracting the home's own definition VALUES made the scan a NO-OP for
+        `embed.py` (its definitions ARE all the wire values). Exclusion is now
+        by AST NODE IDENTITY of the `MARKER_* = "..."` assignments, so only
+        those exact nodes are exempt, plus docstring nodes: prose that MENTIONS
+        a marker neither certifies nor convicts, and is discarded from the AST
+        first -- the same rule check_doc_citations.py applies when it refuses
+        to let prose resolve a citation.
     """
     wire = {getattr(embed, name) for name in dir(embed)
             if name.startswith("MARKER_") and isinstance(getattr(embed, name), str)}
+
+    def docstring_nodes(tree):
+        out = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                     ast.AsyncFunctionDef)):
+                continue
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                out.add(id(body[0].value))
+        return out
+
     offenders = {}
     for mod in (runner, embed):
         tree = ast.parse(inspect.getsource(mod))
-        # the home's own definitions: `MARKER_X = "..."`
-        defs = {n.value.value for n in tree.body
-                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
-                and isinstance(n.value.value, str)
-                and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-                and n.targets[0].id.startswith("MARKER_")}
-        consts = {n.value for n in ast.walk(tree)
-                  if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-        hit = {v for v in wire if v in consts} - defs
+        exempt = docstring_nodes(tree)
+        for n in tree.body:
+            if (isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                    and isinstance(n.value.value, str)
+                    and len(n.targets) == 1
+                    and isinstance(n.targets[0], ast.Name)
+                    and n.targets[0].id.startswith("MARKER_")):
+                exempt.add(id(n.value))
+        hit = []
+        for c in ast.walk(tree):
+            if (isinstance(c, ast.Constant) and isinstance(c.value, str)
+                    and id(c) not in exempt):
+                hit += [w for w in wire if w in c.value]
         if hit:
-            offenders[mod.__name__] = sorted(hit)
+            offenders[mod.__name__] = sorted(set(hit))
     assert not offenders, (
-        "a marker wire string is hardcoded outside the home's definitions, so "
-        f"that site no longer derives it from one home: {offenders}")
+        "a marker wire string appears in code (not a MARKER_* definition, not "
+        f"prose), so that site forked the one home: {offenders}")
+
+
+def test_non_finite_elapsed_ms_is_a_payload_problem():
+    """The embedding channel rejects NaN; the timing channel accepted `__MS__
+    nan`/`inf` because float() succeeds on them -- an inconsistent contract
+    across one protocol, and an elapsed time of NaN ends up formatted into
+    reports as if it were measured."""
+    for bad in ("nan", "inf", "-inf"):
+        r = runner._parse_embed_run(_proc(f"__EMB__ [0.1]\n__MS__ {bad}"),
+                                    text="t", device="npu")
+        assert "unusable __MS__ payload" in r.error, (bad, r.error)

@@ -379,6 +379,8 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
         if payload is not None:
             try:
                 ms = float(payload)
+                if not math.isfinite(ms):
+                    raise ValueError(f"not finite: {payload!r}")
                 ms_problem = ""
             except ValueError:
                 ms_problem = (f"unusable {MARKER_ELAPSED_MS} payload "
