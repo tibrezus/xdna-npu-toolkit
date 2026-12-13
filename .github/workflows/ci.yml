@@ -45,3 +45,11 @@ jobs:
       - run: pip install ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
       - run: pip install . pytest && python -m pytest -q tests && xdna-npu --help > /dev/null
       - run: xdna-embed --help > /dev/null
+      # Coverage ratchet (issue #104): baseline TOTAL 65 % measured 2026-12-13
+      # with exactly the dependency set installed above, and cli.py -- the
+      # shipped `xdna-npu` command layer -- at 0 %. This step only instruments
+      # the same suite; the pytest step above stays the single home for "the
+      # suite passes", so do not fold assertions about pass/fail here.
+      # The floor only moves UP: future PRs may raise --cov-fail-under once
+      # coverage grows, never lower it.
+      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-fail-under=65 tests
