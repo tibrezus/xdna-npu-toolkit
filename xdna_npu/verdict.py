@@ -19,6 +19,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .detect import NpuDevice
+from .ioctl import PROBE_TIMEOUT
 
 MIN_COLS_FOR_LLM = 8
 
@@ -36,8 +37,8 @@ def _igpu() -> tuple[str | None, str | None]:
     name = None
     try:
         out = subprocess.run(
-            ["lspci", "-nn"], capture_output=True, text=True, check=False
-        ).stdout
+            ["lspci", "-nn"], capture_output=True, text=True, check=False,
+            timeout=PROBE_TIMEOUT).stdout
         for line in out.splitlines():
             if "VGA compatible controller" in line and "AMD" in line:
                 # 'c8:00.0 VGA compatible controller [0300]: <NAME> [1002:15bf] (rev c2)'
@@ -52,18 +53,26 @@ def _igpu() -> tuple[str | None, str | None]:
     # gfx1103, while a name table would say gfx1100 -- and a hint that exports
     # PYTORCH_ROCM_ARCH=gfx1100 then fails to compile anything on it.
     gfx = None
+    rocm_silent = False   # rocminfo ran but did not answer within the bound
     try:
         for cand in ("rocminfo", "/opt/rocm/bin/rocminfo"):
             out = subprocess.run(
                 [cand], capture_output=True, text=True, check=False,
-                timeout=15).stdout
+                timeout=PROBE_TIMEOUT).stdout
             archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
             if archs:
                 gfx = archs[0]
                 break
+    except subprocess.TimeoutExpired:
+        # The diagnosable outcome (#99): a hung rocminfo (GPU reset, driver
+        # wedge) is NOT evidence about the ISA. Distinguish it from "rocminfo
+        # absent", which may fall through to the marketing-name guess -- a
+        # silent ROCm must not yield a guessed arch whose override then fails
+        # to compile. assess() says "arch not read from rocminfo" instead.
+        rocm_silent = True
     except Exception:
         pass
-    if gfx is None and name and any(
+    if gfx is None and not rocm_silent and name and any(
             k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):
         gfx = "gfx1100"        # last-resort guess, clearly second-best
     return name, gfx

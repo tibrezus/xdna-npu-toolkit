@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -20,6 +21,14 @@ from . import __version__
 from .models import REGISTRY, resolve
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
                         AutoBackend, compile_requested, NPU_BATCH, npu_device_node)
+
+# Bound for the re-exec'd bench worker (`_bench_one_subprocess`). The child
+# loads torch + backend and runs the size sweep -- the same workload class as
+# runner.py's model runs, which are bounded at 300 s (xdna_npu/runner.py:203),
+# so the subprocess gets the same number (one fact, borrowed, not re-derived).
+# Without it a wedged backend hangs `xdna-embed bench -b all` forever with no
+# row and no diagnosis (#99).
+BENCH_SUBPROCESS_TIMEOUT = 300
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -171,7 +180,8 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
     carries compiled-kernel and device state that would contaminate the next
     combo's measurement. Each combo gets its own process.
     """
-    import subprocess
+    # subprocess is imported at module scope so the launch is stubbable in
+    # tests (same reasoning as ioctl.find_device_node's module-scope glob).
     py = sys.executable
     cmd = [py, "-m", "engine.cli", "bench",
            "-m", model, "-b", backend, "--sizes", sizes_csv, "--internal"]
@@ -182,8 +192,16 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
         # arg), plus the env var so any nested child agrees by construction.
         cmd.append("--compile")
         env["XDNA_TORCH_COMPILE"] = "1"
-    out = subprocess.run(cmd, env=env, capture_output=True, text=True,
-                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        out = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             timeout=BENCH_SUBPROCESS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # Same shape as the unavailable rows below: a hung backend must cost a
+        # diagnosable table row, not a hang or a traceback (#99).
+        return [f"{backend:<10} {'-':>6} {'-':>9} {'-':>9}  "
+                f"unavailable (no answer in {BENCH_SUBPROCESS_TIMEOUT}s -- "
+                "hung backend?)"]
     rows = [ln for ln in out.stdout.splitlines()
             if ln.strip() and not ln.startswith(("backend", "---"))]
     if not rows and out.returncode != 0:

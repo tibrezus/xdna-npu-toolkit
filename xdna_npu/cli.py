@@ -18,13 +18,12 @@ import sys
 
 from . import __version__
 from .detect import detect
-from .embed import AMD_INDEX, probe_ep
+from .embed import AMD_INDEX, INSTALL_TIMEOUT, probe_ep
 from .export_model import export_to_onnx
 from .runner import EmbedConfig, run_on_cpu, run_on_npu, status as runner_status
 from .enable import enable
 from .validate import validate_stack
 from .verdict import assess
-
 
 # --- formatting helpers --------------------------------------------------------
 
@@ -171,7 +170,19 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
         else [py, "-m", "pip", "install", "--extra-index-url",
               AMD_INDEX]
     print(f"  Installing: {', '.join(['numpy<2'] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS)}")
-    rc = subprocess.call(pip + ["numpy<2"] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS)
+    # subprocess.run, not .call: on timeout run KILLS the child; call would
+    # return and leave the wedged pip running in the background. The bound is
+    # generous (the install is legitimately minutes -- it fetches the VitisAI
+    # wheels; export_model.py uses the same 600 s for its subprocess), because
+    # the alternative to a bound is an `embed-setup` that can hang forever (#99).
+    try:
+        rc = subprocess.run(
+            pip + ["numpy<2"] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS,
+            timeout=INSTALL_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        print(_c(f"  ✗ install failed: pip did not finish within {INSTALL_TIMEOUT}s "
+                 "(hung resolver or pypi.amd.com? re-run xdna-npu embed-setup)", RED))
+        return 124   # coreutils timeout convention
     if rc != 0:
         print(_c("  ✗ install failed", RED))
         return rc

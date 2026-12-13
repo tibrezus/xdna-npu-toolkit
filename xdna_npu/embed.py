@@ -41,6 +41,13 @@ from dataclasses import dataclass
 # Python that the AMD cp312 wheels require.
 REQUIRED_PY = "3.12"
 AMD_INDEX = "https://pypi.amd.com/ryzenai_llm/1.7.1/linux/simple/"
+# Bound for the `embed-setup` install subprocess (cli.cmd_embed_setup, which
+# imports this like it imports AMD_INDEX -- one home for install facts, #94).
+# The install is legitimately long (resolves + fetches the VitisAI wheel set;
+# measured minutes on this machine), so the bound is generous, not short -- the
+# point is that a hung resolver/mirror must end as "install failed: pip did not
+# finish within 600 s" instead of an `embed-setup` that hangs forever (#99).
+INSTALL_TIMEOUT = 600
 AMD_PKGS = [
     "onnxruntime-vitisai",        # the VitisAI EP build of onnxruntime
     "voe",                        # Vitis Overlay Engine: compiler + 4x4 kernels

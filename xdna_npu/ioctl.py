@@ -60,6 +60,17 @@ def _IOC(direction: int, type_: int, nr: int, size: int) -> int:
 DEV_ACCEL_BASE = "/dev/accel"
 DEV_ACCEL_GLOB = f"{DEV_ACCEL_BASE}/accel*"
 
+# Bound for short external-tool probes (`pacman -Q`, `lspci`, `rocminfo`,
+# `xrt-smi examine`): each answers in ~1 s on this machine when healthy, and a
+# hang always means a specific wedge -- locked package DB, GPU reset, or the
+# amdxdna driver stuck in a contended hw context. No diagnostic command may
+# hang its caller (#99), so every probe carries this bound. ONE home (#94
+# convention, like DEV_ACCEL_BASE): validate.py (pacman) and verdict.py
+# (lspci + rocminfo -- verdict used to carry the 15 inline) probe different
+# tools but must not drift on "how long is too long". 15 s ~= 15x the observed
+# healthy worst case.
+PROBE_TIMEOUT = 15
+
 # DRM_IOCTL_BASE = 'd'; DRM_COMMAND_BASE = 0x40; DRM_AMDXDNA_GET_INFO = 7.
 # struct amdxdna_drm_get_info is 16 bytes (u32 + u32 + u64).
 DRM_IOCTL_AMDXDNA_GET_INFO = _IOC(_IOC_READ | _IOC_WRITE, ord("d"), 0x40 + 7, 16)

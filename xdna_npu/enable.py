@@ -20,6 +20,8 @@ import shutil
 import subprocess
 import sys
 
+from .ioctl import PROBE_TIMEOUT
+
 # Where the fixes land. Named (they were literals inside function bodies) so
 # tests can redirect the writes away from a real system and no test ever needs
 # root or writes outside tmp_path (#86).
@@ -27,9 +29,30 @@ LIMITS_DIR = "/etc/security/limits.d"
 LIMITS_DROPIN = f"{LIMITS_DIR}/99-amd-npu.conf"
 PAM_SUDO = "/etc/pam.d/sudo"
 
+# xrt-smi configure writes the power-mode state. Like `examine` it answers in
+# ~1-3 s on this machine (7840HS, amdxdna 7.x); 30 s is ~10x headroom. It is
+# NOT PROBE_TIMEOUT on purpose: configure writes driver state (SET_STATE class),
+# so its failure mode is its own fact -- a wedged SET_STATE should be reported
+# as "configure hung", not conflated with a silent probe. A longer bound only
+# delays that diagnosis, it does not make a hung driver recover (#99).
+XRT_SMI_CONFIGURE_TIMEOUT = 30
+
 # xrt-smi examine prints the device BDF, e.g. [0000:c8:00.1]; configure needs
 # it to target the NPU rather than whatever device xrt-smi would pick.
 _BDF_RE = re.compile(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])]")
+
+
+def _parse_bdf(text: str) -> str | None:
+    """Pull the device BDF out of `xrt-smi examine` output, or None.
+
+    The one home for the BDF shape: set_power_mode used to re-import `re` and
+    re-inline this same pattern inside the function -- a second home for one
+    fact that could drift from this one (#94 convention).
+    """
+    m = _BDF_RE.search(text)
+    return m.group(1) if m else None
+
+
 LIMITS_CONTENT = """# Allow accelerator (AMD Ryzen AI NPU / XRT) runtimes to pin DMA buffers.
 # xrt/amdxdna mmap BOs at a high offset; the default 8MiB memlock -> EAGAIN.
 # Installed by xdna-npu-toolkit.
@@ -75,25 +98,30 @@ def set_power_mode(mode: str = "performance") -> str:
     if not xrt_smi:
         raise RuntimeError("xrt-smi not found; install the `xrt` package")
     _ensure_root(f"setting NPU power mode to {mode}")
-    # Find the device BDF.
-    r = subprocess.run([xrt_smi, "examine"], capture_output=True, text=True)
-    import re
-
-    m = re.search(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])\]", r.stdout)
-    bdf = m.group(1) if m else None
+    # Find the device BDF (one home: _parse_bdf/_BDF_RE above).
+    try:
+        r = subprocess.run([xrt_smi, "examine"], capture_output=True, text=True,
+                           timeout=PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"xrt-smi examine did not answer within {PROBE_TIMEOUT}s -- the "
+            "amdxdna driver is not responding (wedged hw context? check "
+            "`dmesg | grep amdxdna`)") from exc
+    bdf = _parse_bdf(r.stdout)
     cmd = [xrt_smi, "configure", "--pmode", mode]
     if bdf:
         cmd += ["-d", bdf]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=XRT_SMI_CONFIGURE_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"xrt-smi configure did not answer within {XRT_SMI_CONFIGURE_TIMEOUT}s "
+            "-- SET_STATE is wedged (device busy? `dmesg | grep amdxdna`, or "
+            "reboot)") from exc
     if res.returncode != 0:
         raise RuntimeError(f"xrt-smi configure failed: {res.stderr.strip() or res.stdout.strip()}")
     return mode
-
-
-def _parse_bdf(text: str) -> str | None:
-    """Pull the device BDF out of `xrt-smi examine` output, or None."""
-    m = _BDF_RE.search(text)
-    return m.group(1) if m else None
 
 
 def enable() -> dict:

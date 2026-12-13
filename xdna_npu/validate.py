@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .detect import NpuDevice
+from .ioctl import PROBE_TIMEOUT
 
 PASS, FAIL, WARN, INFO = "PASS", "FAIL", "WARN", "INFO"
 
@@ -45,11 +46,21 @@ def _memlock_limit() -> int:
         return -2
 
 
-def _pacman_installed(pkg: str) -> bool:
+def _pacman_installed(pkg: str) -> bool | None:
+    """Is `pkg` installed, per `pacman -Q`? None = could not conclude.
+
+    `pacman -Q` normally answers in well under a second, but it blocks on a
+    locked/slow package DB. The None is the diagnosable outcome (#99): a hung
+    query must NOT read as False -- "pacman timed out" and "xrt not installed"
+    are different facts, and only the second may produce a FAIL.
+    """
     if shutil.which("pacman"):
-        return subprocess.run(
-            ["pacman", "-Q", pkg], capture_output=True, text=True
-        ).returncode == 0
+        try:
+            return subprocess.run(
+                ["pacman", "-Q", pkg], capture_output=True, text=True,
+                timeout=PROBE_TIMEOUT).returncode == 0
+        except subprocess.TimeoutExpired:
+            return None
     return False
 
 
@@ -192,8 +203,19 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
                             "Install the `linux-firmware` package (provides amdnpu/*)."))
 
     # 4. XRT userspace runtime
-    has_xrt = _pacman_installed("xrt") or bool(shutil.which("xrt-smi"))
-    if has_xrt:
+    # pkg is True/False/None (None = the pacman probe timed out, #99): a
+    # timeout with xrt-smi also absent is "could not conclude" (WARN), never
+    # the FAIL that a false "not installed" would be.
+    pkg = _pacman_installed("xrt")
+    has_xrt_cli = bool(shutil.which("xrt-smi"))
+    if pkg is None and not has_xrt_cli:
+        checks.append(Check("XRT userspace runtime", Status.WARN,
+                            f"pacman -Q xrt did not answer within {PROBE_TIMEOUT}s "
+                            "(package DB locked?) and xrt-smi is not on PATH",
+                            "Could not confirm the xrt package. If `xrt-smi --version` "
+                            "works, ignore this; otherwise re-run once the package "
+                            "manager is idle."))
+    elif pkg or has_xrt_cli:
         checks.append(Check("XRT userspace runtime", Status.PASS,
                             "xrt / xrt-smi present"))
     else:
