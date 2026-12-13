@@ -1,37 +1,109 @@
 """The suite's own safety harness (#102).
 
-These tests do not exercise enable.py's behaviour -- tests/test_runner_enable.py
-owns that. They pin the guarantee that makes the suite safe to run at all: the
-exec-guard in tests/conftest.py applies to EVERY test module, not only the file
-that used to declare it. A guard that lives in one file is invisible to the next
-file that needs it, and the symptom of its absence is a hung CI job, not a
-failing test.
+`enable.py` re-execs under sudo -- the single `os.execvp` call in `_ensure_root`.
+Before #102 the guard against that was a module-local autouse fixture inside
+`test_runner_enable.py`, so it protected only that file: a test in any OTHER
+module that reached the root gate on a root runner called the real execvp,
+replacing the pytest process with `sudo -E python -m xdna_npu enable`, which
+writes to /etc and then blocks on a password prompt. The symptom is a hung
+CI job, never a failing test.
+
+Two rules this file had to learn the hard way:
+
+* **Never call an exec* form in-process to test the guard.** Doing so IS the
+  hazard: with the guard absent, the call replaces the pytest process, the run
+  prints `collected N items`, reports no outcomes, and exits 0. A test
+  cannot detect its own replacement, so the cross-module guarantee is checked
+  in a CHILD process.
+* A sentinel grep cannot prove replacement: pytest echoes the probe's SOURCE
+  into any traceback AND the guard interpolates the exec args into its own
+  message, so a sentinel string appears on both sides. rc and the guard's
+  message are what discriminate.
 """
 
 import os
+import pathlib
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
 from xdna_npu import enable
 
+_PROBE = textwrap.dedent(
+    """
+    import os
 
-def test_exec_guard_covers_every_module(monkeypatch):
-    """A test in a DIFFERENT file reaching enable()'s root gate must be stopped
-    by conftest's autouse fixture. If the guard were module-local (the state
-    before #102), this test would call the real os.execvp: on a root runner it
-    replaces the pytest process and writes /etc/security/limits.d; otherwise
-    it blocks on a sudo password prompt until CI times out."""
+
+    def test_probe_reaches_execvp():
+        # Stands in for "a test that reached the root gate without knowing
+        # about the exec hazard" -- precisely the case a module-local guard
+        # cannot cover. /bin/echo stands in for `sudo`: harmless, same effect.
+        os.execvp("/bin/echo", ["echo", "SENTINEL-CHILD-REPLACED"])
+    """
+)
+
+
+def test_exec_guard_applies_to_every_test_module():
+    """A test module ANYWHERE under tests/ that exec's must fail loudly.
+
+    The probe has to live under tests/ for conftest.py to apply to it; it is
+    named so the outer suite never collects it, and is deleted in a finally.
+    Without the guard the child is replaced by /bin/echo: it prints the sentinel
+    and exits 0 -- which is exactly how a hung CI job hides.
+    """
+    target = pathlib.Path(__file__).with_name("_probe_exec_guard_tmp.py")
+    target.write_text(_PROBE)
+    try:
+        child = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             str(target)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        target.unlink()
+
+    out = child.stdout + child.stderr
+    assert child.returncode != 0, (
+        "child exited 0 -- it was replaced by /bin/echo, so no exec guard "
+        f"applied to it:\n{out}"
+    )
+    assert "re-exec" in out, out
+    # Two assertions are sufficient and both discriminate: with no guard the
+    # child is REPLACED, so it reports rc=0 and no "re-exec" line at all.
+    # (A sentinel grep cannot work: the guard's own message interpolates the
+    # exec args, so any sentinel string appears on BOTH sides.)
+
+
+def test_exec_guard_covers_every_exec_form():
+    """os.execv / os.execve / fexecv* replace the process just like execvp, so
+    a guard patching only execvp would not survive a change of exec form in
+    production. Checked on the PATCHED ATTRIBUTES rather than by calling them
+    -- calling them here would make this test the hazard it is guarding.
+    """
+    guard = os.execvp
+    assert getattr(guard, "__name__", "") != "execvp", (
+        "os.execvp is unpatched -- conftest's autouse guard is not running"
+    )
+    unguarded = [n for n in ("execv", "execve", "fexecv", "fexecve")
+                 if getattr(os, n, guard) is not guard]
+    assert not unguarded, f"exec forms the guard does not cover: {unguarded}"
+
+
+def test_reaching_the_root_gate_from_another_module_is_loud(monkeypatch):
+    """The realistic path: a test in THIS file drives enable()'s root gate.
+    The AssertionError from conftest's guard IS the pass condition -- it proves
+    the gate fired and that the suite-wide guard caught it.
+
+    xrt-smi is stubbed present on purpose: set_power_mode checks for the binary
+    BEFORE the gate, so on a host without it the test would end at a RuntimeError
+    and never exercise the gate (it passed locally only because the dev machine
+    has xrt-smi installed -- recorded in #86, kept here).
+    """
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
     with pytest.raises(AssertionError, match="re-exec"):
         enable.install_memlock_limits()
-
-
-def test_guard_covers_execv_not_just_execvp(monkeypatch):
-    """The guard must survive a future move away from execvp: production code
-    that re-execs via os.execv or os.execve has the same effect (it replaces the
-    process), so it must fail the suite too rather than exec for real."""
-    monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    for fn in ("execv", "execve"):
-        with pytest.raises(AssertionError, match="re-exec"):
-            getattr(os, fn)("/bin/true", [])
