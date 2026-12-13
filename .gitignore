@@ -10,3 +10,6 @@ venv/
 # VitisAI EP debug artifacts
 original-*-signature.txt
 *.onnx
+.coverage
+.coverage.*
+htmlcov/
