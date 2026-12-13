@@ -31,9 +31,10 @@ def fake_run(rocm=ROCMINFO, lspci=LSPCI):
 
 def test_arch_comes_from_rocminfo_not_from_the_model_name(monkeypatch):
     monkeypatch.setattr(verdict.subprocess, "run", fake_run())
-    name, gfx = verdict._igpu()
+    name, gfx, hung = verdict._igpu()
     assert gfx == "gfx1103"
     assert "Phoenix1" in name
+    assert hung == set()   # both probes answered: nothing to diagnose
 
 
 def test_name_guess_is_only_a_last_resort(monkeypatch):
@@ -47,8 +48,8 @@ def test_name_guess_is_only_a_last_resort(monkeypatch):
     assert verdict._igpu()[1] == "gfx1100"          # documented fallback
     monkeypatch.setattr(verdict.subprocess, "run",
                         lambda cmd, **kw: _Done("") if "lspci" in cmd[0] else (_ for _ in ()).throw(FileNotFoundError()))
-    name, gfx = verdict._igpu()
-    assert name is None and gfx is None             # no evidence -> no arch
+    name, gfx, hung = verdict._igpu()
+    assert name is None and gfx is None and hung == set()   # no evidence -> no arch
 
 
 def test_recommendation_does_not_hardcode_an_arch(monkeypatch):

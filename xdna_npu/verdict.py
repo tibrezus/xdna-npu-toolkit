@@ -19,6 +19,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .detect import NpuDevice
+from .timeouts import PROBE_TIMEOUT
 
 MIN_COLS_FOR_LLM = 8
 
@@ -31,13 +32,19 @@ class Verdict:
     recommendation: str
 
 
-def _igpu() -> tuple[str | None, str | None]:
-    """Detect the AMD integrated GPU (model, gfx arch string) for the fallback path."""
+def _igpu() -> tuple[str | None, str | None, set[str]]:
+    """Detect the AMD integrated GPU (model, gfx arch string) for the fallback path.
+
+    Returns (name, gfx, hung). `hung` names the probes that TIMED OUT -- a
+    different fact from "tool absent": a hang is not evidence about the
+    hardware, so assess() must say the tool and the bound instead of the old
+    silent `except Exception: pass` (#99)."""
+    hung: set[str] = set()
     name = None
     try:
         out = subprocess.run(
-            ["lspci", "-nn"], capture_output=True, text=True, check=False
-        ).stdout
+            ["lspci", "-nn"], capture_output=True, text=True, check=False,
+            timeout=PROBE_TIMEOUT).stdout
         for line in out.splitlines():
             if "VGA compatible controller" in line and "AMD" in line:
                 # 'c8:00.0 VGA compatible controller [0300]: <NAME> [1002:15bf] (rev c2)'
@@ -45,6 +52,8 @@ def _igpu() -> tuple[str | None, str | None]:
                 desc = re.sub(r"\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", "", desc)  # drop ids
                 desc = re.sub(r"\(rev[^)]*\)", "", desc).strip(" []")
                 name = desc or None
+    except subprocess.TimeoutExpired:
+        hung.add("lspci")
     except Exception:
         pass
     # gfx arch: ask ROCm, which compiles for the REAL ISA. A marketing-name
@@ -56,17 +65,24 @@ def _igpu() -> tuple[str | None, str | None]:
         for cand in ("rocminfo", "/opt/rocm/bin/rocminfo"):
             out = subprocess.run(
                 [cand], capture_output=True, text=True, check=False,
-                timeout=15).stdout
+                timeout=PROBE_TIMEOUT).stdout
             archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
             if archs:
                 gfx = archs[0]
                 break
+    except subprocess.TimeoutExpired:
+        # The diagnosable outcome: a hung rocminfo (GPU reset, driver wedge) is
+        # NOT evidence about the ISA. Distinguish it from "rocminfo absent",
+        # which may fall through to the marketing-name guess -- a silent ROCm
+        # must not yield a guessed arch whose override then fails to compile.
+        # assess() names the tool and the bound.
+        hung.add("rocminfo")
     except Exception:
         pass
-    if gfx is None and name and any(
+    if gfx is None and "rocminfo" not in hung and name and any(
             k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):
         gfx = "gfx1100"        # last-resort guess, clearly second-best
-    return name, gfx
+    return name, gfx, hung
 
 
 def assess(dev: NpuDevice) -> Verdict:
@@ -91,7 +107,7 @@ def assess(dev: NpuDevice) -> Verdict:
             recommendation="Install `flm` / Lemonade and run e.g. `flm run llama3.2:1b`.",
         )
 
-    igpu, gfx = _igpu()
+    igpu, gfx, hung = _igpu()
     igpu_line = ""
     # The export lines must match the DETECTED arch: an override aimed at a
     # different tile (gfx1100 on a gfx1103 box) makes the compile fail outright.
@@ -102,6 +118,11 @@ def assess(dev: NpuDevice) -> Verdict:
         arch_note = (f"ROCm already lists ISA {gfx} on this host, so set NO "
                      "HSA_OVERRIDE_GFX_VERSION / PYTORCH_ROCM_ARCH: an override "
                      "aimed at another tile breaks the compile.")
+    elif "rocminfo" in hung:
+        arch_note = (f"rocminfo did not answer within {PROBE_TIMEOUT}s (wedged GPU "
+                     "or ROCm runtime? `dmesg | grep amdgpu`): no arch was "
+                     "established -- leave the ROCm defaults alone rather than "
+                     "guessing one.")
     else:
         arch_note = ("arch not read from rocminfo: leave the ROCm defaults alone "
                      "rather than guessing an arch.")
@@ -113,7 +134,13 @@ def assess(dev: NpuDevice) -> Verdict:
         "The NPU stays usable for classic ONNX vision/NLP once a redistributable "
         "Phoenix overlay exists; it is not usable for FastFlowLM-style LLMs today."
     )
-    if igpu:
+    if "lspci" in hung:
+        # The old code swallowed this with `except Exception: pass`: the user
+        # saw no iGPU line and no explanation. Name the tool + bound, like the
+        # other probe diagnoses (#99).
+        igpu_line = (f"lspci did not answer within {PROBE_TIMEOUT}s -- the iGPU "
+                     "fallback hardware could not be identified. ")
+    elif igpu:
         igpu_line = f"Detected iGPU: {igpu}" + (f" ({gfx})" if gfx else "") + ". "
     return Verdict(
         can_run_llm=False,

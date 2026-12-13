@@ -53,6 +53,16 @@ from .embed import (
     ep_env,
     site_packages_of,
 )
+from .timeouts import MODEL_RUN_TIMEOUT
+
+# The interpreter capability probe `python -c "import transformers, onnxruntime"`.
+# Not in timeouts.py: one consumer only. A heavyweight import is legitimately
+# seconds-slow (warm `import torch` measured 0.8 s here, cold with transformers
+# several seconds more), an order of magnitude above the ~1-3 s inventory probes,
+# so PROBE_TIMEOUT's headroom rationale does not transfer. 10 s bounds a broken
+# or hung interpreter without failing a cold healthy one (pinned by
+# test_runner_enable.py).
+IMPORT_PROBE_TIMEOUT = 10
 
 VAIP_CONFIG_DEVICE_PHX = {
     "passes": [
@@ -145,7 +155,7 @@ def cpu_python_with_transformers() -> str:
         seen.add(py)
         try:
             r = subprocess.run([py, "-c", "import transformers, onnxruntime"],
-                               capture_output=True, timeout=10)
+                               capture_output=True, timeout=IMPORT_PROBE_TIMEOUT)
             if r.returncode == 0:
                 return py
         except Exception:
@@ -201,7 +211,7 @@ print("__OUTPUTS__", ",".join(o.name for o in s.get_outputs()))
     tokenizer_script = _tokenizer_run_script(cfg)
     full = tokenizer_script + "\n" + script + "\n" + _embed_call_script()
     proc = subprocess.run([python, "-c", full, text], capture_output=True,
-                          text=True, env=env, timeout=300)
+                          text=True, env=env, timeout=MODEL_RUN_TIMEOUT)
     return _parse_embed_run(proc, text, device="NPU")
 
 
@@ -223,7 +233,7 @@ def run_on_cpu(text: str, model_onnx: str, *, tokenizer_dir: str | None = None,
                            error=f"ONNX model not found: {model_onnx}")
     script = _cpu_embed_script(model_onnx, tokenizer_dir)
     proc = subprocess.run([python, "-c", script, text], capture_output=True,
-                          text=True, timeout=300)
+                          text=True, timeout=MODEL_RUN_TIMEOUT)
     return _parse_embed_run(proc, text, device="CPU")
 
 
