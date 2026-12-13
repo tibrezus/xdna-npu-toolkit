@@ -1083,3 +1083,21 @@ def test_frozen_modules_resolve_through_the_seam():
         assert spec is not None, f"{name} not resolvable through the seam"
         assert spec.origin.startswith(_frozen_seam.FROZEN_SERVE_DIR), (
             name, spec.origin)
+
+
+def test_backends_imports_the_seam_it_relies_on():
+    """backends.py holds the frozen imports (bf16_backend, forward_bf16, ...),
+    so IT must pull in the seam. Without that import the adapters raise
+    ModuleNotFoundError only where the device stack exists, i.e. never in CI,
+    so the pairing must be asserted rather than assumed.
+
+    Mutation probe for this test: deleting the seam import from backends.py
+    fails it (and nothing else -- the seam tests import the seam module
+    themselves, which is exactly why this guard was added).
+    """
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "engine" /
+           "backends.py").read_text()
+    assert "_frozen_seam" in src, "backends.py lost its seam import"
+    for name in ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward"):
+        assert f"from {name} import" in src, f"expected frozen import of {name}"
