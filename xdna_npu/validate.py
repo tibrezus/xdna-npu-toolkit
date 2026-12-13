@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .detect import NpuDevice
-from .ioctl import PROBE_TIMEOUT
+from .timeouts import PROBE_TIMEOUT
 
 PASS, FAIL, WARN, INFO = "PASS", "FAIL", "WARN", "INFO"
 
@@ -76,8 +76,14 @@ def _xrt_plugin_present() -> bool:
 
 
 def _xrt_plugin_loadable(xrt_smi: str | None = None,
-                         timeout: int = 30) -> tuple[bool, str, str]:
+                         timeout: int = PROBE_TIMEOUT) -> tuple[bool, str, str]:
     """Does the installed XRT runtime actually accept the amdxdna plugin?
+
+    The probe (`xrt-smi --version`, or `ldd -r` on the plugin when the CLI is
+    absent) is a read-only inventory probe like pacman/lspci/rocminfo, so its
+    default bound is the shared PROBE_TIMEOUT -- the previous inline 30 was a
+    second home for the same fact (#99). `timeout` stays a parameter because
+    the hang test passes a smaller one explicitly.
 
     Existence is not loadability (see #42): the amdxdna plugin is a separate
     package from the XRT core, and after an `xrt` upgrade the two can carry
@@ -212,9 +218,10 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
         checks.append(Check("XRT userspace runtime", Status.WARN,
                             f"pacman -Q xrt did not answer within {PROBE_TIMEOUT}s "
                             "(package DB locked?) and xrt-smi is not on PATH",
-                            "Could not confirm the xrt package. If `xrt-smi --version` "
-                            "works, ignore this; otherwise re-run once the package "
-                            "manager is idle."))
+                            "The probe could not conclude -- a hung package DB is not "
+                            "evidence that xrt is absent, so this is a WARN, not a "
+                            "FAIL. Re-run `xdna-npu validate` once the package "
+                            "manager is idle, or check `pacman -Q xrt` by hand."))
     elif pkg or has_xrt_cli:
         checks.append(Check("XRT userspace runtime", Status.PASS,
                             "xrt / xrt-smi present"))

@@ -20,7 +20,7 @@ import shutil
 import subprocess
 import sys
 
-from .ioctl import PROBE_TIMEOUT
+from .timeouts import PROBE_TIMEOUT
 
 # Where the fixes land. Named (they were literals inside function bodies) so
 # tests can redirect the writes away from a real system and no test ever needs

@@ -30,25 +30,29 @@ import pytest
 from engine import cli as engine_cli
 from xdna_npu import cli as npu_cli, embed, enable, validate, verdict
 from xdna_npu.detect import NpuDevice
-from xdna_npu.ioctl import PROBE_TIMEOUT
+from xdna_npu.timeouts import MODEL_RUN_TIMEOUT, PROBE_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
 def _never_exec_and_no_raw_subprocess(monkeypatch):
     """Mirror test_runner_enable's exec guard (enable re-execs under sudo, and
     os.execvp replaces the pytest process), and forbid every subprocess API
-    except ``run``: a regression from run to ``call`` must fail loudly here --
-    call does NOT kill the child on timeout, which is the exact hang this
-    issue fixes. (Tests below patch ``run`` per module; a forgotten patch
-    would otherwise execute a real tool.)"""
+    except ``run``. NOT because ``call`` leaks children -- measured, CPython's
+    ``call`` is ``with Popen(...) as p: p.wait(timeout)`` plus ``p.kill()``, so
+    it kills and reaps on timeout exactly like ``run`` -- but because
+    production keeps ONE launch API and the stubs below patch only ``run``:
+    a launch through any other API would execute a real tool on this machine
+    instead of hitting the stub."""
     def boom_exec(*args):
         raise AssertionError(f"enable.py attempted a re-exec: {args}")
 
     def make_boom(name):
         def boom(*args, **kwargs):
             raise AssertionError(
-                f"subprocess.{name} must not be used; only subprocess.run "
-                "kills the child on timeout (#99)")
+                f"subprocess.{name} must not be used: production launches "
+                "through subprocess.run, the one API these stubs intercept "
+                "(call kills its child on timeout too -- measured; it is "
+                "banned for stub coverage, not child cleanup)")
         return boom
 
     monkeypatch.setattr(os, "execvp", boom_exec)
@@ -163,11 +167,16 @@ def _stack(monkeypatch, pacman):
 
 def test_stack_check_warns_not_fails_when_pacman_is_silent(monkeypatch):
     """pacman hung AND no xrt-smi on PATH -> WARN naming tool + bound, never
-    the FAIL "xrt not installed" (that would misdiagnose a locked DB)."""
+    the FAIL "xrt not installed" (that would misdiagnose a locked DB). The
+    hint must make sense IN this branch: xrt-smi was just established absent
+    from PATH, so "if `xrt-smi --version` works, ignore this" is
+    self-contradictory (review finding 4)."""
     check = _stack(monkeypatch, Recorder())()
     assert check.status is validate.Status.WARN
     assert "pacman -Q xrt did not answer within 15s" in check.detail, check.detail
     assert check.hint, "a could-not-conclude must stay actionable"
+    assert "xrt-smi" not in check.hint, check.hint   # no remedies via an absent tool
+    assert "idle" in check.hint or "pacman" in check.hint, check.hint
 
 
 def test_xrt_absent_still_fails_and_installed_still_passes(monkeypatch):
@@ -197,8 +206,8 @@ def test_igpu_probes_carry_the_shared_probe_bound(monkeypatch):
     rec = Recorder(raise_on=lambda cmd: False,
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
-    name, gfx = verdict._igpu()
-    assert gfx == "gfx1103" and "Phoenix1" in name
+    name, gfx, hung = verdict._igpu()
+    assert gfx == "gfx1103" and "Phoenix1" in name and hung == set()
     assert [kw["timeout"] for _, kw in rec.calls] == [PROBE_TIMEOUT, PROBE_TIMEOUT]
     assert [kw["timeout"] for _, kw in rec.calls] == [15, 15]
 
@@ -212,15 +221,17 @@ def test_rocminfo_timeout_does_not_yield_a_guessed_arch(monkeypatch):
     rec = Recorder(raise_on=lambda cmd: "rocminfo" in cmd[0],
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
-    name, gfx = verdict._igpu()
-    assert "Phoenix1" in name                 # the name WAS read (and 'Phoenix'
-    assert gfx is None                        # IS a guess trigger) -- still no guess
+    name, gfx, hung = verdict._igpu()
+    assert "Phoenix1" in name and hung == {"rocminfo"}   # the name WAS read (and
+    assert gfx is None                                   # 'Phoenix' IS a guess trigger)
     assert [kw["timeout"] for _, kw in rec.calls] == [15, 15]
 
 
 def test_silent_rocm_surfaces_in_the_recommendation(monkeypatch):
-    """assess() then says where the arch question ended: 'not read from
-    rocminfo' -- naming the tool -- and never recommends the guessed arch."""
+    """assess() then says where the arch question ended: the hang itself,
+    naming rocminfo + the bound + the wedged-driver implication (#99 review:
+    the old string carried no bound and no implication) -- and never the
+    guessed arch."""
     rec = Recorder(raise_on=lambda cmd: "rocminfo" in cmd[0],
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
@@ -233,7 +244,8 @@ def test_silent_rocm_surfaces_in_the_recommendation(monkeypatch):
                          aie_version_major=2, aie_version_minor=0),
         firmware_loaded=None)
     v = verdict.assess(dev)
-    assert "arch not read from rocminfo" in v.recommendation
+    assert "rocminfo did not answer within 15s" in v.recommendation, v.recommendation
+    assert "dmesg" in v.recommendation, v.recommendation     # the implication
     assert "gfx1100" not in v.recommendation
 
 
@@ -242,9 +254,29 @@ def test_lspci_timeout_degrades_without_raising(monkeypatch):
     still answers: the arch question is independent of the name."""
     rec = Recorder(raise_on=lambda cmd: "lspci" in cmd[0], answer=ROCM)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
-    name, gfx = verdict._igpu()
-    assert name is None and gfx == "gfx1103"
+    name, gfx, hung = verdict._igpu()
+    assert name is None and gfx == "gfx1103" and hung == {"lspci"}
     assert [kw["timeout"] for _, kw in rec.calls] == [15, 15]
+
+
+def test_lspci_timeout_is_not_silent_in_the_verdict(monkeypatch):
+    """The old `except Exception: pass` swallowed a hung lspci entirely: no
+    iGPU line, no explanation, no bound -- the user could not tell a probe
+    was tried. The verdict must name the tool + bound where the user reads
+    (#99 review finding 3), without touching the healthy 'Detected iGPU'
+    shape."""
+    rec = Recorder(raise_on=lambda cmd: "lspci" in cmd[0], answer=ROCM)
+    monkeypatch.setattr(verdict.subprocess, "run", rec)
+    from xdna_npu.ioctl import AieInfo
+    dev = NpuDevice(
+        pci_address="0000:c9:00.1", vendor_id=0x1002, device_id=0x1502,
+        driver="amdxdna", sysfs_path=None, device_node="/dev/accel/accel0",
+        codename="Phoenix", xdna_gen="XDNA 1", aie_family="AIE2",
+        aie_info=AieInfo(cols=5, rows=8, col_size=16,
+                         aie_version_major=2, aie_version_minor=0),
+        firmware_loaded=None)
+    v = verdict.assess(dev)
+    assert "lspci did not answer within 15s" in v.detail, v.detail
 
 
 def test_bench_subprocess_timeout_becomes_an_unavailable_row(monkeypatch):
@@ -259,13 +291,18 @@ def test_bench_subprocess_timeout_becomes_an_unavailable_row(monkeypatch):
     assert "unavailable" in rows[0] and "no answer in 300s" in rows[0], rows[0]
     assert "hung backend" in rows[0], rows[0]
     cmd, kw = rec.calls[0]
-    assert kw["timeout"] == engine_cli.BENCH_SUBPROCESS_TIMEOUT == 300
+    assert kw["timeout"] == engine_cli.MODEL_RUN_TIMEOUT == 300   # one home:
+    assert engine_cli.MODEL_RUN_TIMEOUT is MODEL_RUN_TIMEOUT      # not a copy
 
 
 def test_installer_timeout_is_reported_not_hung(monkeypatch, capsys):
     """pip hung on the wheel install -> printed failure naming pip + the 600 s
     bound and exit 124 (coreutils timeout convention); no hang, no traceback.
-    Must use subprocess.run (kills the child), not .call (leaves it running)."""
+    The launch goes through subprocess.run -- the package's one launch API,
+    which is what the stub intercepts. (``call`` would also kill and reap the
+    child on timeout -- measured -- so run-vs-call is API uniformity, not
+    cleanup.) The index URL must be embed.AMD_INDEX, not an inline literal
+    (one home for install facts, #94)."""
     import shutil
     monkeypatch.setattr(shutil, "which", lambda n: None)   # no uv -> the pip path
     rec = Recorder()
@@ -277,29 +314,164 @@ def test_installer_timeout_is_reported_not_hung(monkeypatch, capsys):
     assert "embed-setup" in out, out            # the re-run path stays named
     cmd, kw = rec.calls[0]
     assert cmd[:3] == ["/py312", "-m", "pip"], cmd
+    assert embed.AMD_INDEX in cmd, cmd          # the index URL is the named fact
     assert kw["timeout"] == embed.INSTALL_TIMEOUT == 600
 
 
+def test_installer_names_uv_pip_when_uv_is_the_installer(monkeypatch, capsys):
+    """The uv path used to print "pip" in the timeout diagnosis while the
+    child was `uv pip install` -- a diagnosis naming the wrong tool. The uv
+    path must name `uv pip` (review finding 6), with the same bound and the
+    same AMD_INDEX home."""
+    import shutil
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/uv" if n == "uv" else None)
+    rec = Recorder()
+    monkeypatch.setattr(npu_cli.subprocess, "run", rec)
+    rc = npu_cli.cmd_embed_setup(argparse.Namespace(python="/py312"))
+    assert rc == 124
+    out = capsys.readouterr().out
+    assert "uv pip did not finish within 600s" in out, out
+    cmd, kw = rec.calls[0]
+    assert cmd[:3] == ["/usr/bin/uv", "pip", "install"], cmd
+    assert embed.AMD_INDEX in cmd, cmd
+    assert kw["timeout"] == embed.INSTALL_TIMEOUT == 600
+
+
+def _unbounded_launches(root: pathlib.Path) -> list[str]:
+    """Every subprocess/os launch site under `root` without a usable bound.
+
+    Shared by the real-tree CI gate (test_every_subprocess_launch_is_bounded)
+    and the synthetic-tree discrimination tests: the synthetic tests prove
+    this helper tells broken from correct (a guard that cannot fail is itself
+    a defect), the real-tree test runs it as the gate.
+
+    Rules, and their exact scope:
+
+    * ``subprocess.run/call/check_call/check_output`` must carry a literal
+      ``timeout=`` kwarg whose value is not ``None``. A named constant or a
+      variable passes (static analysis cannot resolve it); a literal None
+      does not. `**kwargs`-forwarded timeouts are undecatable and are
+      reported.
+    * ``subprocess.Popen`` is refused outright: it has NO ``timeout``
+      parameter (a literal ``Popen(..., timeout=...)`` is a TypeError), so
+      "carries timeout=" cannot be its rule -- production launches through
+      ``subprocess.run`` (one launch API).
+    * The same two rules apply through ``import subprocess as sp`` aliases
+      and ``from subprocess import run`` imports.
+    * ``os.system`` / ``os.popen`` are refused outright: unbounded by
+      construction (no timeout parameter exists).
+    * The scan is recursive (``rglob``): a subpackage is not an escape hatch.
+    """
+    bounded = {"run", "call", "check_call", "check_output"}
+    offenders: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        module_aliases: set[str] = set()
+        os_aliases: set[str] = set()
+        from_subprocess: dict[str, str] = {}      # local name -> real name
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "subprocess":
+                        module_aliases.add(a.asname or "subprocess")
+                    elif a.name == "os":
+                        os_aliases.add(a.asname or "os")
+            elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for a in node.names:
+                    from_subprocess[a.asname or a.name] = a.name
+        rel = path.relative_to(root)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            # `subprocess.run(...)` / `sp.call(...)` / `os.system(...)`
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                mod, fn = node.func.value.id, node.func.attr
+                if mod in module_aliases and fn == "Popen":
+                    offenders.append(f"{rel}:{node.lineno} subprocess.Popen has no "
+                                     "timeout= parameter; launch via subprocess.run")
+                    continue
+                if mod in module_aliases and fn in bounded:
+                    _check_bound(node, fn, rel, offenders)
+                elif mod in os_aliases and fn in {"system", "popen"}:
+                    offenders.append(f"{rel}:{node.lineno} os.{fn} is unbounded by "
+                                     "construction; launch via subprocess.run")
+            # `run(...)` from `from subprocess import run [as r]`
+            elif isinstance(node.func, ast.Name) and node.func.id in from_subprocess:
+                real = from_subprocess[node.func.id]
+                if real == "Popen":
+                    offenders.append(f"{rel}:{node.lineno} subprocess.Popen has no "
+                                     "timeout= parameter; launch via subprocess.run")
+                elif real in bounded:
+                    _check_bound(node, real, rel, offenders)
+    return offenders
+
+
+def _check_bound(node: ast.Call, fn: str, rel: pathlib.Path,
+                 offenders: list[str]) -> None:
+    """Flag a bounded-API launch whose timeout kwarg is missing or literally None."""
+    kw = next((k for k in node.keywords if k.arg == "timeout"), None)
+    if kw is None:
+        offenders.append(f"{rel}:{node.lineno} subprocess.{fn} without a timeout kwarg")
+    elif isinstance(kw.value, ast.Constant) and kw.value.value is None:
+        offenders.append(f"{rel}:{node.lineno} subprocess.{fn}(timeout=None) "
+                         "-- None is not a bound")
+
+
 def test_every_subprocess_launch_is_bounded():
-    """AST guard over the two production packages: every subprocess launch
-    carries a timeout kwarg. This is the permanent form of the invariant --
+    """CI gate over the two production packages: every subprocess launch
+    carries a usable bound. This is the permanent form of the invariant --
     on main it names the six unbounded sites; any new unbounded launch fails
     here with file:line. serve/ and iron/ are frozen (ADR-0001) and out of
-    scope; tests/ intentionally keeps full control of its own launches."""
+    scope; tests/ intentionally keeps full control of its own launches.
+    The helper's discrimination is proven separately on a synthetic tree."""
     root = pathlib.Path(__file__).resolve().parents[1]
-    targets = sorted((root / "xdna_npu").glob("*.py")) + \
-        sorted((root / "engine").glob("*.py"))
-    assert len(targets) >= 10, "the scan must see both packages"
-    offenders = []
-    for path in targets:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"run", "call", "check_call",
-                                           "check_output", "Popen"}
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == "subprocess"
-                    and not any(kw.arg == "timeout" for kw in node.keywords)):
-                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
-    assert not offenders, f"subprocess launches without a timeout: {offenders}"
+    n_xdna = sum(1 for _ in (root / "xdna_npu").rglob("*.py"))
+    n_engine = sum(1 for _ in (root / "engine").rglob("*.py"))
+    assert n_xdna >= 8 and n_engine >= 4, "the scan must see both packages"
+    offenders = list(_unbounded_launches(root / "xdna_npu")) + \
+        list(_unbounded_launches(root / "engine"))
+    assert not offenders, f"subprocess launches without a usable bound: {offenders}"
+
+
+def test_guard_helper_distinguishes_broken_from_correct(tmp_path):
+    """Every hole the review found in the old guard, exercised on a synthetic
+    tree: an explicit ``timeout=None``; ``from subprocess import run``; an
+    ``import subprocess as sp`` alias; a subpackage (the old ``glob`` let
+    subpackages escape); ``Popen`` (the old guard demanded a ``timeout=``
+    kwarg Popen does not accept -- a TypeError waiting to happen); and
+    ``os.system``. Plus the correct controls that must NOT be flagged."""
+    cases = [
+        ("none_timeout.py",
+         "import subprocess\nsubprocess.run(['x'], timeout=None)\n", True),
+        ("from_import.py",
+         "from subprocess import run\nrun(['x'])\n", True),
+        ("from_import_alias.py",
+         "from subprocess import check_output as co\nco(['x'])\n", True),
+        ("alias.py",
+         "import subprocess as sp\nsp.call(['x'])\n", True),
+        ("pkg/deep.py",
+         "import subprocess\nsubprocess.check_output(['x'])\n", True),
+        ("popen.py",
+         "import subprocess\nsubprocess.Popen(['x'])\n", True),
+        ("os_system.py",
+         "import os\nos.system('x')\n", True),
+        ("bounded.py",
+         "import subprocess\n"
+         "subprocess.run(['x'], timeout=5)\n"
+         "from subprocess import check_output\n"
+         "check_output(['x'], timeout=1)\n", False),
+        ("pkg/bounded_too.py",
+         "import subprocess\nsubprocess.run(['x'], timeout=NAMED)\n", False),
+        ("not_subprocess.py",
+         "import queue\nqueue.Queue().get(timeout=1)\n", False),
+    ]
+    for rel, body, _bad in cases:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body)
+    offenders = _unbounded_launches(tmp_path)
+    flagged = {o.rsplit(":", 1)[0] for o in offenders}
+    expect_bad = {rel for rel, _, bad in cases if bad}
+    expect_ok = {rel for rel, _, bad in cases if not bad}
+    assert flagged == expect_bad, offenders
+    assert not (flagged & expect_ok), offenders

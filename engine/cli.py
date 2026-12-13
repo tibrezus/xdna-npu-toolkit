@@ -21,14 +21,15 @@ from . import __version__
 from .models import REGISTRY, resolve
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
                         AutoBackend, compile_requested, NPU_BATCH, npu_device_node)
+from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
 
 # Bound for the re-exec'd bench worker (`_bench_one_subprocess`). The child
 # loads torch + backend and runs the size sweep -- the same workload class as
-# runner.py's model runs, which are bounded at 300 s (xdna_npu/runner.py:203),
-# so the subprocess gets the same number (one fact, borrowed, not re-derived).
-# Without it a wedged backend hangs `xdna-embed bench -b all` forever with no
-# row and no diagnosis (#99).
-BENCH_SUBPROCESS_TIMEOUT = 300
+# runner.py's model runs. The NUMBER is not repeated here: it is MODEL_RUN_TIMEOUT
+# from xdna_npu/timeouts.py, the one home for cross-module bounds (an earlier
+# local copy claimed to "borrow" runner.py's 300 while duplicating the value --
+# a second home for one fact, #99 review). Without a bound a wedged backend
+# hangs `xdna-embed bench -b all` forever with no row and no diagnosis (#99).
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -195,12 +196,12 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
     try:
         out = subprocess.run(cmd, env=env, capture_output=True, text=True,
                              cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             timeout=BENCH_SUBPROCESS_TIMEOUT)
+                             timeout=MODEL_RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
         # Same shape as the unavailable rows below: a hung backend must cost a
         # diagnosable table row, not a hang or a traceback (#99).
         return [f"{backend:<10} {'-':>6} {'-':>9} {'-':>9}  "
-                f"unavailable (no answer in {BENCH_SUBPROCESS_TIMEOUT}s -- "
+                f"unavailable (no answer in {MODEL_RUN_TIMEOUT}s -- "
                 "hung backend?)"]
     rows = [ln for ln in out.stdout.splitlines()
             if ln.strip() and not ln.startswith(("backend", "---"))]

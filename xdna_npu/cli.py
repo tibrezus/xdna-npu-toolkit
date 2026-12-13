@@ -164,23 +164,27 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
             return 1
     print(f"  Using Python: {py}")
     uv = shutil.which("uv")
+    installer = "uv pip" if uv else "pip"
     pip = [uv, "pip", "install", "--python", py, "--extra-index-url",
            AMD_INDEX,
            "--index-strategy", "unsafe-best-match"] if uv \
-        else [py, "-m", "pip", "install", "--extra-index-url",
-              AMD_INDEX]
+        else [py, "-m", "pip", "install", "--extra-index-url", AMD_INDEX]
     print(f"  Installing: {', '.join(['numpy<2'] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS)}")
-    # subprocess.run, not .call: on timeout run KILLS the child; call would
-    # return and leave the wedged pip running in the background. The bound is
-    # generous (the install is legitimately minutes -- it fetches the VitisAI
-    # wheels; export_model.py uses the same 600 s for its subprocess), because
-    # the alternative to a bound is an `embed-setup` that can hang forever (#99).
+    # subprocess.run is the package's ONE launch API (the AST guard and the
+    # test stubs assume it). Honest note: .call would be exactly as safe --
+    # measured, CPython's call also kills and reaps the child on TimeoutExpired
+    # (`with Popen(...): p.wait(timeout)` + p.kill()), identical to run -- so
+    # run-vs-call here is uniformity, not child cleanup; an earlier comment
+    # claimed otherwise and was wrong. The #99 fix is the BOUND: the install
+    # is legitimately long (it resolves and fetches the VitisAI wheel set --
+    # minutes on this machine), and the alternative to a bound is an
+    # `embed-setup` that can hang forever.
     try:
         rc = subprocess.run(
             pip + ["numpy<2"] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS,
             timeout=INSTALL_TIMEOUT).returncode
     except subprocess.TimeoutExpired:
-        print(_c(f"  ✗ install failed: pip did not finish within {INSTALL_TIMEOUT}s "
+        print(_c(f"  ✗ install failed: {installer} did not finish within {INSTALL_TIMEOUT}s "
                  "(hung resolver or pypi.amd.com? re-run xdna-npu embed-setup)", RED))
         return 124   # coreutils timeout convention
     if rc != 0:
