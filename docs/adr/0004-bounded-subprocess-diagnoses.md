@@ -23,15 +23,18 @@ only in the PR body.
    `PROBE_TIMEOUT = 15` (read-only inventory probes: `pacman -Q`, `lspci`,
    `rocminfo`, `xrt-smi examine`, `xrt-smi --version`, `ldd -r`,
    `python3.12 --version`, `uv python dir`, `python -c "import site"` —
-   all answer in ~1 s healthy; 15 s ≈ 15× that; the expiry diagnosis names
-   the tool, so the bound is one fact, not five),
-   `IMPORT_PROBE_TIMEOUT = 10` (a `transformers` import probe is legitimately
-   seconds-slow, so the 15× rationale does not transfer), and
+   the bound is stated against the SLOWEST member, `xrt-smi examine`,
+   measured ~1-3 s healthy on the reference machine (same range `enable.py:32`
+   records), so 15 s is ~5x, not 15x; the expiry diagnosis names the tool,
+   so the bound is one fact, not five),
    `MODEL_RUN_TIMEOUT = 300` (one model run in a worker subprocess; the
    engine's bench worker re-execs the same workload class and imports the
    same constant instead of duplicating the value). Module-local single-site
-   bounds stay at their site (`INSTALL_TIMEOUT` in `xdna_npu/embed.py` next to
-   `AMD_INDEX`; `XRT_SMI_CONFIGURE_TIMEOUT = 30` in `enable.py`, a state
+   bounds stay at their site (the `transformers` import probe's 10 in
+   `xdna_npu/runner.py` -- one consumer, and centralising it would be the
+   single-site indirection this file forbids; `INSTALL_TIMEOUT` in
+   `xdna_npu/embed.py` next to `AMD_INDEX`; `XRT_SMI_CONFIGURE_TIMEOUT = 30`
+   in `enable.py`, a state
    write that is deliberately its own fact). Module map row and the
    cross-package import are recorded in `CONTEXT.md` "Known coupling" item 5.
 
@@ -64,9 +67,15 @@ only in the PR body.
    (`tests/test_subprocess_timeouts.py`, helper `_unbounded_launches`) fails
    CI on any launch in `xdna_npu/` or `engine/` without a usable bound:
    `run/call/check_call/check_output` need a non-`None` literal `timeout=`;
-   `Popen` (which accepts no `timeout=` parameter at all), `os.system` and
-   `os.popen` are refused outright; the scan is recursive and resolves
-   aliases and from-imports. The helper's discrimination is pinned by a
+   `Popen` (which accepts no `timeout=` parameter at all), `os.system`,
+   `os.popen` and `subprocess.getoutput` / `getstatusoutput` are refused
+   outright -- measured on 3.12 and 3.14, none of those five takes a
+   `timeout` parameter. The scan is recursive and resolves aliases and from-
+   imports in both directions (`import subprocess as sp`, `from subprocess
+   import run as r`, `import os as o`, `from os import system`); what it
+   cannot resolve -- a launch behind `getattr`, `functools.partial`, a
+   rebound name, `import *`, `__import__` -- is listed as a limit in the
+   helper's own docstring rather than left implicit. The helper's discrimination is pinned by a
    synthetic-tree test. `serve/` and `iron/` are frozen records (ADR-0001)
    and out of scope.
 
