@@ -19,6 +19,7 @@ a repo-local `.venv/lib/.../site-packages/xdna_npu` IS inside the tree and IS
 the wrong copy. The assertion is the EXACT expected path.
 """
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -72,8 +73,14 @@ def test_the_wrong_copy_is_reachable_so_the_guard_can_fire(tmp_path):
     # path is exactly what the guard above rejects. If import mechanics ever
     # changed so the local tree still won, this assertion fails -- because the
     # guard would then be passing vacuously.
+    # Environment EXTENDED, not replaced. Measured on CI (action/checkout@main
+    # installs a dynamically-linked Python under _tool/Python/<ver>/x64 and exports
+    # its lib dir in LD_LIBRARY_PATH): a wiped environment makes the interpreter
+    # die with "error while loading shared libraries: libpython3.12.so.1.0" and
+    # exit 127, which is an artifact of the harness, not a property of imports.
     shadow = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
-                            cwd=tmp_path, env={"PYTHONPATH": str(decoy)})
+                            cwd=tmp_path,
+                            env={**os.environ, "PYTHONPATH": str(decoy)})
     assert shadow.returncode == 0, shadow.stderr
     got = Path(shadow.stdout.strip()).resolve()
     assert got == (decoy / "xdna_npu" / "__init__.py").resolve(), got
