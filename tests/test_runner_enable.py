@@ -264,6 +264,19 @@ def test_duplicate_candidates_are_probed_once(monkeypatch):
     assert probed == ["/same"], probed
 
 
+# ─── enable.py: where the fixes land ───────────────────────────────────────
+
+def test_the_enablement_paths_are_the_system_locations():
+    """Every enable test redirects these constants at tmp, so nothing else
+    pins their VALUES. A wrong directory or filename keeps every redirect
+    test green while the real host never receives the fix -- and the
+    limits.d drop-in name decides whether pam reads it at all. Asserted as
+    absolutes; this test patches nothing."""
+    assert enable.LIMITS_DIR == "/etc/security/limits.d", enable.LIMITS_DIR
+    assert enable.LIMITS_DROPIN == "/etc/security/limits.d/99-amd-npu.conf", enable.LIMITS_DROPIN
+    assert enable.PAM_SUDO == "/etc/pam.d/sudo", enable.PAM_SUDO
+
+
 # ─── enable.py ─────────────────────────────────────────────────────────────
 
 @pytest.fixture
