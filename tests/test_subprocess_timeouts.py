@@ -293,6 +293,12 @@ def test_bench_subprocess_timeout_becomes_an_unavailable_row(monkeypatch):
     cmd, kw = rec.calls[0]
     assert kw["timeout"] == engine_cli.MODEL_RUN_TIMEOUT == 300   # one home:
     assert engine_cli.MODEL_RUN_TIMEOUT is MODEL_RUN_TIMEOUT      # not a copy
+    # The value being equal would pass any equality assert, so pin the
+    # SOURCE too: the bench worker must use the imported name, not re-inline
+    # 300 (the old local constant was exactly that duplication, review 6).
+    src = pathlib.Path(engine_cli.__file__).read_text(encoding="utf-8")
+    assert "timeout=MODEL_RUN_TIMEOUT" in src, "bench bound is not the imported name"
+    assert "timeout=300" not in src and "= 300" not in src, "300 re-inlined"
 
 
 def test_installer_timeout_is_reported_not_hung(monkeypatch, capsys):
@@ -316,6 +322,17 @@ def test_installer_timeout_is_reported_not_hung(monkeypatch, capsys):
     assert cmd[:3] == ["/py312", "-m", "pip"], cmd
     assert embed.AMD_INDEX in cmd, cmd          # the index URL is the named fact
     assert kw["timeout"] == embed.INSTALL_TIMEOUT == 600
+
+
+def test_amd_index_has_one_home():
+    """cli.py must IMPORT embed.AMD_INDEX, not re-inline the wheel-index URL:
+    the index is an install fact whose home is embed.py next to
+    INSTALL_TIMEOUT (#94; the review found the comment claiming exactly this
+    import was false). A value-equality assert cannot catch the inline copy
+    (same string!), so this reads the source."""
+    src = pathlib.Path(npu_cli.__file__).read_text(encoding="utf-8")
+    assert "https://pypi.amd.com/ryzenai_llm" not in src, "the AMD index URL is inlined in cli.py"
+    assert "AMD_INDEX" in src, "cli.py does not import the named fact"
 
 
 def test_installer_names_uv_pip_when_uv_is_the_installer(monkeypatch, capsys):
