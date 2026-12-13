@@ -182,6 +182,33 @@ def test_cpu_python_prefers_the_first_candidate_that_imports(monkeypatch, tmp_pa
     assert probed == ["/good"], probed
 
 
+def test_the_312_candidate_is_tried_first(monkeypatch):
+    """find_python312() is slot 1 and the AMD VitisAI stack is installed only
+    under CPython 3.12, so a venv or the running interpreter must not shadow it.
+    Dropping that candidate is otherwise invisible: the search still succeeds,
+    and the failure shows up deeper as an import error rather than as a
+    wrong-interpreter error.
+
+    `probed` is asserted as an exact ordered list, not set membership: trying a
+    later candidate first is the whole bug class here."""
+    monkeypatch.setattr(runner, "find_python312", lambda: "/py312")
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/venv"])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: None)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(runner.sys, "executable", "/cur")
+    probed = []
+
+    def fake_run(cmd, *a, **k):
+        probed.append(cmd[0])
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        r.returncode = 0
+        return r
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    assert runner.cpu_python_with_transformers() == "/py312", probed
+    assert probed == ["/py312"], probed
+
+
 def test_cpu_python_falls_back_to_the_current_interpreter(monkeypatch):
     """Nothing imports transformers: return sys.executable so the caller gets a
     clear ModuleNotFoundError from the real run, rather than an opaque 'no
