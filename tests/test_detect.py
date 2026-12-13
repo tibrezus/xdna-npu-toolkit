@@ -24,38 +24,51 @@ def fake_pci(monkeypatch, tmp_path, entries, name="devices"):
     entries: addr -> (class_hex, vendor_hex, device_hex, driver|None).
     Pass a distinct `name` when a single test needs more than one tree, since
     tmp_path is shared within a test.
+
+    The <addr> entry is a SYMLINK into a separate canonical tree, because in a
+    real /sys the bus path /sys/bus/pci/devices/<addr> is a symlink and
+    os.path.realpath() of it lands in /sys/devices/pci.../<addr>. Modelling it
+    as a plain directory makes realpath a no-op there, so a production bug that
+    compares an UNRESOLVED bus path against an already-resolved class link
+    becomes undetectable -- which is how an earlier draft of this file passed
+    on exactly that mutation.
     """
     base = tmp_path / "sys" / "bus" / "pci" / name
+    canon_root = tmp_path / "sys" / "devices" / f"pci-{name}"
     base.mkdir(parents=True, exist_ok=True)
     for addr, (cls, ven, dev, drv) in entries.items():
-        d = base / addr
+        canon = canon_root / addr
+        d = canon / "accel" if False else canon
         d.mkdir(parents=True, exist_ok=True)
         (d / "class").write_text(cls + "\n")
         (d / "vendor").write_text(ven + "\n")
         (d / "device").write_text(dev + "\n")
         if drv is not None:
             (d / "driver").symlink_to(f"../../../../drivers/{drv}")   # dangling is fine
+        link = base / addr
+        if not os.path.lexists(link):
+            link.symlink_to(os.path.relpath(canon, base))
     monkeypatch.setattr(detect, "_PCI_BASE", str(base))
-    # Also redirect the firmware lookup: detect() calls _firmware_files(device_id)
-    # with the real device id, so leaving _FIRMWARE_BASE alone makes the
-    # firmware_files field host-dependent (this box lists real files).
-    monkeypatch.setattr(detect, "_FIRMWARE_BASE", str(tmp_path / "lib" / "firmware" / "amdnpu"))
     return base
 
 
 def fake_accel_sysfs(monkeypatch, tmp_path, minors, pci_base=None):
-    """/sys/class/accel/<minor> symlinks whose realpath IS the sysfs address the
-    PCI scan reports (detect checks containment of that address in the link's
-    realpath). Pointing them anywhere else silently routes through the fallback
-    instead, which is the false pass this parameter prevents."""
-    base = pci_base if pci_base is not None else str(tmp_path / "sys" / "bus" / "pci" / "devices")
+    """/sys/class/accel/<minor> -> the CANONICAL tree the bus symlink points at.
+
+    Call with pci_base=<the base fake_pci returned> so both fixtures agree on
+    one canonical address directory; the class link's realpath then contains
+    the canonical path and NOT the bus symlink path, exactly as on a real host.
+    """
+    base = str(pci_base) if pci_base is not None else str(tmp_path / "sys" / "bus" / "pci" / "devices")
     linkdir = tmp_path / "sys" / "class" / "accel"
     linkdir.mkdir(parents=True, exist_ok=True)
     for minor, addr in minors.items():
-        target = os.path.join(base, addr)
+        # realpath of the bus symlink, which is where the class link must live
+        canon = os.path.realpath(os.path.join(str(base), addr))
+        target = os.path.join(canon, "accel", minor)
         os.makedirs(target, exist_ok=True)
         (linkdir / minor).symlink_to(os.path.relpath(target, linkdir))
-    monkeypatch.setattr(detect, "_ACCEL_SYSFS_GLOB", str(linkdir / "accel*"))  # noqa
+    monkeypatch.setattr(detect, "_ACCEL_SYSFS_GLOB", str(linkdir / "accel*"))
     return linkdir
 
 
