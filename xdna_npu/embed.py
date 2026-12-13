@@ -60,7 +60,7 @@ class EpProbe:
     deployment_only: bool
 
 
-def _find_python312() -> str | None:
+def find_python312() -> str | None:
     """Find a CPython 3.12 interpreter (system or uv-managed)."""
     if (3, 12) == (sys.version_info.major, sys.version_info.minor):
         return sys.executable
@@ -113,16 +113,6 @@ def ep_env(python: str) -> dict[str, str]:
     return env
 
 
-def is_stack_installed(python: str) -> bool:
-    """True if the AMD VitisAI wheels are present under this interpreter."""
-    site = site_packages_of(python)
-    if not site:
-        return False
-    return os.path.isdir(os.path.join(site, "voe")) and \
-        os.path.isdir(os.path.join(site, "ryzenai_dynamic_dispatch")) and \
-        os.path.isdir(os.path.join(site, "onnxruntime"))
-
-
 def probe_ep(python: str | None = None) -> EpProbe:
     """Instantiate the VitisAI EP against the live NPU and report the result.
 
@@ -130,7 +120,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
     initializes on *this* hardware. Safe to call as any user with device access
     (the memlock fix from ``xdna-npu enable`` should be applied first).
     """
-    python = python or _find_python312()
+    python = python or find_python312()
     msgs: list[str] = []
     if not python:
         msgs.append(f"No CPython {REQUIRED_PY} found (the AMD wheels are cp312). "
@@ -213,16 +203,16 @@ def probe_ep(python: str | None = None) -> EpProbe:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def status_line(p: EpProbe) -> str:
-    flags = []
-    flags.append("ep_available=" + ("yes" if p.vitisai_available else "no"))
-    flags.append("ep_init_on_npu=" + ("yes" if p.session_initialized else "no"))
-    flags.append("compile=" + ("yes" if p.compile_supported else ("deployment_only" if p.deployment_only else "no")))
-    return "vitisai: " + " ".join(flags)
-
-
 if __name__ == "__main__":
+    # Demo entry: prints the probe then its raw messages. The one-line summary
+    # used to be a module-level status_line() with no other caller (cli.py renders
+    # EpProbe its own way), so it is inlined here rather than exported.
     p = probe_ep()
-    print(status_line(p))
+    print("vitisai: " + " ".join([
+        "ep_available=" + ("yes" if p.vitisai_available else "no"),
+        "ep_init_on_npu=" + ("yes" if p.session_initialized else "no"),
+        "compile=" + ("yes" if p.compile_supported
+                      else ("deployment_only" if p.deployment_only else "no")),
+    ]))
     for m in p.messages:
         print(m)

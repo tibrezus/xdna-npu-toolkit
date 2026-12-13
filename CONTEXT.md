@@ -37,7 +37,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/validate.py` | 236 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 130 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 98 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-| `xdna_npu/embed.py` | 228 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `is_stack_installed` (116) and `status_line` (216) are dead/demo-only (#84) |
+| `xdna_npu/embed.py` | 228 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84) |
 | `xdna_npu/runner.py` | 341 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings; exports `_cpu_python_with_transformers` and re-imports `_find_python312` across the boundary (#84) |
 | `xdna_npu/cli.py` | 334 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/export_model.py` | 60 | `export_to_onnx` | deep for its size |
@@ -125,7 +125,14 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    `xdna_npu` never imports `engine` (no cycle) and `xdna_npu.ioctl` is stdlib-only
    (~13 ms). Availability means readable AND writeable — the driver refuses an
    unreadable node, so "the node exists" is not the same question.
-3. The compiled-M belief was coupling to a build artifact that nothing checked —
+3. "Is the AMD VitisAI stack installed?" has **three** answers with **different
+   criteria**: `xdna_npu/embed.py` `probe_ep` checks `site` + `voe` only (it wants
+   one actionable message); `xdna_npu/runner.py`'s `__main__` demo checks
+   `ryzenai_dynamic_dispatch`. The dead `is_stack_installed` (all three dirs) was
+   deleted under #84 — deleting it did **not** unify the concept, and no caller
+   wanted all three. Left tracked, not fixed, so nobody mistakes the deletion for
+   a resolution.
+4. The compiled-M belief was coupling to a build artifact that nothing checked —
    resolved in #81 by deriving it once and asserting the registry against it
    device-free (`check_npu_geometry`). Note the frozen backends already failed *loudly*
    on a geometry mismatch (`serve/qwen_backend.py:50` assert, `serve/bf16_backend.py:42-44`
