@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import glob
 import os
 from dataclasses import dataclass
 
@@ -129,9 +130,11 @@ class NpuIoctlError(RuntimeError):
 
 
 def find_device_node() -> str | None:
-    """Return the first world-accessible /dev/accel/accelN node, or None."""
-    import glob
+    """Return the first world-accessible /dev/accel/accelN node, or None.
 
+    glob is imported at module scope (it was imported inside this function) so
+    the discovery seam is patchable in tests without a device (#86).
+    """
     for path in sorted(glob.glob("/dev/accel/accel*")):
         if os.access(path, os.R_OK | os.W_OK):
             return path

@@ -1,0 +1,296 @@
+"""Device-independent tests for xdna_npu.detect (#86).
+
+A fake sysfs tree under tmp_path drives the scan: the code reads sysfs by path,
+so real files with real contents exercise the real parsing, and no /sys or
+/dev/accel access is needed. Nothing here requires a device, root, or XRT.
+
+`_PCI_BASE`, `_ACCEL_SYSFS_GLOB`, `_DEV_ACCEL_BASE` and `_FIRMWARE_BASE` are
+module constants of `detect.py` (they used to be literals inlined inside function
+bodies, which made the scan untestable); overriding them injects a hardware
+state without monkeypatching os.listdir.
+"""
+
+import os
+
+
+from xdna_npu import detect
+from xdna_npu.ioctl import AieInfo, FirmwareVersion
+
+
+def fake_pci(monkeypatch, tmp_path, entries, name="devices"):
+    """Point the PCI scan at <base>/<addr>/{class,vendor,device,driver}.
+
+    entries: addr -> (class_hex, vendor_hex, device_hex, driver|None).
+    Pass a distinct `name` when a single test needs more than one tree, since
+    tmp_path is shared within a test.
+    """
+    base = tmp_path / "sys" / "bus" / "pci" / name
+    base.mkdir(parents=True, exist_ok=True)
+    for addr, (cls, ven, dev, drv) in entries.items():
+        d = base / addr
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "class").write_text(cls + "\n")
+        (d / "vendor").write_text(ven + "\n")
+        (d / "device").write_text(dev + "\n")
+        if drv is not None:
+            (d / "driver").symlink_to(f"../../../../drivers/{drv}")   # dangling is fine
+    monkeypatch.setattr(detect, "_PCI_BASE", str(base))
+    return base
+
+
+def fake_accel_sysfs(monkeypatch, tmp_path, minors, pci_base=None):
+    """/sys/class/accel/<minor> symlinks whose realpath IS the sysfs address the
+    PCI scan reports (detect checks containment of that address in the link's
+    realpath). Pointing them anywhere else silently routes through the fallback
+    instead, which is the false pass this parameter prevents."""
+    base = pci_base if pci_base is not None else str(tmp_path / "sys" / "bus" / "pci" / "devices")
+    linkdir = tmp_path / "sys" / "class" / "accel"
+    linkdir.mkdir(parents=True, exist_ok=True)
+    for minor, addr in minors.items():
+        target = os.path.join(base, addr)
+        os.makedirs(target, exist_ok=True)
+        (linkdir / minor).symlink_to(os.path.relpath(target, linkdir))
+    monkeypatch.setattr(detect, "_ACCEL_SYSFS_GLOB", str(linkdir / "accel*"))
+    return linkdir
+
+
+def fake_dev_nodes(monkeypatch, tmp_path, names):
+    """Create /dev/accel/<minor> stand-ins for the node lookups."""
+    base = tmp_path / "dev" / "accel"
+    base.mkdir(parents=True, exist_ok=True)
+    for n in names:
+        (base / n).write_text("")
+    monkeypatch.setattr(detect, "_DEV_ACCEL_BASE", str(base))
+    monkeypatch.setattr(detect, "find_device_node",
+                        lambda: str(base / sorted(names)[0]) if names else None)
+    return base
+
+
+def fake_firmware(monkeypatch, tmp_path, device_id, files=()):
+    base = tmp_path / "lib" / "firmware" / "amdnpu"
+    d = base / f"{device_id:04x}_00"
+    d.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        (d / f).write_text("")
+    monkeypatch.setattr(detect, "_FIRMWARE_BASE", str(base))
+    return d
+
+
+def stub_live_queries(monkeypatch, cols=5, rows=16, fw=(1, 5, 5, 391)):
+    """Replace the live ioctl queries: the geometry half of detection, no device."""
+    aie = AieInfo(cols=cols, rows=rows, col_size=4096,
+                  aie_version_major=1, aie_version_minor=5)
+    monkeypatch.setattr(detect, "query_aie_metadata", lambda node=None: aie)
+    monkeypatch.setattr(detect, "query_firmware_version",
+                        lambda node=None: FirmwareVersion(*fw))
+    return aie
+
+
+NPU = ("0x118000", "0x1022", "0x1502", "amdxdna")
+
+
+# ─── PCI enumeration ───────────────────────────────────────────────────────
+
+def test_scan_requires_both_class_and_amd_vendor(monkeypatch, tmp_path):
+    """Class 0x118000 is shared by several AMD blocks on a 7840HS (the Sensor
+    Fusion Hub), and other vendors use the same class. Matching on either one
+    alone returns the wrong device."""
+    fake_pci(monkeypatch, tmp_path, {
+        "0000:c8:00.1": NPU,
+        "0000:c9:00.1": ("0x118000", "0x1022", "0x1502", "amdxdna"),
+        "0000:00:00.0": ("0x100000", "0x1022", "0x1502", "amdxdna"),   # wrong class
+        "0000:01:00.0": ("0x118000", "0x8086", "0x1502", "amdxdna"),   # wrong vendor
+    })
+    got = detect._scan_amd_accel()
+    assert [a for a, _ in got] == ["0000:c8:00.1", "0000:c9:00.1"], got
+    assert all(i["driver"] == "amdxdna" for _, i in got)
+    assert all(i["vendor_id"] == detect.AMD_VENDOR_ID for _, i in got)
+    assert all(i["device_id"] == 0x1502 for _, i in got)
+
+
+def test_scan_reports_no_driver_instead_of_crashing(monkeypatch, tmp_path):
+    """An accelerator with no driver bound reports driver=None rather than
+    failing on the missing symlink -- the bound one still reports its name."""
+    fake_pci(monkeypatch, tmp_path, {
+        "0000:c8:00.1": NPU,
+        "0000:c9:00.1": ("0x118000", "0x1022", "0x1502", None),
+    })
+    found = {a: i["driver"] for a, i in detect._scan_amd_accel()}
+    assert found == {"0000:c8:00.1": "amdxdna", "0000:c9:00.1": None}, found
+
+
+# ─── picking the NPU among several candidates ───────────────────────────────
+
+def test_prefers_the_amdxdna_bound_device(monkeypatch, tmp_path):
+    """The NPU is the block bound to amdxdna, not the first in sorted order."""
+    fake_pci(monkeypatch, tmp_path, {
+        "0000:a0:00.0": ("0x118000", "0x1022", "0x1502", None),       # sorts first
+        "0000:a1:00.0": ("0x118000", "0x1022", "0x8888", None),
+        "0000:a2:00.0": ("0x118000", "0x1022", "0x17F0", "amdxdna"),
+    })
+    addr, info = detect._find_accel_pci()
+    assert addr == "0000:a2:00.0", addr
+    assert info["device_id"] == 0x17F0 and info["driver"] == "amdxdna"
+
+
+def test_falls_back_to_a_known_device_id_when_unbound(monkeypatch, tmp_path):
+    """Fresh boot or after a module reload: no driver symlink yet. Matching a
+    known XDNA device id keeps detection working instead of giving up."""
+    fake_pci(monkeypatch, tmp_path, {
+        "0000:a0:00.0": ("0x118000", "0x1022", "0x1502", None),
+        "0000:a1:00.0": ("0x118000", "0x1022", "0x1234", "other"),
+    })
+    addr, info = detect._find_accel_pci()
+    assert addr == "0000:a0:00.0", addr
+    assert info["device_id"] == 0x1502
+
+
+def test_last_resort_first_candidate_then_none(monkeypatch, tmp_path):
+    """Only unknown ids: take the first candidate so identity is still reported.
+    No candidates at all: None (which detect() must then survive)."""
+    fake_pci(monkeypatch, tmp_path, {
+        "0000:b0:00.0": ("0x118000", "0x1022", "0x1234", "other")}, name="first")
+    addr, _ = detect._find_accel_pci()
+    assert addr == "0000:b0:00.0", addr
+
+    fake_pci(monkeypatch, tmp_path, {}, name="empty")
+    assert detect._find_accel_pci() is None
+
+
+# ─── generation classification ──────────────────────────────────────────────
+
+def test_generation_comes_from_the_device_id_table(monkeypatch, tmp_path):
+    """0x1502 -> Phoenix / XDNA 1 / AIE-ML; 0x17f0 -> Strix / XDNA 2 / AIE2P.
+    The table names the chip without a single ioctl, so `xdna-npu detect` works
+    where the driver will not answer queries. Live columns must NOT override a
+    known id (hence cols=99)."""
+    for dev_id, codename, gen, fam in (
+            (0x1502, "Phoenix / Hawk Point", "XDNA 1", "AIE-ML (AIE2)"),
+            (0x17F0, "Strix Point", "XDNA 2", "AIE2P")):
+        fake_pci(monkeypatch, tmp_path, {
+            "0000:c8:00.1": ("0x118000", "0x1022", f"0x{dev_id:04x}", "amdxdna")},
+            name=f"g{dev_id:x}")
+        stub_live_queries(monkeypatch, cols=99, rows=1)
+        dev = detect.detect()
+        assert (dev.xdna_gen, dev.aie_family, dev.codename) == (gen, fam, codename), dev
+        assert dev.device_id == dev_id, dev
+
+
+def test_generation_refined_from_live_columns_when_id_unknown(monkeypatch, tmp_path):
+    """New silicon with an unmapped id is still classified: >= 8 AIE columns
+    means XDNA 2. That is the reason columns are read live at all."""
+    for cols, gen, fam in ((8, "XDNA 2", "AIE2P"), (5, "XDNA 1", "AIE-ML (AIE2)")):
+        fake_pci(monkeypatch, tmp_path, {
+            "0000:c8:00.1": ("0x118000", "0x1022", "0xdead", "amdxdna")},
+            name=f"c{cols}")
+        stub_live_queries(monkeypatch, cols=cols, rows=16)
+        dev = detect.detect()
+        assert dev.xdna_gen == gen, (cols, dev.xdna_gen)
+        assert dev.aie_family == fam, (cols, dev.aie_family)
+
+
+# ─── device node ────────────────────────────────────────────────────────────
+
+def test_sysfs_link_resolves_the_matching_node(monkeypatch, tmp_path):
+    """/sys/class/accel/<minor> -> /dev/accel/<minor>. The sysfs path ties the
+    PCI address to the node, so with two accelerators each gets its own node.
+    accel1 (not accel0) is deliberate: a hardcoded /dev/accel/accel0 -- what
+    engine used to carry before #82 -- would have missed it.
+    The fallback is disabled (find_device_node -> None) so a pass can ONLY come
+    from the sysfs route."""
+    base = fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel1": "0000:c8:00.1"}, pci_base=base)
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel1"])
+    monkeypatch.setattr(detect, "find_device_node", lambda: None)
+    stub_live_queries(monkeypatch)
+    dev = detect.detect()
+    assert dev.device_node == str(tmp_path / "dev" / "accel" / "accel1"), dev.device_node
+
+
+def test_two_accelerators_do_not_share_a_node(monkeypatch, tmp_path):
+    """Two blocks of the same class: the node must follow the *selected* one. A
+    'first link wins' implementation would hand the NPU the hub's node."""
+    base = fake_pci(monkeypatch, tmp_path, {
+        "0000:c8:00.1": NPU,
+        "0000:c9:00.1": ("0x118000", "0x1022", "0x1502", None),   # hub, unbound
+    })
+    # accel0 belongs to the hub, accel1 to the amdxdna-bound NPU
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c9:00.1",
+                                             "accel1": "0000:c8:00.1"}, pci_base=base)
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0", "accel1"])
+    monkeypatch.setattr(detect, "find_device_node", lambda: None)
+    stub_live_queries(monkeypatch)
+    dev = detect.detect()
+    assert dev.device_node == str(tmp_path / "dev" / "accel" / "accel1"), dev.device_node
+
+
+def test_node_falls_back_when_sysfs_does_not_match(monkeypatch, tmp_path):
+    """PCI found but no sysfs link for it (driver bound late, udev race): the
+    shared ioctl fallback supplies a node, so the tool still reports a device."""
+    base = fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:zz:00.0"}, pci_base=base)
+    nd = fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    stub_live_queries(monkeypatch)
+    dev = detect.detect()
+    assert dev.device_node == str(nd / "accel0"), dev.device_node
+
+
+def test_sysfs_lookup_needs_the_exact_address(monkeypatch, tmp_path):
+    """Containment on the realpath: an unrelated sysfs address must not pick up
+    another accelerator's node."""
+    base = fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"}, pci_base=base)
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    hit = detect._find_device_node_for(f"{base}/0000:c8:00.1")
+    assert hit == str(tmp_path / "dev" / "accel" / "accel0"), hit
+    assert detect._find_device_node_for(f"{base}/9999:11:00.0") is None
+
+
+# ─── firmware artifacts ─────────────────────────────────────────────────────
+
+def test_firmware_files_lists_the_mapped_directory(tmp_path, monkeypatch):
+    """device_id -> <FIRMWARE_BASE>/<4-hex-lowercase>_00. A None id must not
+    list a bogus path, and an id with no directory yields [] not an error."""
+    assert detect._firmware_files(None) == []
+    d = fake_firmware(monkeypatch, tmp_path, 0x1502, files=["b.bin", "a.bin"])
+    assert detect._firmware_files(0x1502) == [str(d / "a.bin"), str(d / "b.bin")]
+    assert detect._firmware_files(0x9999) == []
+
+
+# ─── degradation paths ──────────────────────────────────────────────────────
+
+def test_detect_degrades_without_a_device(monkeypatch, tmp_path):
+    """The CI-runner-without-NPU path: nothing found, no exception, and every
+    field says unknown."""
+    fake_pci(monkeypatch, tmp_path, {})
+    fake_accel_sysfs(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(detect, "find_device_node", lambda: None)
+    dev = detect.detect()
+    for f in ("pci_address", "device_node", "aie_info", "firmware_loaded",
+              "codename", "xdna_gen", "ioctl_error"):
+        assert getattr(dev, f) is None, (f, dev)
+    assert dev.firmware_files == [] and dev.driver is None
+
+
+def test_ioctl_failure_degrades_but_is_reported(monkeypatch, tmp_path):
+    """A failing metadata query must not abort detection: the PCI identity,
+    node and firmware version are still reported, and the failure lands in
+    ioctl_error so `doctor` can show WHY geometry is missing (an unreadable
+    node is a different problem from a missing NPU)."""
+    fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"})
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+
+    def boom(node=None):
+        raise detect.NpuIoctlError(
+            "GET_INFO(param=1) on node failed: Permission denied (errno 13)")
+
+    monkeypatch.setattr(detect, "query_aie_metadata", boom)
+    monkeypatch.setattr(detect, "query_firmware_version",
+                        lambda node=None: FirmwareVersion(1, 5, 5, 391))
+    dev = detect.detect()
+    assert dev.device_id == 0x1502, dev
+    assert dev.xdna_gen == "XDNA 1", dev            # the table still classifies it
+    assert dev.device_node is not None, dev
+    assert dev.aie_info is None, dev
+    assert "Permission denied" in (dev.ioctl_error or ""), dev.ioctl_error

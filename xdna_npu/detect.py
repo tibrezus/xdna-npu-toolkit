@@ -35,6 +35,15 @@ from .ioctl import (
 AMD_VENDOR_ID = 0x1022
 ACCEL_PCI_CLASS = 0x118000  # "Signal processing controller" / processing accelerator
 
+# Sysfs / dev / firmware locations, named so the scan can be pointed at a fake
+# tree in tests (#86: device-independent coverage) instead of monkeypatching
+# os.listdir. They used to be literals inlined inside function bodies, which
+# made detection untestable without a device.
+_PCI_BASE = "/sys/bus/pci/devices"
+_ACCEL_SYSFS_GLOB = "/sys/class/accel/accel*"
+_DEV_ACCEL_BASE = "/dev/accel"          # node path built as <base>/<minor>
+_FIRMWARE_BASE = "/lib/firmware/amdnpu"  # <base>/<devid>_00/
+
 # device id -> (codename, xdna generation, aie family, nominal cols, nominal tops)
 _DEVICE_TABLE = {
     0x1502: ("Phoenix / Hawk Point", "XDNA 1", "AIE-ML (AIE2)", 5, 10),
@@ -69,7 +78,7 @@ def _read_sys(p: str) -> str | None:
 
 def _scan_amd_accel() -> list[tuple[str, dict]]:
     """All AMD processing-accelerators (class 0x118000) on the PCI bus."""
-    base = "/sys/bus/pci/devices"
+    base = _PCI_BASE
     out = []
     for addr in sorted(os.listdir(base)):
         cls = _read_sys(f"{base}/{addr}/class")
@@ -110,11 +119,11 @@ def _find_accel_pci() -> tuple[str, dict] | None:
 
 def _find_device_node_for(sysfs: str) -> str | None:
     # /sys/class/accel/accel0 -> ../devices/.../<addr>/accel/accel0
-    for link in sorted(glob.glob("/sys/class/accel/accel*")):
+    for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):
         real = os.path.realpath(link)
         if sysfs in real:
             minor = os.path.basename(link)
-            devpath = f"/dev/accel/{minor}"
+            devpath = f"{_DEV_ACCEL_BASE}/{minor}"
             if os.path.exists(devpath):
                 return devpath
     return None
@@ -124,7 +133,7 @@ def _firmware_files(device_id: int | None) -> list[str]:
     if device_id is None:
         return []
     devid = f"{device_id:04x}"
-    d = f"/lib/firmware/amdnpu/{devid}_00"
+    d = f"{_FIRMWARE_BASE}/{devid}_00"
     if not os.path.isdir(d):
         return []
     files = []
