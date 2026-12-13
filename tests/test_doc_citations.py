@@ -47,8 +47,9 @@ def test_checker_detects_a_stale_citation():
 
     with tempfile.TemporaryDirectory() as td:
         doc = pathlib.Path(td) / "DOC.md"
-        target = pathlib.Path("engine").resolve()
         # `XDNA_TORCH_COMPILE` lives at engine/backends.py:506; cite line 1.
+        # The repo-rooted path resolves from the checker's index even though
+        # this doc lives in a tmpdir -- that is what makes the probe honest.
         doc.write_text(
             "`XDNA_TORCH_COMPILE` (`../../engine/backends.py:1`) is the gate.\n"
         )
