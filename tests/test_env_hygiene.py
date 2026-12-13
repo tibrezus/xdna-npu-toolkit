@@ -1,20 +1,22 @@
 """The suite must be testing the code under review (#111).
 
-Measured: the 3.12 test environment carries a NON-EDITABLE install of this
-package, and CWD decides which copy Python imports.
+Measured on the dev machine, the 3.12 test env carries a NON-EDITABLE install of
+both packages, and CWD decides which copy imports:
 
-    cd /tmp && python -c "import xdna_npu; print(xdna_npu.__file__)"
+    cd /tmp  && python -c "import xdna_npu; print(xdna_npu.__file__)"
       -> /tmp/etest/lib/python3.12/site-packages/xdna_npu/__init__.py
     cd <repo> && python -c "import xdna_npu; print(xdna_npu.__file__)"
       -> <repo>/xdna_npu/__init__.py
 
-The second is the file under review; the first is whatever was installed at
-some earlier point. Every mutation probe in this repo's history depends on
-probing the RIGHT copy, and a probe against the installed one reports GREEN
-for a fix that is not present -- a false pass, which is worse than a false
-failure. CI is safe by construction (it installs the wheel and then runs
-pytest from the checkout root), which is why this needs pinning rather than
-assuming.
+Every mutation probe in this repo's history is only valid if it probed the
+SECOND. A probe that loads the first reports GREEN for a fix that is absent --
+a false pass, worse than a false failure because it ends the investigation.
+
+No `Path.is_relative_to` here: that is 3.9+, and `pyproject.toml` still declares
+`requires-python = ">=3.8"` (the claim #97 is about), so a 3.9-only call in the
+suite would contradict it. Nor is "inside the repo tree" the right predicate:
+a repo-local `.venv/lib/.../site-packages/xdna_npu` IS inside the tree and IS
+the wrong copy. The assertion is the EXACT expected path.
 """
 
 import subprocess
@@ -28,50 +30,54 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_imported_packages_come_from_the_working_tree():
-    """Any shadowing install fails here instead of quietly answering questions
-    about a different copy of the code."""
+    """Exact path, not "somewhere under the repo" -- a repo-local venv copy of
+    the package would satisfy a prefix test and still be the wrong code."""
     offenders = []
     for mod in (xdna_npu, engine):
-        f = Path(mod.__file__).resolve()
-        if not f.is_relative_to(REPO_ROOT):
-            offenders.append(f"{mod.__name__} -> {f}")
+        expected = REPO_ROOT / mod.__name__ / "__init__.py"
+        got = Path(mod.__file__).resolve()
+        if got != expected:
+            offenders.append(f"{mod.__name__}: got {got}, expected {expected}")
     assert not offenders, (
-        "the suite is testing an INSTALLED copy, not the working tree: " + "; ".join(offenders)
+        "the suite is testing an INSTALLED copy, not the working tree -- "
+        "any mutation probe in this run is certifying the wrong code:\n  "
+        + "\n  ".join(offenders)
     )
 
 
-def test_a_probe_from_another_directory_would_have_been_false(tmp_path):
-    """Falsifiability for the guard above, and the reason #111 exists.
+def test_the_wrong_copy_is_reachable_so_the_guard_can_fire(tmp_path):
+    """Falsifiability for the guard above -- it must be capable of failing.
 
-    Runs an interpreter from a DIFFERENT cwd with no ``cd`` into the repo and
-    requires it to resolve to the shadowing copy (this machine's env has one;
-    if it does not, the test asserts nothing and says so). The point is to
-    record that CWD is load-bearing, so a future CI step or scratch script that
-    changes directory cannot start certifying an installed copy.
+    Builds a DECOY `xdna_npu` package and runs an interpreter the way a
+    scratch script does (CWD outside the repo), which is when a shadowing
+    copy wins. This does not depend on this machine's env having a stale
+    install: the decoy IS the stale install, constructed deliberately.
+
+    Measured, and the reason both halves are asserted: from the repo root
+    the working tree wins (sys.path[0] == cwd), which is why CI is safe by
+    construction; from any other CWD the shadow wins.
     """
-    probe = subprocess.run(
-        [sys.executable, "-c", "import xdna_npu; print(xdna_npu.__file__)"],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-        timeout=60,
-    )
-    assert probe.returncode == 0, probe.stderr
-    resolved = Path(probe.stdout.strip()).resolve()
-    if resolved.is_relative_to(REPO_ROOT):
-        # No shadowing install in this interpreter: nothing to demonstrate, but
-        # the guard above still holds.
-        return
-    assert not resolved.is_relative_to(REPO_ROOT)
-    assert str(REPO_ROOT) not in str(resolved), resolved
+    decoy = tmp_path / "shadow"
+    (decoy / "xdna_npu").mkdir(parents=True)
+    (decoy / "xdna_npu" / "__init__.py").write_text("MARKER = 'decoy'\n")
+    cmd = [sys.executable, "-c", "import xdna_npu; print(xdna_npu.__file__)"]
 
+    # (a) from the repo root: the working tree wins.
+    here = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                          cwd=REPO_ROOT)
+    assert here.returncode == 0, here.stderr
+    assert Path(here.stdout.strip()).resolve() == REPO_ROOT / "xdna_npu" / "__init__.py", here.stdout
 
-def test_the_repo_root_is_where_the_suite_is_run():
-    """pytest's rootdir must be the repo: coverage, `pytest.ini`/`pyproject`
-    discovery and the citation checker all resolve paths relative to it (review
-    finding on #108: a CWD-relative checker path failed when pytest ran from
-    elsewhere)."""
-    assert Path.cwd() == REPO_ROOT, (
-        f"pytest was started from {Path.cwd()}; run it from the repo root so the "
-        "working tree, not an installed copy, is under test"
+    # (b) from elsewhere with the decoy on PYTHONPATH: the decoy wins, and that
+    # path is exactly what the guard above rejects. If import mechanics ever
+    # changed so the local tree still won, this assertion fails -- because the
+    # guard would then be passing vacuously.
+    shadow = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                            cwd=tmp_path, env={"PYTHONPATH": str(decoy)})
+    assert shadow.returncode == 0, shadow.stderr
+    got = Path(shadow.stdout.strip()).resolve()
+    assert got == (decoy / "xdna_npu" / "__init__.py").resolve(), got
+    assert got != REPO_ROOT / "xdna_npu" / "__init__.py", (
+        "the decoy did not shadow -- the guard above can no longer fail, so it "
+        "is vacuous and must be reported, not left silently green"
     )
