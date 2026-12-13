@@ -19,7 +19,7 @@ import numpy as np
 from . import __version__
 from .models import REGISTRY, resolve
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
-                        AutoBackend, compile_requested, NPU_BATCH)
+                        AutoBackend, compile_requested, NPU_BATCH, npu_device_node)
 
 
 # ─── formatting ──────────────────────────────────────────────────────────────
@@ -269,13 +269,21 @@ def cmd_list(args):
 
 def cmd_info(args):
     print(f"{_c('bold','xdna-embed')} device / backend status\n{'─'*44}")
-    # NPU device
-    present = npu_available()
-    print(f"  NPU device   : {NPU_DEVICE_NODE}")
+    # NPU device -- reported from the discovery result, not from a constant, so
+    # "no" is never printed next to a node found at another index (accel1), and
+    # a present-but-unusable node is not called usable.
+    node = npu_device_node()
+    present = bool(node)
+    print(f"  NPU device   : {node if node else _c('R', 'none found')}")
     print(f"  present      : {_c('G','yes') if present else _c('R','no')}")
     if present:
-        st = os.stat(NPU_DEVICE_NODE)
-        print(f"  perms        : {oct(st.st_mode & 0o777)}")
+        try:
+            st = os.stat(node)
+            print(f"  perms        : {oct(st.st_mode & 0o777)}")
+        except OSError as exc:
+            # A node can disappear between discovery and the stat (driver/udev
+            # reload); `info` is a report: it states the gap and continues.
+            print(f"  perms        : {_c('Y', f'unreadable ({exc.strerror})')}")
     # Accelerator (the #25 path: integrated Radeon via torch's ROCm/HIP build)
     gname = gpu_name()
     print(f"  accelerator  : {_c('G', gname) if gname else _c('R', 'none visible to torch')}")
@@ -299,7 +307,6 @@ def cmd_info(args):
 
 # ─── arg parser ──────────────────────────────────────────────────────────────
 
-NPU_DEVICE_NODE = "/dev/accel/accel0"  # mirror backends for cmd_info
 
 
 def build_parser():

@@ -779,3 +779,74 @@ def test_geometry_gate_runs_after_the_kernels_guard(monkeypatch):
     assert spec.max_seq != backends.NPU_MAX_SEQ, "test needs a seq-mismatched spec"
     with pytest.raises(RuntimeError, match="no compiled NPU kernels"):
         backends.NpuBackend(spec)
+
+
+# ─── one home for device discovery (#82: engine consumes xdna_npu) ───────────
+
+def test_engine_no_longer_hardcodes_a_device_node():
+    """The two mirrored constants (backends.py's constant and cli.py's literal
+    "mirror backends for cmd_info") are gone. A constant cannot answer "which
+    node exists" or "is it usable", so it must not exist at all."""
+    assert not hasattr(backends, "NPU_DEVICE_NODE")
+    assert not hasattr(cli, "NPU_DEVICE_NODE")
+    # no device path outside comments/docstrings, in either consumer
+    for path in ("engine/backends.py", "engine/cli.py"):
+        code = "".join(ln for ln in open(path) if not ln.lstrip().startswith("#"))
+        assert '"/dev/accel/accel0"' not in code, f"hardcoded node in {path}"
+
+
+def test_engine_delegates_discovery_to_xdna_npu(monkeypatch):
+    """The seam is xdna_npu.ioctl.find_device_node: stubbing IT must change what
+    engine reports. That is what makes it delegation rather than a copy -- and
+    it only holds because engine reaches the function through the module."""
+    import xdna_npu.ioctl as ioctl
+    monkeypatch.setattr(ioctl, "find_device_node", lambda: "/dev/accel/accel3")
+    assert backends.npu_device_node() == "/dev/accel/accel3"
+    assert backends.npu_available() is True
+
+
+def test_engine_reports_unusable_node_as_unavailable(monkeypatch):
+    """The behaviour a constant could not express: a node that exists but is
+    not read+writeable is NOT available (the driver would refuse it). The
+    xdna_npu glob + os.access(R|W) semantics must survive into engine."""
+    import xdna_npu.ioctl as ioctl
+    monkeypatch.setattr(ioctl, "find_device_node", lambda: None)
+    assert backends.npu_available() is False
+    with pytest.raises(RuntimeError, match="no accessible NPU device node"):
+        backends.NpuBackend(models.REGISTRY["minilm"])
+
+
+def test_cmd_info_prints_the_discovered_node(capsys, monkeypatch, tmp_path):
+    """Before #82 the line printed a constant regardless of what discovery found.
+    The reported node and its perms must come from the same single result."""
+    import xdna_npu.ioctl as ioctl
+    real = tmp_path / "accel9"
+    real.write_text("")          # stat-able stand-in for the device node
+    monkeypatch.setattr(ioctl, "find_device_node", lambda: str(real))
+    p = cli.build_parser()
+    cli.cmd_info(p.parse_args(["info"]))
+    out = capsys.readouterr().out
+    assert str(real) in out, "reported node must be the discovered one"
+    assert "perms" in out, "perms must come from the same node"
+
+
+def test_cmd_info_without_a_device(capsys, monkeypatch):
+    """Absence must be stated, not filled in with a guessed path."""
+    import xdna_npu.ioctl as ioctl
+    monkeypatch.setattr(ioctl, "find_device_node", lambda: None)
+    p = cli.build_parser()
+    cli.cmd_info(p.parse_args(["info"]))
+    out = capsys.readouterr().out
+    assert "none found" in out
+    assert "/dev/accel/accel0" not in out, "no phantom path when nothing exists"
+
+
+def test_cmd_info_survives_a_node_that_vanished(capsys, monkeypatch):
+    """A node can disappear between discovery and the stat (driver/udev reload).
+    `info` is a report: it must state the gap, not raise."""
+    import xdna_npu.ioctl as ioctl
+    monkeypatch.setattr(ioctl, "find_device_node",
+                        lambda: "/proc/self/no-such-accel-node")
+    p = cli.build_parser()
+    cli.cmd_info(p.parse_args(["info"]))
+    assert "unreadable" in capsys.readouterr().out

@@ -119,8 +119,12 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    (`bf16_backend`, `forward_bf16`, `qwen_forward`, `qwen_backend`) enabled by one
    `sys.path.insert` — ADR-0002. `tests/test_engine.py:676` also resolves a bare
    `import qwen_forward` *only because* that side effect already ran.
-2. `engine` duplicates `xdna_npu`'s device discovery rather than consuming it —
-   #82, to be resolved by deletion.
+2. `engine` depends on `xdna_npu` for device discovery: `engine/backends.py` imports
+   `xdna_npu.ioctl` and reaches `find_device_node()` **through the module attribute**
+   (not a bound import) so the upstream function stays a real seam. Legal because
+   `xdna_npu` never imports `engine` (no cycle) and `xdna_npu.ioctl` is stdlib-only
+   (~13 ms). Availability means readable AND writeable — the driver refuses an
+   unreadable node, so "the node exists" is not the same question.
 3. The compiled-M belief was coupling to a build artifact that nothing checked —
    resolved in #81 by deriving it once and asserting the registry against it
    device-free (`check_npu_geometry`). Note the frozen backends already failed *loudly*
