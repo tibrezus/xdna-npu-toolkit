@@ -72,7 +72,6 @@ def test_declared_lint_respects_the_frozen_boundary():
     pinned."""
     lint = declared("Lint")
     for frozen in ("serve", "iron"):
-        pat = rf"--select\s+\S*\bF\b\S*[^&|;]*.*\b{frozen}\b|{frozen}\b[^&|;]*--select\s+\S*\bF\b"
         step = [s for s in lint.split("&&") if re.search(rf"\b{frozen}\b", s)]
         assert step, f"{frozen} missing from the declared lint command entirely"
         assert "--select" in step[0], (
