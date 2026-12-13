@@ -59,6 +59,25 @@ def test_field_offsets_are_the_declared_order():
 
 # ─── device-node discovery ──────────────────────────────────────────────────
 
+# Discovery reads ioctl.DEV_ACCEL_GLOB, so a test can point it at a tmp tree
+# of stand-in nodes. One test uses a real chmod to prove the W_OK half of the
+# availability rule rather than patching os.access into agreement.
+
+
+def test_discovery_glob_matches_the_driver_node_paths():
+    """The glob PATTERN is what this pins: the driver exposes /dev/accel/accelN,
+    and a pattern that stops matching (typo, wrong directory) makes discovery
+    return None on a machine that has a device -- reported as "no NPU".
+    Stubbing glob in other tests means nothing there checks the pattern."""
+    import fnmatch
+
+    names = ["/dev/accel/accel0", "/dev/accel/accel1", "/dev/accel/accel12",
+             "/dev/accel/foo", "/dev/accelX", "/sys/class/accel/accel0"]
+    hits = [n for n in names if fnmatch.fnmatch(n, ioctl.DEV_ACCEL_GLOB)]
+    assert hits == ["/dev/accel/accel0", "/dev/accel/accel1",
+                    "/dev/accel/accel12"], hits
+
+
 def test_find_device_node_skips_an_unwritable_node(monkeypatch, tmp_path):
     """Sorted glob + os.access(R|W): the first *usable* node wins, and a node
     that exists but is not read+writeable must be skipped, not reported. The

@@ -24,6 +24,7 @@ import os
 from dataclasses import dataclass, field
 
 from .ioctl import (
+    DEV_ACCEL_BASE,
     AieInfo,
     FirmwareVersion,
     NpuIoctlError,
@@ -41,7 +42,8 @@ ACCEL_PCI_CLASS = 0x118000  # "Signal processing controller" / processing accele
 # made detection untestable without a device.
 _PCI_BASE = "/sys/bus/pci/devices"
 _ACCEL_SYSFS_GLOB = "/sys/class/accel/accel*"
-_DEV_ACCEL_BASE = "/dev/accel"          # node path built as <base>/<minor>
+# node path built as <DEV_ACCEL_BASE>/<minor> -- imported from ioctl.py, which
+# owns device discovery (#82), rather than restating the path here.
 _FIRMWARE_BASE = "/lib/firmware/amdnpu"  # <base>/<devid>_00/
 
 # device id -> (codename, xdna generation, aie family, nominal cols, nominal tops)
@@ -123,7 +125,7 @@ def _find_device_node_for(sysfs: str) -> str | None:
         real = os.path.realpath(link)
         if sysfs in real:
             minor = os.path.basename(link)
-            devpath = f"{_DEV_ACCEL_BASE}/{minor}"
+            devpath = f"{DEV_ACCEL_BASE}/{minor}"
             if os.path.exists(devpath):
                 return devpath
     return None

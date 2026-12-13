@@ -4,7 +4,7 @@ A fake sysfs tree under tmp_path drives the scan: the code reads sysfs by path,
 so real files with real contents exercise the real parsing, and no /sys or
 /dev/accel access is needed. Nothing here requires a device, root, or XRT.
 
-`_PCI_BASE`, `_ACCEL_SYSFS_GLOB`, `_DEV_ACCEL_BASE` and `_FIRMWARE_BASE` are
+`_PCI_BASE`, `_ACCEL_SYSFS_GLOB`, `_FIRMWARE_BASE` (plus `DEV_ACCEL_BASE`,
 module constants of `detect.py` (they used to be literals inlined inside function
 bodies, which made the scan untestable); overriding them injects a hardware
 state without monkeypatching os.listdir.
@@ -50,7 +50,7 @@ def fake_accel_sysfs(monkeypatch, tmp_path, minors, pci_base=None):
         target = os.path.join(base, addr)
         os.makedirs(target, exist_ok=True)
         (linkdir / minor).symlink_to(os.path.relpath(target, linkdir))
-    monkeypatch.setattr(detect, "_ACCEL_SYSFS_GLOB", str(linkdir / "accel*"))
+    monkeypatch.setattr(detect, "_ACCEL_SYSFS_GLOB", str(linkdir / "accel*"))  # noqa
     return linkdir
 
 
@@ -60,7 +60,7 @@ def fake_dev_nodes(monkeypatch, tmp_path, names):
     base.mkdir(parents=True, exist_ok=True)
     for n in names:
         (base / n).write_text("")
-    monkeypatch.setattr(detect, "_DEV_ACCEL_BASE", str(base))
+    monkeypatch.setattr(detect, "DEV_ACCEL_BASE", str(base))
     monkeypatch.setattr(detect, "find_device_node",
                         lambda: str(base / sorted(names)[0]) if names else None)
     return base

@@ -54,6 +54,12 @@ def _IOC(direction: int, type_: int, nr: int, size: int) -> int:
     )
 
 
+# Where the driver exposes the device. Public because this module is the single
+# home for device discovery (#82) and detect.py needs the same path to resolve
+# a sysfs minor to a node; they were duplicated literals before.
+DEV_ACCEL_BASE = "/dev/accel"
+DEV_ACCEL_GLOB = f"{DEV_ACCEL_BASE}/accel*"
+
 # DRM_IOCTL_BASE = 'd'; DRM_COMMAND_BASE = 0x40; DRM_AMDXDNA_GET_INFO = 7.
 # struct amdxdna_drm_get_info is 16 bytes (u32 + u32 + u64).
 DRM_IOCTL_AMDXDNA_GET_INFO = _IOC(_IOC_READ | _IOC_WRITE, ord("d"), 0x40 + 7, 16)
@@ -135,7 +141,7 @@ def find_device_node() -> str | None:
     glob is imported at module scope (it was imported inside this function) so
     the discovery seam is patchable in tests without a device (#86).
     """
-    for path in sorted(glob.glob("/dev/accel/accel*")):
+    for path in sorted(glob.glob(DEV_ACCEL_GLOB)):
         if os.access(path, os.R_OK | os.W_OK):
             return path
     return None

@@ -151,6 +151,92 @@ def test_status_answers_without_running(monkeypatch):
     assert st2["custom_op_lib"] == "/nope/sp/voe/lib/libcustom_op_library.so"
 
 
+# ─── runner.cpu_python_with_transformers: which interpreter runs the CPU path ─
+
+def test_cpu_python_prefers_the_first_candidate_that_imports(monkeypatch, tmp_path):
+    """Candidate precedence is a behavioural choice: the explicit 3.12 first,
+    then likely venvs, then the running interpreter last. It returns the FIRST
+    one whose `import transformers, onnxruntime` succeeds, so a stubbed
+    subprocess decides. Reordering the candidate list, or returning on the
+    first candidate regardless, is what would silently run the CPU reference
+    on the wrong stack."""
+    # /good arrives as a venv candidate, /bad is the running interpreter and
+    # sorts last; the 3.12 slot is empty.
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/good"])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: None)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+
+    probed = []
+
+    def fake_run(cmd, *a, **k):
+        probed.append(cmd[0])
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        r.returncode = 0 if cmd[0] == "/good" else 1
+        return r
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.sys, "executable", "/bad")
+    assert runner.cpu_python_with_transformers() == "/good", probed
+    # probed IN ORDER: the venv candidate must be tried before sys.executable
+    assert probed == ["/good"], probed
+
+
+def test_cpu_python_falls_back_to_the_current_interpreter(monkeypatch):
+    """Nothing imports transformers: return sys.executable so the caller gets a
+    clear ModuleNotFoundError from the real run, rather than an opaque 'no
+    python found' from the finder."""
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: [])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: None)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: False)
+    monkeypatch.setattr(runner.sys, "executable", "/current")
+    assert runner.cpu_python_with_transformers() == "/current"
+
+
+def test_a_failing_probe_does_not_abort_the_search(monkeypatch):
+    """One candidate raising (missing binary, timeout) must not end the search:
+    a later working interpreter is still returned."""
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/broken"])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: p)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(runner.sys, "executable", "/current")
+
+    def fake_run(cmd, *a, **k):
+        if cmd[0] == "/broken":
+            raise OSError("No such file")
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        r.returncode = 0
+        return r
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    # /broken raises, so the search continues and the working interpreter is
+    # returned -- an exception in one probe must not end the scan.
+    assert runner.cpu_python_with_transformers() == "/current"
+
+
+def test_duplicate_candidates_are_probed_once(monkeypatch):
+    """sys.executable is both an explicit last candidate and a possible venv
+    member; probing twice doubles the startup cost of every CPU run."""
+    monkeypatch.setattr(runner, "find_python312", lambda: "/same")
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/same"])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: p)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(runner.sys, "executable", "/same")
+    probed = []
+
+    def fake_run(cmd, *a, **k):
+        probed.append(cmd[0])
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        r.returncode = 1     # never imports: exercise the full scan
+        return r
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    assert runner.cpu_python_with_transformers() == "/same"
+    assert probed == ["/same"], probed
+
+
 # ─── enable.py ─────────────────────────────────────────────────────────────
 
 @pytest.fixture
