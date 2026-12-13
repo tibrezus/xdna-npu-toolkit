@@ -14,9 +14,10 @@ import argparse
 import json
 import os
 import subprocess
-import sys
 
 from . import __version__
+from .ansi import BLUE, BOLD, GREEN, RED, YELLOW
+from .ansi import c as _c  # the one colour vocabulary (#98)
 from .detect import detect
 from .embed import AMD_INDEX, INSTALL_TIMEOUT, probe_ep
 from .export_model import export_to_onnx
@@ -27,24 +28,11 @@ from .verdict import assess
 
 # --- formatting helpers --------------------------------------------------------
 
-GREEN, RED, YELLOW, BLUE, BOLD, RESET = (
-    "\033[32m", "\033[31m", "\033[33m", "\033[34m", "\033[1m", "\033[0m",
-)
+PASS, FAIL, WARN, INFO = "PASS", "FAIL", "WARN", "INFO"
 
 
 def _color_for(status: str) -> str:
     return {PASS: GREEN, FAIL: RED, WARN: YELLOW, INFO: BLUE}.get(status, "")
-
-
-PASS, FAIL, WARN, INFO = "PASS", "FAIL", "WARN", "INFO"
-
-
-def _use_color() -> bool:
-    return sys.stdout.isatty()
-
-
-def _c(text: str, color: str) -> str:
-    return f"{color}{text}{RESET}" if _use_color() else text
 
 
 def _box(title: str) -> None:

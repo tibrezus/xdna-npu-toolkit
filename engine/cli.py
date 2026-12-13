@@ -31,25 +31,17 @@ from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
 # a second home for one fact, #99 review). Without a bound a wedged backend
 # hangs `xdna-embed bench -b all` forever with no row and no diagnosis (#99).
 
+from xdna_npu.ansi import BOLD, CYAN, DIM, GREEN, RED, YELLOW
+from xdna_npu.ansi import c as _c  # the one colour vocabulary (#98)
+
 
 # ─── formatting ──────────────────────────────────────────────────────────────
 
-C = {
-    "R": "\033[31m", "G": "\033[32m", "Y": "\033[33m",
-    "B": "\033[34m", "M": "\033[35m", "C": "\033[36m",
-    "dim": "\033[2m", "bold": "\033[1m", "rst": "\033[0m",
-}
-
-
-def _c(code: str, s: str) -> str:
-    return f"{C[code]}{s}{C['rst']}" if sys.stdout.isatty() else s
-
-
 def banner(model: str, backend: str):
     sys.stderr.write(
-        f"\n{_c('bold', 'xdna-embed')} {_c('dim', f'v{__version__}')}  "
+        f"\n{_c('xdna-embed', BOLD)} {_c(f'v{__version__}', DIM)}  "
         f"AMD XDNA NPU embedding engine\n"
-        f"{_c('dim', '─' * 52)}\n"
+        f"{_c('─' * 52, DIM)}\n"
         f"  model    : {model}\n"
         f"  backend  : {backend}\n\n")
 
@@ -105,7 +97,7 @@ def cmd_embed(args):
     eng = _backend_for(args.backend, spec, use_compile=args.use_compile)
     texts = _read_inputs(args)
     sys.stderr.write(f"  input    : {len(texts)} text(s)\n")
-    sys.stderr.write(f"{_c('dim', '─' * 52)}\n")
+    sys.stderr.write(f"{_c('─' * 52, DIM)}\n")
 
     t0 = time.time()
     eng.warmup()
@@ -119,7 +111,7 @@ def cmd_embed(args):
     if isinstance(eng, AutoBackend):
         chosen = f"auto->{eng._last_choice}"
     sys.stderr.write(
-        f"  eval     : {eval_ms:>8.1f} ms  ({_c('C', chosen)})  "
+        f"  eval     : {eval_ms:>8.1f} ms  ({_c(chosen, CYAN)})  "
         f"[{eval_ms/max(len(texts),1)*1000:.1f} us/text]\n")
     sys.stderr.write(f"  dim      : {vecs.shape[1]}\n\n")
 
@@ -280,21 +272,21 @@ def cmd_list(args):
             npu_state += " (no device)"
         print(f"{s.alias:<14} {s.hf_id:<46} {s.dim:>5} {s.pooling:<11} {npu_state:<5}")
     print()
-    print(_c("dim", "Models with an NPU adapter name have compiled bf16 GEMM kernels "
+    print(_c("Models with an NPU adapter name have compiled bf16 GEMM kernels "
                      "and run on the NPU. Others are CPU-only (use --backend cpu). "
                      "Arbitrary HuggingFace ids also work on CPU, e.g. "
                      "-m intfloat/multilingual-e5-small."))
 
 
 def cmd_info(args):
-    print(f"{_c('bold','xdna-embed')} device / backend status\n{'─'*44}")
+    print(f"{_c('xdna-embed', BOLD)} device / backend status\n{'─'*44}")
     # NPU device -- reported from the discovery result, not from a constant, so
     # "no" is never printed next to a node found at another index (accel1), and
     # a present-but-unusable node is not called usable.
     node = npu_device_node()
     present = bool(node)
-    print(f"  NPU device   : {node if node else _c('R', 'none found')}")
-    print(f"  present      : {_c('G','yes') if present else _c('R','no')}")
+    print(f"  NPU device   : {node if node else _c('none found', RED)}")
+    print(f"  present      : {_c('yes', GREEN) if present else _c('no', RED)}")
     if present:
         try:
             st = os.stat(node)
@@ -302,23 +294,23 @@ def cmd_info(args):
         except OSError as exc:
             # A node can disappear between discovery and the stat (driver/udev
             # reload); `info` is a report: it states the gap and continues.
-            print(f"  perms        : {_c('Y', f'unreadable ({exc.strerror})')}")
+            print(f"  perms        : {_c(f'unreadable ({exc.strerror})', YELLOW)}")
     # Accelerator (the #25 path: integrated Radeon via torch's ROCm/HIP build)
     gname = gpu_name()
-    print(f"  accelerator  : {_c('G', gname) if gname else _c('R', 'none visible to torch')}")
+    print(f"  accelerator  : {_c(gname, GREEN) if gname else _c('none visible to torch', RED)}")
     # memlock (needed for NPU access)
     try:
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
         ok = (soft == resource.RLIM_INFINITY or soft == -1)
-        print(f"  memlock      : {soft}  {_c('G','OK') if ok else _c('Y','UNLIMITED needed (run under login shell / pam_limits)')}")
+        print(f"  memlock      : {soft}  {_c('OK', GREEN) if ok else _c('UNLIMITED needed (run under login shell / pam_limits)', YELLOW)}")
     except Exception:
         pass
     print()
     print("  compiled NPU models:")
     for s in REGISTRY.values():
         if s.npu:
-            print(f"    - {s.alias:<12} (adapter: {s.npu})  {_c('G','ready') if present else _c('Y','device missing')}")
+            print(f"    - {s.alias:<12} (adapter: {s.npu})  {_c('ready', GREEN) if present else _c('device missing', YELLOW)}")
     print()
     print(_c("dim", "Tip: run `xdna-npu doctor` for the full stack diagnostic, "
                      "`xdna-npu enable` (root) to fix memlock/power."))
