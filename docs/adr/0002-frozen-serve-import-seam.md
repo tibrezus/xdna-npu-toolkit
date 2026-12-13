@@ -29,17 +29,22 @@ no connection to the change that caused it.
 so `serve` is nominally an installed package and the clean form
 `from serve.qwen_forward import forward` should need no path surgery at all.
 It does not work today because the frozen files import **each other by bare
-name** (`serve/forward_bf16.py` imports `fast_kernel`), and making them
-self-relative means editing frozen files.
+name** (`serve/qwen_backend.py` and `serve/bf16_backend.py` both do
+`from fast_kernel import FastNpuKernel`), which only resolves when the
+`serve/` directory itself is on `sys.path`. Measured scope: the production import
+closure is 5 modules (`bf16_backend`, `forward_bf16`, `qwen_backend`,
+`qwen_forward`, `fast_kernel`) and exactly **2** files would need a rewrite — not
+the ~30 mutual imports across all of `serve/`, which only its own benchmarks use
+and are irrelevant to production.
 
 ## Decision
 
 **Option (b) — keep the shim, make it explicit.** A single named module
 (`engine/_frozen_seam.py`) whose only job is to make the frozen tree importable,
-with a docstring stating what it enables, why the hack is necessary, and that it
-exists because frozen files import by bare name. `backends.py` and the test that
-leans on it both reference the seam by name, so the dependency is visible at each
-call site instead of being an import-order accident.
+whose docstring states what it enables, why the hack is necessary, the measured
+scope of option (a), and the shadowing hazard it creates. `engine/backends.py`
+imports it at the top of its import block, so the coupling is visible where the
+frozen modules are used instead of being an invisible side effect.
 
 **Rejected — option (a): a narrow exception to the freeze.** Editing one import
 line per frozen file (`from .fast_kernel import …`) would remove the hack entirely
@@ -51,17 +56,23 @@ puncturing for one import line. Revisit if a future decision lifts the freeze.
 
 ## Consequences
 
-- The coupling becomes **declarable**: anyone importing frozen code must
-  `from ._frozen_seam import ...` (or call its setup), so `git grep` finds every
-  consumer. Today there are six lazy imports plus one accidental one, and only a
-  careful reading of `backends.py` reveals them.
+- The coupling becomes **declarable**: `grep -rn _frozen_seam engine/` finds the
+  one consumer site, and `grep -rn "serve" engine/*.py` should find no other
+  `sys.path` manipulation. Today there were seven lazy frozen imports plus one
+  accidental one in the tests, discoverable only by reading `backends.py`.
 - `engine` must not gain new bare-name frozen imports that bypass the seam;
-  reviewers check against this ADR.
-- The seam is repo-location-dependent (`<pkg>/../serve`), so it works from a
-  source checkout, not from an installed wheel. That is already true today
-  (`sys.path.insert` of a repo-relative path); no regression. If installed-package
-  use becomes a requirement, that needs a new decision — the frozen import graph
-  is the blocker, not the path maths.
+  reviewers check against this ADR. `tests/test_engine.py` now declares the
+  dependency at the use site rather than relying on the module's import order
+  (measured: a bare `import qwen_forward` in a fresh interpreter fails with
+  `No module named 'qwen_forward'`).
+- The seam is **location-independent**: the directory is derived from the
+  importing package (`<pkg>/../serve`), so it resolves from a source checkout *and*
+  from an installed wheel — measured in both layouts (a fake site-packages copy
+  resolved `qwen_forward` at `site-packages/serve/qwen_forward.py`). An earlier
+  draft of this ADR claimed it "works from a source checkout, not from an installed
+  wheel": **wrong**, corrected here rather than silently. Position 0 in `sys.path`
+  is what makes the local tree win when both a wheel and a checkout are present
+  (also measured).
 - Weight resolution remains duplicated on purpose: production has
   `engine/backends.py:292-300` (`XDNA_WEIGHTS_<ALIAS>` → `XDNA_HOME/weights/<alias>`
   → HF cache) while `serve/qwen_forward.find_weights` has the frozen variant.

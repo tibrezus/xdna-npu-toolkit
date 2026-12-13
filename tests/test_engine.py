@@ -7,6 +7,10 @@ choice, the compiled-kernel/weights contract, and the server's single-worker
 micro-batcher.
 """
 import importlib
+import importlib.util
+import os
+import re
+import sys
 import json
 import inspect
 import threading
@@ -674,6 +678,12 @@ def test_qwen_weights_resolver_precedence(tmp_path, monkeypatch):
     read as "not found" whenever XDNA_HOME or HF_HOME was relocated -- which is
     exactly what containers/npu-stack does. The resolver must honour both.
     """
+    # Declared dependency, not an inherited one. A bare `import qwen_forward`
+    # in a fresh interpreter fails ("No module named 'qwen_forward'" -- measured),
+    # so this test resolves only because this module imports engine.backends at
+    # line 20, which pulls the seam. Importing the seam here makes the need
+    # visible at the use site instead of relying on module import order.
+    from engine import _frozen_seam  # noqa: F401
     import qwen_forward as qf
 
     def touch(rel):
@@ -1024,3 +1034,52 @@ def test_driver_matches_the_pre_refactor_loop_exactly():
             assert a.shape == b.shape == (n, 4), (batch, n, a.shape, b.shape)
             assert np.array_equal(a, b), f"driver differs from the old loop at batch={batch} n={n}"
             assert f1.shapes == f2.shapes, "forward must see identical shapes"
+
+
+# ─── the frozen serve/ seam (#85: one named mechanism, no hidden side effect) ─
+
+def test_only_the_seam_touches_sys_path_for_serve():
+    """engine/backends.py used to compute and insert the serve/ path itself, which
+    made the coupling invisible at the use sites. Now exactly one module may do
+    it, and every other engine file must go through it."""
+    import pathlib
+    engine = pathlib.Path(__file__).resolve().parent.parent / "engine"
+    offenders = []
+    for f in engine.glob("*.py"):
+        if f.name == "_frozen_seam.py":
+            continue
+        for i, ln in enumerate(f.read_text().splitlines(), 1):
+            if ln.lstrip().startswith("#"):
+                continue
+            code = ln.split("#")[0]
+            if "sys.path" in code and "serve" in code:
+                offenders.append(f"{f.name}:{i}: {code.strip()}")
+            if re.search(r"\b_SERVE\b", code):
+                offenders.append(f"{f.name}:{i}: _SERVE")
+    assert not offenders, "sys.path surgery for serve/ outside the seam: " + \
+        "; ".join(offenders)
+
+
+def test_seam_is_idempotent_and_named():
+    """Double import must not duplicate the path entry (the old shim guarded on
+    `not in sys.path`; the seam keeps that and names the directory so the effect
+    is assertable)."""
+    from engine import _frozen_seam
+    p = _frozen_seam.FROZEN_SERVE_DIR
+    before = sys.path.count(p)
+    importlib.reload(_frozen_seam)
+    assert sys.path.count(p) == before == 1, sys.path.count(p)
+    assert p.endswith(os.sep + "serve") or p.endswith("/serve"), p
+
+
+def test_frozen_modules_resolve_through_the_seam():
+    """The seam must make the frozen modules engine consumes *resolvable* (a
+    find_spec hit inside the frozen dir) -- not importable here: bf16_backend and
+    qwen_backend import pyxrt, which the CI/host python lacks. find_spec does not
+    execute the module, so this stays device-free and XRT-free."""
+    from engine import _frozen_seam  # noqa: F401  (performs the coupling)
+    for name in ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward"):
+        spec = importlib.util.find_spec(name)
+        assert spec is not None, f"{name} not resolvable through the seam"
+        assert spec.origin.startswith(_frozen_seam.FROZEN_SERVE_DIR), (
+            name, spec.origin)
