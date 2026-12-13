@@ -71,20 +71,22 @@ def test_no_dead_helpers_in_embed():
 def test_no_cross_module_private_imports():
     """An underscore means "not part of the interface". runner.py and cli.py used
     to import _find_python312 / _cpu_python_with_transformers across the package
-    boundary -- three call sites contradicting the private marker. This test scans
-    the package so it cannot drift back in."""
+    boundary -- three call sites contradicting the marker, one of them via a
+    MULTILINE import list, which a line-by-line regex cannot see. So this uses
+    the AST: every ImportFrom whose module is inside the package must not name
+    a private symbol."""
+    import ast
     import pathlib
-    import re as _re
+
     pkg = pathlib.Path(__file__).resolve().parent.parent / "xdna_npu"
     offenders = []
     for f in pkg.glob("*.py"):
-        for i, ln in enumerate(f.read_text().splitlines(), 1):
-            m = _re.match(r"\s*from \.\w+ import \(?\s*(_\w+)", ln)
-            if m:
-                offenders.append(f"{f.name}:{i}: {m.group(1)}")
-            m2 = _re.match(r"\s*from \.\w+ import (_\w+)", ln)
-            if m2:
-                offenders.append(f"{f.name}:{i}: {m2.group(1)}")
+        tree = ast.parse(f.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1:
+                for a in node.names:
+                    if a.name.startswith("_") and not a.name.startswith("__"):
+                        offenders.append(f"{f.name}:{node.lineno}: {a.name}")
     assert not offenders, "cross-module private import: " + "; ".join(offenders)
 
 
