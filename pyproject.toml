@@ -13,14 +13,24 @@ name = "xdna-npu-toolkit"
 dynamic = ["version"]
 description = "Detect, validate, enable and assess the AMD XDNA NPU on Linux."
 readme = "README.md"
-# Floor-claim scope (#97): this describes the SHIPPED packages (engine/,
-# xdna_npu/) only. scripts/check_doc_citations.py needs tomllib (3.11+) but is
-# dev tooling, not in the wheel. The claim is verified against every shipped
-# module by tests/test_packaging.py (AST at this feature_version plus named
-# 3.9+-only stdlib APIs); runtime behaviour below 3.12, the CI interpreter, is
-# exercised nowhere. The serve extra's own wheels (torch, huggingface_hub>=2.6)
-# declare higher floors -- their metadata's claim, not this one.
-requires-python = ">=3.8"
+# Floor claim (#97, re-decided on #115 review): >=3.9. The previous >=3.8 was
+# not merely unverified, it was FALSE: engine/cli.py's three --compile flags
+# use argparse.BooleanOptionalAction (3.9+) unconditionally, so `xdna-embed
+# --help` raised AttributeError on 3.8. Nothing is gained by a floor nobody
+# can install under, so the raise IS the root-cause fix, not a workaround.
+# Scope: the 18 modules of engine/ + xdna_npu/ -- the packages this repo
+# authors and this claim describes. serve/ ships in the wheel too but is
+# frozen measurement provenance (ADR-0001): it may not be rewritten, so its
+# syntax floor can be neither claimed nor fixed here -- excluded for that
+# stated reason, not out of forgetfulness. scripts/ needs tomllib (3.11+) and
+# is dev tooling, not in the wheel. Verified by tests/test_packaging.py: AST
+# parse at this feature_version plus named checks for post-3.8 APIs, each
+# compared against THIS floor; runtime behaviour below 3.12, the CI
+# interpreter, is exercised nowhere. Dependency floors are the wheels' own
+# metadata (e.g. current huggingface_hub 2.x needs >=3.10); below that, uv's
+# fork resolution picks older dependency versions per interpreter, recorded
+# in uv.lock.
+requires-python = ">=3.9"
 license = {text = "MIT"}
 authors = [{name = "Tiberiu Rezus"}]
 keywords = ["amd", "ryzen-ai", "npu", "xdna", "amdxdna", "xrt", "phoenix", "strix"]
@@ -42,13 +52,19 @@ serve = [
     "numpy",
     "torch",
     "transformers",
-    # Direct import: engine/backends.py snapshot_download (Qwen weights
-    # fallback). Until #97 it resolved only transitively via transformers, so
-    # a transformers release dropping it would break weight download with no
-    # pin to blame. Floor = measured working: 2.6.0 (suite env) and 2.7.0
-    # (clean venv); snapshot_download(repo_id, allow_patterns) is stable
-    # across 2.x.
-    "huggingface_hub>=2.6",
+    # Direct import: engine/backends.py _Bert384Adapter._resolve_weights does
+    # snapshot_download(repo_id, allow_patterns=...) -- the bert384 weights
+    # fallback. NOT the Qwen path: that is the frozen serve/qwen_forward.
+    # find_weights, and naming it here was a review-caught doc drift. Until
+    # #97 the import resolved only transitively via transformers, so a
+    # transformers release dropping it would break weight download with no
+    # dependency entry to blame -- hence it is declared, but UNVERSIONED: the
+    # called API is stable since 0.x, so no measurable floor exists (the
+    # previous ">=2.6" was invented and, worse, unsatisfiable: hub 2.x
+    # metadata needs Python>=3.10, which broke uv lock for every older
+    # interpreter). uv's fork resolution gives each interpreter the newest
+    # hub it allows; uv.lock records which.
+    "huggingface_hub",
     "safetensors",
     "tokenizers",
     "ml_dtypes",   # bfloat16 numpy dtype
@@ -68,13 +84,15 @@ Issues = "https://github.com/tibrezus/xdna-npu-toolkit/issues"
 [tool.setuptools]
 packages = ["xdna_npu", "engine", "serve"]
 
-# PEP 561 markers. Both production packages annotate their public surface;
-# consumers' type checkers must be told that (#97). Measured on the current
-# toolchain the wheel ships these even without the table (recent setuptools
-# auto-includes PEP 561 files), so the table is the EXPLICIT declaration:
-# it covers setuptools versions within the >=61 build floor that do not
-# auto-include, and survives a default change. Verified against the built
-# wheel's file list, not just this config (tests/test_packaging.py).
+# PEP 561 markers. Both production packages annotate their public surface,
+# so consumers' type checkers must be told that (#97). Kept ONLY as the
+# explicit declaration for setuptools versions within the >=61 build floor
+# that do not auto-include PEP 561 files -- a floor pin, deliberately NOT a
+# load-bearing statement about current builds: measured on the current
+# toolchain the wheel ships both markers even without this table (recent
+# setuptools auto-includes them; deleting the table changes nothing in the
+# artifact, only this config check). Verified against the built wheel's file
+# list, not just this config (tests/test_packaging.py).
 [tool.setuptools.package-data]
 "engine" = ["py.typed"]
 "xdna_npu" = ["py.typed"]

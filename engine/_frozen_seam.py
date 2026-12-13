@@ -18,7 +18,9 @@ not work, because the frozen modules import *each other by bare name*:
 ``from fast_kernel import FastNpuKernel``, which only resolves when the ``serve/``
 directory itself is on the path. (Measured: with ``serve`` importable as a package
 but the directory absent from ``sys.path``, ``import serve.qwen_backend`` raises
-``ModuleNotFoundError: No module named 'fast_kernel'``.)
+``ModuleNotFoundError: No module named 'fast_kernel'``.) The allowlist of bare
+frozen-name imports this seam exists to serve is the ``SEAM_IMPORTS`` constant
+below -- one home, consumed by ``tests/test_packaging.py``'s shadowing guard.
 
 WHY NOT JUST FIX THE IMPORTS IN ``serve/`` (ADR-0002, option a). Rewriting those
 two lines to ``from .fast_kernel import ...`` would delete the shim and is
@@ -47,6 +49,19 @@ from __future__ import annotations
 
 import os
 import sys
+
+# The ONE allowlist of bare frozen-name imports the seam exists to serve
+# (ADR-0002); keys are repo-relative file paths, values the serve/ module
+# names that file may import bare. tests/test_packaging.py derives its
+# shadowing guard from THIS constant -- extending the seam means editing it
+# here, never a copy in the test. (The five-module import closure named in
+# the docstring above is the same fact from the other side: fast_kernel is
+# imported only BY the frozen files, so it is reachable, not importable.)
+SEAM_IMPORTS: dict[str, frozenset[str]] = {
+    "engine/backends.py": frozenset(
+        ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward")
+    ),
+}
 
 # <repo>/serve, resolved relative to this file (engine/), not the caller's cwd,
 # so the seam works from any working directory.
