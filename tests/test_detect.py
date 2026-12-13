@@ -258,18 +258,39 @@ def test_two_accelerators_do_not_share_a_node(monkeypatch, tmp_path):
 
 
 def test_a_prefixing_address_does_not_steal_another_blocks_node(monkeypatch, tmp_path):
-    """Containment is checked on PATH SEGMENTS, not as a bare substring. An
-    address that merely PREFIXES another (0000:c8:00.1 vs 0000:c8:00.1x) must
-    not claim the longer block's accel node -- a substring test would match,
-    and detection would hand the NPU another accelerator's node."""
-    base = fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1x": NPU}, name="pre")
-    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1x"}, pci_base=base)
-    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
-    # ask about the SHORTER address: it has no class link, so no node
+    """Containment is checked on PATH SEGMENTS, not as a bare substring.
+
+    Both addresses exist as canonical siblings, and the class link belongs to
+    the LONGER one (0000:c8:00.10). Asking for the SHORTER address (0000:c8:00.1)
+    resolves inside the same tree, so its path IS a substring of the longer
+    block's link target -- a substring test would claim the wrong node. Sibling
+    addresses are what make the prefix relation real; making the shorter one
+    absent (an earlier draft) left realpath() a no-op and could not distinguish
+    the two implementations."""
+    base = fake_pci(monkeypatch, tmp_path, {
+        "0000:c8:00.1": ("0x118000", "0x1022", "0x1502", None),    # no node for it
+        "0000:c8:00.10": ("0x118000", "0x1022", "0x1502", None),
+    }, name="pre")
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel1": "0000:c8:00.10"}, pci_base=base)
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel1"])
+    assert detect._find_device_node_for(f"{base}/0000:c8:00.1") is None, \
+        "the shorter address must not match the longer block's link"
+    assert detect._find_device_node_for(f"{base}/0000:c8:00.10") == \
+        str(tmp_path / "dev" / "accel" / "accel1")
+
+
+def test_a_matching_link_without_a_node_is_not_reported_as_a_node(monkeypatch, tmp_path):
+    """The class link can exist while /dev/accel/<minor> does not (the char
+    device is created by a later udev action). Returning the path anyway gives
+    callers a node that os.open() cannot open -- the guard is what lets the
+    generic fallback, or a clean None, take over."""
+    base = fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU}, name="nope")
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"}, pci_base=base)
+    # deliberately NO node file under dev/accel
+    (tmp_path / "dev" / "accel").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(detect, "DEV_ACCEL_BASE", str(tmp_path / "dev" / "accel"))
+    monkeypatch.setattr(detect, "find_device_node", lambda: None)
     assert detect._find_device_node_for(f"{base}/0000:c8:00.1") is None
-    # the longer address still resolves
-    assert detect._find_device_node_for(f"{base}/0000:c8:00.1x") == \
-        str(tmp_path / "dev" / "accel" / "accel0")
 
 
 def test_node_falls_back_when_sysfs_does_not_match(monkeypatch, tmp_path):
