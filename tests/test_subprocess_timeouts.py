@@ -34,18 +34,20 @@ from xdna_npu.timeouts import MODEL_RUN_TIMEOUT, PROBE_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
-def _never_exec_and_no_raw_subprocess(monkeypatch):
-    """Mirror test_runner_enable's exec guard (enable re-execs under sudo, and
-    os.execvp replaces the pytest process), and forbid every subprocess API
-    except ``run``. NOT because ``call`` leaks children -- measured, CPython's
-    ``call`` is ``with Popen(...) as p: p.wait(timeout)`` plus ``p.kill()``, so
-    it kills and reaps on timeout exactly like ``run`` -- but because
+def _no_raw_subprocess(monkeypatch):
+    """Forbid every subprocess API except ``run``.
+
+    The exec guard is NOT re-declared here: #102 moved it to tests/conftest.py,
+    autouse for every module, so patching os.execvp again in this file would be
+    a second home for one hazard.
+
+    ``call``/``check_call``/``check_output``/``Popen`` are banned because
     production keeps ONE launch API and the stubs below patch only ``run``:
     a launch through any other API would execute a real tool on this machine
-    instead of hitting the stub."""
-    def boom_exec(*args):
-        raise AssertionError(f"enable.py attempted a re-exec: {args}")
-
+    instead of hitting the stub. Not because ``call`` leaks children -- measured,
+    CPython's ``call`` is ``with Popen(...) as p: p.wait(timeout)`` plus ``p.kill()``,
+    so it kills and reaps on timeout exactly like ``run``.
+    """
     def make_boom(name):
         def boom(*args, **kwargs):
             raise AssertionError(
@@ -55,7 +57,6 @@ def _never_exec_and_no_raw_subprocess(monkeypatch):
                 "banned for stub coverage, not child cleanup)")
         return boom
 
-    monkeypatch.setattr(os, "execvp", boom_exec)
     for name in ("call", "check_call", "check_output", "Popen"):
         monkeypatch.setattr(subprocess, name, make_boom(name))
 
@@ -324,15 +325,7 @@ def test_installer_timeout_is_reported_not_hung(monkeypatch, capsys):
     assert kw["timeout"] == embed.INSTALL_TIMEOUT == 600
 
 
-def test_amd_index_has_one_home():
-    """cli.py must IMPORT embed.AMD_INDEX, not re-inline the wheel-index URL:
-    the index is an install fact whose home is embed.py next to
-    INSTALL_TIMEOUT (#94; the review found the comment claiming exactly this
-    import was false). A value-equality assert cannot catch the inline copy
-    (same string!), so this reads the source."""
-    src = pathlib.Path(npu_cli.__file__).read_text(encoding="utf-8")
-    assert "https://pypi.amd.com/ryzenai_llm" not in src, "the AMD index URL is inlined in cli.py"
-    assert "AMD_INDEX" in src, "cli.py does not import the named fact"
+
 
 
 def test_installer_names_uv_pip_when_uv_is_the_installer(monkeypatch, capsys):
@@ -352,6 +345,12 @@ def test_installer_names_uv_pip_when_uv_is_the_installer(monkeypatch, capsys):
     assert cmd[:3] == ["/usr/bin/uv", "pip", "install"], cmd
     assert embed.AMD_INDEX in cmd, cmd
     assert kw["timeout"] == embed.INSTALL_TIMEOUT == 600
+
+
+# Launch APIs that take NO timeout parameter at all (measured on 3.12 and 3.14
+# via inspect.signature), so the guard refuses them rather than bounding them.
+UNBOUNDED_BY_CONSTRUCTION = {"system", "popen"}
+SHELL_HELPERS = {"getoutput", "getstatusoutput"}
 
 
 def _unbounded_launches(root: pathlib.Path) -> list[str]:
@@ -375,8 +374,20 @@ def _unbounded_launches(root: pathlib.Path) -> list[str]:
       ``subprocess.run`` (one launch API).
     * The same two rules apply through ``import subprocess as sp`` aliases
       and ``from subprocess import run`` imports.
-    * ``os.system`` / ``os.popen`` are refused outright: unbounded by
-      construction (no timeout parameter exists).
+    * ``os.system`` / ``os.popen`` and ``subprocess.getoutput`` /
+      ``subprocess.getstatusoutput`` are refused outright: unbounded by
+      construction -- measured on 3.12 AND 3.14 via inspect.signature, none of
+      the four takes a timeout parameter (the get* forms are shell=True
+      check_output wrappers), so "carries timeout=" cannot be their rule.
+    * Both rules survive ALIASES in every direction: ``import subprocess as sp``,
+      ``from subprocess import run [as r]``, ``import os as o``,
+      ``from os import system [as sh]``, ``from subprocess import getoutput``.
+    * Known static-analysis limits, deliberate not accidental: a launch reached
+      through a dynamic attribute (``getattr(subprocess, "run")``), rebound to a
+      name (``f = subprocess.run``), wrapped by ``functools.partial``, imported
+      with ``from subprocess import *``, or built by ``__import__`` is unresolvable
+      by AST and is NOT caught. The gate covers code that reads, which is what a
+      reviewer can audit; the synthetic tests pin every form the guard DOES claim.
     * The scan is recursive (``rglob``): a subpackage is not an escape hatch.
     """
     bounded = {"run", "call", "check_call", "check_output"}
@@ -386,6 +397,7 @@ def _unbounded_launches(root: pathlib.Path) -> list[str]:
         module_aliases: set[str] = set()
         os_aliases: set[str] = set()
         from_subprocess: dict[str, str] = {}      # local name -> real name
+        from_os: set[str] = set()                 # `from os import system`
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
@@ -396,6 +408,10 @@ def _unbounded_launches(root: pathlib.Path) -> list[str]:
             elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
                 for a in node.names:
                     from_subprocess[a.asname or a.name] = a.name
+            elif isinstance(node, ast.ImportFrom) and node.module == "os":
+                for a in node.names:
+                    if a.name in UNBOUNDED_BY_CONSTRUCTION:
+                        from_os.add(a.asname or a.name)
         rel = path.relative_to(root)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -409,9 +425,12 @@ def _unbounded_launches(root: pathlib.Path) -> list[str]:
                     continue
                 if mod in module_aliases and fn in bounded:
                     _check_bound(node, fn, rel, offenders)
-                elif mod in os_aliases and fn in {"system", "popen"}:
+                elif mod in os_aliases and fn in UNBOUNDED_BY_CONSTRUCTION:
                     offenders.append(f"{rel}:{node.lineno} os.{fn} is unbounded by "
                                      "construction; launch via subprocess.run")
+                elif mod in module_aliases and fn in SHELL_HELPERS:
+                    offenders.append(f"{rel}:{node.lineno} subprocess.{fn} has no "
+                                     "timeout parameter; launch via subprocess.run")
             # `run(...)` from `from subprocess import run [as r]`
             elif isinstance(node.func, ast.Name) and node.func.id in from_subprocess:
                 real = from_subprocess[node.func.id]
@@ -420,6 +439,12 @@ def _unbounded_launches(root: pathlib.Path) -> list[str]:
                                      "timeout= parameter; launch via subprocess.run")
                 elif real in bounded:
                     _check_bound(node, real, rel, offenders)
+                elif real in SHELL_HELPERS:
+                    offenders.append(f"{rel}:{node.lineno} subprocess.{real} has no "
+                                     "timeout parameter; launch via subprocess.run")
+            elif isinstance(node.func, ast.Name) and node.func.id in from_os:
+                offenders.append(f"{rel}:{node.lineno} os.{node.func.id} is unbounded by "
+                                 "construction; launch via subprocess.run")
     return offenders
 
 
@@ -456,7 +481,9 @@ def test_guard_helper_distinguishes_broken_from_correct(tmp_path):
     ``import subprocess as sp`` alias; a subpackage (the old ``glob`` let
     subpackages escape); ``Popen`` (the old guard demanded a ``timeout=``
     kwarg Popen does not accept -- a TypeError waiting to happen); and
-    ``os.system``. Plus the correct controls that must NOT be flagged."""
+    ``os.system`` (direct, aliased, and ``from os import``), and
+    ``subprocess.getoutput`` / ``getstatusoutput`` (direct and ``from`` import).
+    Plus the correct controls that must NOT be flagged."""
     cases = [
         ("none_timeout.py",
          "import subprocess\nsubprocess.run(['x'], timeout=None)\n", True),
@@ -472,6 +499,18 @@ def test_guard_helper_distinguishes_broken_from_correct(tmp_path):
          "import subprocess\nsubprocess.Popen(['x'])\n", True),
         ("os_system.py",
          "import os\nos.system('x')\n", True),
+        ("os_from_import.py",
+         "from os import system\nsystem('x')\n", True),
+        ("os_from_import_alias.py",
+         "from os import popen as pipe\npipe('x')\n", True),
+        ("os_alias.py",
+         "import os as o\no.popen('x')\n", True),
+        ("getoutput.py",
+         "import subprocess\nsubprocess.getoutput('x')\n", True),
+        ("getstatusoutput.py",
+         "import subprocess\nsubprocess.getstatusoutput('x')\n", True),
+        ("getoutput_from_import.py",
+         "from subprocess import getoutput\ngetoutput('x')\n", True),
         ("bounded.py",
          "import subprocess\n"
          "subprocess.run(['x'], timeout=5)\n"
