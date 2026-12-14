@@ -621,10 +621,13 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                 if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
                     src = node.iter
                     if isinstance(src, (ast.List, ast.Tuple)):
-                        looped[node.target.id] = {
+                        # UNION: two loops over the same target in one scope
+                        # both bind it, and the last one must not mask the
+                        # first (same single-value mistake as the alias map).
+                        looped.setdefault(node.target.id, set()).update(
                             e.value for e in src.elts
                             if isinstance(e, ast.Constant)
-                            and isinstance(e.value, str)}
+                            and isinstance(e.value, str))
             for node in scope:
                 # AnnAssign has `target` (singular); Assign has `targets`.
                 if isinstance(node, ast.Assign):
@@ -655,10 +658,15 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
             for _ in range(len(aliases) + len(names) + 2):
                 changed = False
                 for t, srcs in aliases.items():
-                    merged = names.setdefault(t, set())
+                    # COPY before comparing: setdefault returns the SAME object
+                    # stored in names[t], so `merged |= ...` mutates it in
+                    # place and `merged != names[t]` is then ALWAYS False --
+                    # the loop silently becomes a single pass and a 2-hop
+                    # chain written out of order (c = b before b = a) is missed.
+                    merged = set(names.get(t, set()))
                     for src in srcs:
                         merged |= names.get(src, set())
-                    if merged != names[t]:
+                    if merged != names.get(t, set()):
                         names[t] = merged
                         changed = True
                 if not changed:
@@ -860,9 +868,20 @@ def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
         ("alias_clobber.py",
          'import subprocess\nbad = ["ldd"]\nif True:\n    probe = ["/usr/bin/real"]\n'
          'else:\n    probe = bad\nsubprocess.run(probe)\n', True),
+        # bare source FIRST, absolute SECOND: a single stored alias keeps only
+        # the LAST source, so the bare candidate disappears and the launch
+        # reads clean -- exactly the FALSE NEGATIVE the SET exists for.
         ("alias_two_sources.py",
-         'import subprocess\na = ["/usr/bin/x"]\nb = ["rocminfo"]\nprobe = a\n'
+         'import subprocess\na = ["rocminfo"]\nb = ["/usr/bin/x"]\nprobe = a\n'
          'probe = b\nsubprocess.run(probe)\n', True),
+        # a 2-hop chain written OUT OF ORDER: c = b appears before b = a, so
+        # resolution needs a real fixed point, not one pass.
+        ("alias_multihop.py",
+         'import subprocess\na = ["ldd"]\nif True:\n    c = b\nelse:\n    c = ["/x"]\n'
+         'b = a\nsubprocess.run(c)\n', True),
+        ("loop_two_targets.py",
+         'import subprocess\nfor cand in ("rocminfo",):\n    pass\n'
+         'for cand in ("/opt/rocm/bin/rocminfo",):\n    subprocess.run([cand])\n', True),
         # a cycle must TERMINATE, not spin
         ("alias_cycle.py",
          'import subprocess\na = b\nb = a\nsubprocess.run(a)\n', False),
