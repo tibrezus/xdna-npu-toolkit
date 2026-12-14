@@ -72,11 +72,15 @@ def test_unusable_cli_is_not_a_false_negative(tmp_path):
 
 
 def _fake_ldd(tmp_path, body):
-    """Stand in for `ldd`, and resolve it through the SAME seam production
-    uses (shutil.which, #96 S607). The old stub said "no ldd" via
-    `which(_n) -> None` and relied on the BARE NAME + PATH to run it --
-    i.e. these tests were exercising the hazard, not the fix: a resolver
-    regression left them green."""
+    """Stand in for `ldd`, resolved through the SAME seam production uses
+    (shutil.which, #96 S607) so these tests are hermetic: on a runner with
+    no ldd at all the probe would be skipped and the ABI assertions below
+    would pass for the wrong reason.
+
+    They do NOT pin the resolver -- the fake is both the which() answer AND
+    the PATH winner, so a bare-name regression still finds it. The resolver
+    is pinned by test_ldd_runs_the_resolved_absolute_path_not_a_path_decoy,
+    where the two resolve to DIFFERENT binaries."""
     fake = tmp_path / "ldd"
     # /bin/cat, absolute: PATH is replaced by these tests, so a bare `cat`
     # inside the stub would not resolve.
