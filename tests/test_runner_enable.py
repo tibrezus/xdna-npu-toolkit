@@ -729,8 +729,12 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
     the observable "which binary WOULD exec", and that is what the
     assertions below pin -- bare "sudo" there means execvp would resolve
     the decoy at exec time, which is the hazard (#96)."""
-    decoy = tmp_path / "sudo"          # the $PATH race winner, as described
+    decoy = tmp_path / "sudo"
     decoy.write_text("#!/bin/sh\n")
+    decoy.chmod(0o755)                # executable: `which` only reports an
+    # executable file, so without this the decoy is NOT actually the $PATH
+    # winner the prose describes (measured: which("sudo", path=tmp_path)
+    # -> None before chmod, the path after).
     real = tmp_path / "real-bin" / "sudo"
     real.parent.mkdir()
     real.write_text("#!/bin/sh\n")
