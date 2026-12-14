@@ -144,7 +144,9 @@ def test_pacman_query_is_bounded_and_a_timeout_cannot_read_as_absent(monkeypatch
     monkeypatch.setattr(validate.subprocess, "run", rec)
     assert validate._pacman_installed("xrt") is None
     cmd, kw = rec.calls[0]
-    assert cmd == ["pacman", "-Q", "xrt"]
+    # S607 (#96): the gate resolved pacman via which(); the probe must invoke
+    # THAT absolute path, not re-race $PATH on the bare name.
+    assert cmd == ["/usr/bin/pacman", "-Q", "xrt"]
     assert kw["timeout"] == PROBE_TIMEOUT == 15
 
 
@@ -204,12 +206,25 @@ LSPCI = ("c8:00.0 VGA compatible controller [0300]: "
          "Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 (rev c2)\n")
 
 
+def _stage_verdict_probes(monkeypatch):
+    """Production resolves its probes via shutil.which and invokes the
+    resolved absolute path (S607, #96); the stubs answer for whichever path
+    is passed, so pin BOTH resolver seams to stand-ins. Without this, these
+    tests were env-dependent: whether the lspci arm runs at all depended on
+    the runner's REAL PATH (CI's runner resolves neither lspci nor rocminfo).
+    Staging _ROCM_ROCMINFO onto the same path also pins the dedup to one
+    rocminfo probe everywhere."""
+    monkeypatch.setattr(verdict.shutil, "which", lambda n: f"/usr/bin/{n}")
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", "/usr/bin/rocminfo")
+
+
 def test_igpu_probes_carry_the_shared_probe_bound(monkeypatch):
     """Both hardware probes (lspci, rocminfo) are bounded, by the ONE home
     constant -- rocminfo used to carry its 15 inline, where it could drift."""
     rec = Recorder(raise_on=lambda cmd: False,
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert gfx == "gfx1103" and "Phoenix1" in name and hung == set()
     assert [kw["timeout"] for _, kw in rec.calls] == [PROBE_TIMEOUT, PROBE_TIMEOUT]
@@ -225,6 +240,7 @@ def test_rocminfo_timeout_does_not_yield_a_guessed_arch(monkeypatch):
     rec = Recorder(raise_on=lambda cmd: "rocminfo" in cmd[0],
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert "Phoenix1" in name and hung == {"rocminfo"}   # the name WAS read (and
     assert gfx is None                                   # 'Phoenix' IS a guess trigger)
@@ -239,6 +255,13 @@ def test_silent_rocm_surfaces_in_the_recommendation(monkeypatch):
     rec = Recorder(raise_on=lambda cmd: "rocminfo" in cmd[0],
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    # Staged so the lspci arm RUNS on every machine. Without it the test
+    # passes VACUOUSLY on a CI runner: which("lspci") -> None leaves `name`
+    # None, the Phoenix1 guess branch below never fires, and the
+    # `gfx1100 not in recommendation` assertion proves nothing -- it
+    # passes for the wrong reason. The mutation (drop the guess suppression)
+    # only bites when the guess is reachable.
+    _stage_verdict_probes(monkeypatch)
     from xdna_npu.ioctl import AieInfo
     dev = NpuDevice(
         pci_address="0000:c9:00.1", vendor_id=0x1002, device_id=0x1502,
@@ -258,6 +281,7 @@ def test_lspci_timeout_degrades_without_raising(monkeypatch):
     still answers: the arch question is independent of the name."""
     rec = Recorder(raise_on=lambda cmd: "lspci" in cmd[0], answer=ROCM)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert name is None and gfx == "gfx1103" and hung == {"lspci"}
     assert [kw["timeout"] for _, kw in rec.calls] == [15, 15]
@@ -271,6 +295,7 @@ def test_lspci_timeout_is_not_silent_in_the_verdict(monkeypatch):
     shape."""
     rec = Recorder(raise_on=lambda cmd: "lspci" in cmd[0], answer=ROCM)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     from xdna_npu.ioctl import AieInfo
     dev = NpuDevice(
         pci_address="0000:c9:00.1", vendor_id=0x1002, device_id=0x1502,
@@ -464,6 +489,284 @@ def _check_bound(node: ast.Call, fn: str, rel: pathlib.Path,
                          "-- None is not a bound")
 
 
+def _partial_path_launches(root: pathlib.Path) -> list[str]:
+    """Every production launch whose argv[0] is a PATH-RESOLVED NAME rather
+    than an absolute path (#96, S607). Ruff's S607 inspects the literal it
+    is handed and goes BLIND the moment argv[0] is indirect:
+
+        probe = ["ldd", "-r", XRT_PLUGIN]      # ruff never sees "ldd"
+        subprocess.run(probe, ...)             # <- the launch
+
+    A rule cannot close a hole created by indirection, so this scan does.
+
+    PER-SCOPE, NOT PER-MODULE. A flat module-wide name map is wrong twice
+    over: two functions binding the same name cross-contaminate (a false
+    positive on correct code), and two branches binding one name overwrite
+    each other in walk order (a false negative that hides the hazard). Each
+    function/class body is analysed as its own scope, and a name's LITERAL
+    bindings within a scope are collected as a SET -- if ANY branch binds a
+    bare name, that branch can launch it, so the launch is flagged.
+    Forms recognised: list AND tuple literals, plain and ANNOTATED assignment
+    (`probe: list[str] = [...]`), `args=` passed as a keyword, a name bound
+    to a bare STRING used as argv[0] inside a list, aliasing (`b = a`)
+    resolved to a fixed point (bounded loop, a cycle cannot spin), `from
+    subprocess import run [as r]`, `import subprocess as sp`, and the
+    `os.exec*` family -- whose argv[0] IS the escalation hazard in enable.py.
+
+    Deliberate limits, same policy as the timeout gate: argv[0] built at
+    RUNTIME (``shutil.which(...)`` result, an f-string, a concatenation, a
+    call) is not statically a bare name and is NOT flagged -- flagging it
+    would cry wolf on correct resolve-once code. Dynamic dispatch
+    (``getattr``, ``functools.partial``, rebound names, ``*`` imports) is
+    unresolvable by AST and unclaimed. The synthetic test pins every form
+    this guard DOES claim."""
+    launchers = {"run", "call", "check_call", "check_output", "Popen"}
+    execs = {"execve", "execv", "execvp", "execvpe"}
+    offenders: list[str] = []
+
+    def collect(body: list[ast.stmt]) -> list[ast.stmt]:
+        """Statements that bind names FOR the launches in this scope. Python
+        has NO block scope: an if/try/for/while/match body shares the
+        enclosing function's (or module's) names, so all of their statements
+        belong here -- otherwise `probe = ["ldd", ...]` in one branch is
+        masked by `probe = ["/usr/bin/xrt-smi", ...]` in another, and the
+        masking depends on ast.walk VISIT ORDER, i.e. on nothing. A nested
+        function/class is NOT collected: it starts a new scope, which is
+        what keeps two functions binding one name from cross-contaminating."""
+        out: list[ast.stmt] = []
+        for stmt in body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                out.append(stmt)        # the def itself is in this scope...
+                continue                # ...its body is not
+            out.append(stmt)
+            for attr in ("body", "orelse", "finalbody"):
+                out.extend(collect(getattr(stmt, attr, None) or []))
+            for handler in getattr(stmt, "handlers", None) or []:
+                out.extend(collect(handler.body))
+            for case in getattr(stmt, "cases", None) or []:
+                out.extend(collect(case.body))
+        return out
+
+    def scopes(body: list[ast.stmt]) -> list[list[ast.stmt]]:
+        """One scope per function/class, recursively."""
+        flat = collect(body)
+        found = [flat]
+        for stmt in flat:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                found.extend(scopes(stmt.body))
+        return found
+
+    def bare(name: str) -> bool:
+        return bool(name) and not name.startswith("/")
+
+    def _walk_scope(node: ast.AST):
+        """Every node of THIS scope, without descending into a nested
+        function/class BODY. `collect()` keeps a def in the scope list
+        (its decorators and defaults are evaluated HERE) but not its body;
+        a plain ast.walk would re-enter that body and attribute its launches
+        and its name bindings to the ENCLOSING scope -- so an inner
+        `x = ["/usr/bin/real"]; run(x)` was judged against the outer
+        `x = ["ldd"]` and correct code was flagged (a FALSE POSITIVE, the
+        class of defect that gets a gate ignored). A control that is only
+        green because of such a leak is itself the defect, so the pairing
+        is pinned in the synthetic test."""
+        yield node
+        skip_body = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                      ast.ClassDef))
+        for field, value in ast.iter_fields(node):
+            if skip_body and field == "body":
+                continue          # a def/class body is a separate scope
+            if isinstance(value, list):
+                for v in value:
+                    if isinstance(v, ast.AST):
+                        yield from _walk_scope(v)
+            elif isinstance(value, ast.AST):
+                yield from _walk_scope(value)
+
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        module_aliases: set[str] = set()
+        from_subprocess: dict[str, str] = {}
+        os_aliases: set[str] = set()          # `import os`, `import os as o`
+        from_os_exec: set[str] = set()        # `from os import execvp [as e]`
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "subprocess":
+                        module_aliases.add(a.asname or "subprocess")
+                    elif a.name == "os":
+                        os_aliases.add(a.asname or "os")
+            elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for a in node.names:
+                    from_subprocess[a.asname or a.name] = a.name
+            elif isinstance(node, ast.ImportFrom) and node.module == "os":
+                for a in node.names:
+                    if a.name in execs:
+                        from_os_exec.add(a.asname or a.name)
+
+        for scope in scopes(tree.body):
+            scope_root = ast.Module(body=scope, type_ignores=[])
+            names: dict[str, set[str]] = {}     # name -> bare argv[0] literals
+            aliases: dict[str, set[str]] = {}  # name -> every aliased source
+            # SETS throughout: `probe` rebound in two branches, or aliased to
+            # two different lists, must keep EVERY candidate. A single stored
+            # value let a correct branch mask the bare one -- a FALSE NEGATIVE
+            # of exactly the shape the scope fix was meant to remove.
+            looped: dict[str, set[str]] = {}   # for-target -> its element literals
+            # `scope` already excludes nested def/class BODIES (see collect):
+            # a nested binding must not colour this scope's launches.
+            for node in scope:
+                if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                    src = node.iter
+                    if isinstance(src, (ast.List, ast.Tuple)):
+                        # UNION: two loops over the same target in one scope
+                        # both bind it, and the last one must not mask the
+                        # first (same single-value mistake as the alias map).
+                        looped.setdefault(node.target.id, set()).update(
+                            e.value for e in src.elts
+                            if isinstance(e, ast.Constant)
+                            and isinstance(e.value, str))
+            for node in scope:
+                # AnnAssign has `target` (singular); Assign has `targets`.
+                if isinstance(node, ast.Assign):
+                    targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    targets = [node.target.id]
+                else:
+                    targets = []
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and \
+                        isinstance(node.value, (ast.List, ast.Tuple)):
+                    elts = node.value.elts
+                    if elts and isinstance(elts[0], ast.Constant) \
+                            and isinstance(elts[0].value, str):
+                        for t in targets:
+                            names.setdefault(t, set()).add(elts[0].value)
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)) and \
+                        isinstance(node.value, ast.Name):
+                    for t in targets:
+                        aliases.setdefault(t, set()).add(node.value.id)
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)) and \
+                        isinstance(node.value, ast.Constant) \
+                        and isinstance(node.value.value, str):
+                    for t in targets:
+                        names.setdefault(t, set()).add(node.value.value)
+            # A name may be aliased to more than one list AND rebound; union
+            # rather than "only if not already bound", or the first binding
+            # wins and the aliased bare candidate disappears.
+            for _ in range(len(aliases) + len(names) + 2):
+                changed = False
+                for t, srcs in aliases.items():
+                    # COPY before comparing: setdefault returns the SAME object
+                    # stored in names[t], so `merged |= ...` mutates it in
+                    # place and `merged != names[t]` is then ALWAYS False --
+                    # the loop silently becomes a single pass and a 2-hop
+                    # chain written out of order (c = b before b = a) is missed.
+                    merged = set(names.get(t, set()))
+                    for src in srcs:
+                        merged |= names.get(src, set())
+                    if merged != names.get(t, set()):
+                        names[t] = merged
+                        changed = True
+                if not changed:
+                    break
+
+            def argv0(node: ast.Call, is_exec: bool):
+                """The list actually passed: positional argv or args= kwarg.
+                os.exec* has a DIFFERENT signature -- its first positional IS
+                the executable (a string), and argv follows -- so for that
+                family the bare-name check runs on the string itself.
+                execvp/execvpe resolve that string against $PATH; that is
+                enable.py's hazard, where the race winner re-execs as ROOT."""
+                if node.args:
+                    return node.args[0]          # for os.exec* this IS the
+                    # executable (a string); for subprocess it is the argv
+                    # list. The value-extraction below handles both shapes,
+                    # so an earlier branch here was dead code.
+                # `run(args=probe)`: `args` IS run()'s parameter name, so it
+                # may legally arrive as a keyword -- and then node.args is
+                # EMPTY, so an early "no positional args" return would blind
+                # the whole check to the form it exists for.
+                for kw in node.keywords:
+                    if kw.arg in ("args", "executable"):
+                        return kw.value
+                return None
+
+            # Visit each CALL ONCE. `scope` holds compound statements AND
+            # their inner statements, so walking every entry reports one
+            # launch two or three times -- which inflates the "N offenders
+            # on main" figure the docstring quotes (measured: 21 reported
+            # for 5 distinct sites) and makes the count meaningless.
+            for call in (c for c in _walk_scope(scope_root)
+                         if isinstance(c, ast.Call)):
+                    # The exec family may arrive as os.execvp(...), `import
+                    # os as o` -> o.execvp(...), or `from os import execvp`
+                    # -> execvp(...): a hardcoded "os." would hide the hazard
+                    # behind the alias.
+                    f0 = call.func
+                    is_exec = (
+                        (isinstance(f0, ast.Attribute)
+                         and isinstance(f0.value, ast.Name)
+                         and f0.value.id in (os_aliases or {"os"})
+                         and f0.attr in execs)
+                        or (isinstance(f0, ast.Name) and f0.id in from_os_exec))
+                    f, first = call.func, argv0(call, is_exec)
+                    if first is None:
+                        continue
+                    direct = (isinstance(f, ast.Attribute)
+                              and isinstance(f.value, ast.Name)
+                              and f.value.id in module_aliases
+                              and f.attr in launchers)
+                    indirect = (isinstance(f, ast.Name)
+                                and f.id in from_subprocess
+                                and from_subprocess[f.id] in launchers)
+                    if not (direct or indirect or is_exec):
+                        continue
+                    value: str | None = None
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                        value = first.value                # os.exec* argv[0]
+                    elif (isinstance(first, (ast.List, ast.Tuple)) and first.elts
+                            and isinstance(first.elts[0], ast.Constant)
+                            and isinstance(first.elts[0].value, str)):
+                        value = first.elts[0].value            # literal: ruff sees it
+                    elif isinstance(first, (ast.List, ast.Tuple)) and first.elts \
+                            and isinstance(first.elts[0], ast.Name) \
+                            and first.elts[0].id in names:
+                        # ANY binding may be the bare branch; picking an
+                        # arbitrary element of a multi-binding name would let
+                        # one correct branch mask another.
+                        value = next((e for e in names[first.elts[0].id]
+                                      if bare(e)), None)
+                    elif isinstance(first, ast.Name) and first.id in names:
+                        value = next((e for e in names[first.id]
+                                      if bare(e)), None)  # whole-argv alias
+                    elif (isinstance(first, (ast.List, ast.Tuple)) and first.elts
+                          and isinstance(first.elts[0], ast.Name)
+                          and first.elts[0].id in looped):
+                        # `for cand in ("rocminfo", "/opt/rocm/...")` then
+                        # `run([cand])`: verdict.py's original bug, where NO
+                        # launch site ever shows a literal bare name -- neither
+                        # ruff nor a name-to-argv map sees it, only the iteration
+                        # tuple does. ANY bare element of the iterable can be
+                        # launched, so ANY bare element flags the loop.
+                        value = next((e for e in looped[first.elts[0].id]
+                                      if bare(e)), None)
+                    if value is not None and bare(value):
+                        offenders.append(f"{path.relative_to(root)}:{call.lineno} "
+                                         f"launches argv[0]={value!r} resolved from $PATH")
+    # Report each launch ONCE. `scope` holds compound statements AND their
+    # inner statements, so one launch is reached several times and a raw
+    # count would mean nothing (measured: main reported 21, then 12, for
+    # 5 distinct sites). The message already identifies file:line + argv[0],
+    # so the duplicate is structural; dedupe on it rather than on node
+    # identity, which would need `ast` header semantics (a nested def's
+    # decorators belong to this scope, its body does not).
+    seen: set[str] = set()
+    return [o for o in offenders if o not in seen and not seen.add(o)]
+
+
+
 def test_every_subprocess_launch_is_bounded():
     """CI gate over the two production packages: every subprocess launch
     carries a usable bound. This is the permanent form of the invariant --
@@ -478,6 +781,157 @@ def test_every_subprocess_launch_is_bounded():
     offenders = list(_unbounded_launches(root / "xdna_npu")) + \
         list(_unbounded_launches(root / "engine"))
     assert not offenders, f"subprocess launches without a usable bound: {offenders}"
+
+
+def test_every_production_launch_execs_an_absolute_argv0():
+    """CI gate (#96, S607): no production launch hands a bare, $PATH-resolved
+    name to subprocess -- the executable must be resolved ONCE and exec'd by
+    absolute path, or a decoy earlier on PATH decides which binary runs (in
+    enable.py's case, AS ROOT). Measured on clean main (c5b83f7 and c0331e5):
+    this gate names SEVEN sites, ruff's S607 FIVE. Ruff DOES flag
+    `os.execvp("sudo", ["sudo"])` -- the literal string is visible to it --
+    so the two sites ONLY this gate sees are `validate.py`'s
+    `probe = ["ldd", ...]` (argv[0] held in a VARIABLE) and verdict.py's
+    `for cand in ("rocminfo", ...)` (a name reached only through an ITERABLE,
+    which is why that bug survived review). This gate additionally covers the
+    exec family behind an import ALIAS (`import os as o` -> `o.execvp(cmd,
+    [cmd])`), where a bare name IS invisible to the rule. On this branch the
+    gate is empty, and any new site fails here with file:line.
+
+    Pairs with ruff's S607 in pyproject: the rule catches the literal form
+    cheaply and is reviewer-visible; this gate catches the forms the rule
+    is structurally blind to (argv[0] behind a variable, a keyword arg,
+    an iterable, or the exec* family). Every form it claims is pinned in
+    the synthetic test below, INCLUDING controls that must NOT be flagged."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    offenders = (list(_partial_path_launches(root / "xdna_npu"))
+                 + list(_partial_path_launches(root / "engine")))
+    assert not offenders, f"launches whose argv[0] comes from $PATH: {offenders}"
+
+
+def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
+    """The guard must bite where ruff does NOT, and must not cry wolf on
+    resolve-once code. Both halves are load-bearing: a guard that flags
+    correct code gets ignored within a week (this has happened repeatedly in
+    this repo), and a guard that misses the variable form is decoration."""
+    cases = [
+        # (file, source, expected_offender) -- the forms the scan CLAIMS.
+        ("literal.py",
+         'import subprocess\nsubprocess.run(["lspci", "-nn"])\n', True),
+        ("variable.py",
+         'import subprocess\nprobe = ["ldd", "-r", "/x.so"]\n'
+         'subprocess.run(probe, timeout=15)\n', True),
+        ("alias.py",
+         'import subprocess\nfirst = ["pacman"]\nsecond = first\n'
+         'subprocess.check_call(second, timeout=15)\n', True),
+        ("from_import.py",
+         'from subprocess import run\np = ["uv"]\nrun(p, timeout=15)\n', True),
+        ("pkg/deep.py",
+         'import subprocess\nprobe = ["rocminfo"]\nsubprocess.run(probe)\n', True),
+        ("branch_clobber.py",
+         'import subprocess\nif True:\n    probe = ["ldd", "-r", "/x.so"]\n'
+         'else:\n    probe = ["/usr/bin/xrt-smi", "--version"]\n'
+         'subprocess.run(probe, timeout=15)\n', True),
+        ("try_bare.py",
+         'import subprocess\ntry:\n    probe = ["rocminfo"]\n'
+         'except OSError:\n    probe = ["/opt/rocm/bin/rocminfo"]\n'
+         'subprocess.run(probe)\n', True),
+        ("annotated.py",
+         'import subprocess\nprobe: list[str] = ["ldd", "-r", "/x.so"]\n'
+         'subprocess.run(probe, timeout=15)\n', True),
+        ("tuple_argv.py",
+         'import subprocess\nprobe = ("ldd", "-r")\nsubprocess.run(probe, timeout=15)\n', True),
+        ("args_kwarg.py",
+         'import subprocess\nprobe = ["ldd"]\nsubprocess.run(args=probe, timeout=15)\n', True),
+        ("string_var.py",
+         'import subprocess\nexe = "ldd"\nsubprocess.run([exe, "-r"], timeout=15)\n', True),
+        ("loop_iter.py",
+         'import subprocess\nfor cand in ("rocminfo", "/opt/rocm/bin/rocminfo"):\n'
+         '    subprocess.run([cand])\n', True),
+        # os.execvp's argv[0] IS the hazard class (enable.py re-execs as ROOT):
+        # the scan covers it, so it is a HAZARD case here, not a control.
+        ("execvp_literal.py",
+         'import os\nos.execvp("sudo", ["sudo"])\n', True),
+        ("execvp_var.py",
+         'import os\ncmd = "sudo"\nos.execvp(cmd, [cmd])\n', True),
+        # the exec family behind an import alias: a hardcoded "os." would
+        # hide the root-escalation hazard behind the alias, and an aliased
+        # module is exactly the indirection this gate exists to cover.
+        ("execvp_os_alias.py",
+         'import os as o\ncmd = "sudo"\no.execvp(cmd, [cmd])\n', True),
+        ("execvp_from_os.py",
+         'from os import execvp\nexecvp("sudo", ["sudo"])\n', True),
+        ("execvp_abs_control.py",
+         'import os as o\no.execv("/usr/bin/sudo", ["sudo"])\n', False),
+        # an alias to a DIFFERENT list, and one rebound twice: a single stored
+        # value let the correct candidate win and the bare one disappear.
+        ("alias_clobber.py",
+         'import subprocess\nbad = ["ldd"]\nif True:\n    probe = ["/usr/bin/real"]\n'
+         'else:\n    probe = bad\nsubprocess.run(probe)\n', True),
+        # bare source FIRST, absolute SECOND: a single stored alias keeps only
+        # the LAST source, so the bare candidate disappears and the launch
+        # reads clean -- exactly the FALSE NEGATIVE the SET exists for.
+        ("alias_two_sources.py",
+         'import subprocess\na = ["rocminfo"]\nb = ["/usr/bin/x"]\nprobe = a\n'
+         'probe = b\nsubprocess.run(probe)\n', True),
+        # a 2-hop chain written OUT OF ORDER: c = b appears before b = a, so
+        # resolution needs a real fixed point, not one pass.
+        ("alias_multihop.py",
+         'import subprocess\na = ["ldd"]\nif True:\n    c = b\nelse:\n    c = ["/x"]\n'
+         'b = a\nsubprocess.run(c)\n', True),
+        ("loop_two_targets.py",
+         'import subprocess\nfor cand in ("rocminfo",):\n    pass\n'
+         'for cand in ("/opt/rocm/bin/rocminfo",):\n    subprocess.run([cand])\n', True),
+        # a cycle must TERMINATE, not spin
+        ("alias_cycle.py",
+         'import subprocess\na = b\nb = a\nsubprocess.run(a)\n', False),
+        # controls -- CORRECT code, none may be flagged. A gate that cries
+        # wolf on correct resolve-once code gets ignored within a week.
+        ("abs_literal.py",
+         'import subprocess\nsubprocess.run(["/opt/rocm/bin/rocminfo"])\n', False),
+        ("resolved_var.py",
+         'import shutil, subprocess\ncli = shutil.which("xrt-smi")\n'
+         'subprocess.run([cli, "--version"])\n', False),
+        ("which_into_list.py",
+         'import shutil, subprocess\npy = shutil.which("python3.12")\n'
+         'subprocess.run([py, "--version"])\n', False),
+        ("runtime_value.py",
+         'import os, subprocess\nexe = os.getenv("X")\nsubprocess.run([exe])\n', False),
+        # a nested function is a NEW SCOPE: the outer bare name must not leak
+        # in and flag the inner absolute launch, and an unused binding in one
+        # function must not colour another function's launch (the module-flat
+        # map got BOTH of these wrong -- a false negative AND a false positive).
+        # a name bound in one function must not colour ANOTHER function's
+        # launch -- and the launch must reference the SHARED name, or the
+        # control proves nothing (the first draft's good() never touched x).
+        ("other_fn.py",
+         'import subprocess\ndef bad():\n    x = ["ldd"]\n'
+         'def good():\n    x = ["/usr/bin/real"]\n'
+         '    subprocess.run(x)\n', False),
+        # the leak pairing: the INNER scope rebinds the name to an absolute
+        # path, so its launch is correct and must not be judged against the
+        # outer binding. Under a leaking walk this control went green by
+        # accident -- it is here precisely to fail if scoping regresses.
+        ("inner_rebind.py",
+         'import subprocess\ndef outer():\n    x = ["ldd"]\n'
+         '    def inner():\n        x = ["/usr/bin/real"]\n'
+         '        subprocess.run(x)\n', False),
+        # and the same leak the other way: an inner launch IS its own scope's
+        # business and must be flagged from THERE, not missed.
+        ("inner_launch.py",
+         'import subprocess\ndef outer():\n    x = ["/usr/bin/a"]\n'
+         '    def inner():\n        x = ["rocminfo"]\n'
+         '        subprocess.run(x)\n', True),
+    ]
+    for rel, src, bad in cases:
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(src)
+    flagged = {o.rsplit(":", 1)[0] for o in _partial_path_launches(tmp_path)}
+    expect_bad = {rel for rel, _src, bad in cases if bad}
+    expect_ok = {rel for rel, _src, bad in cases if not bad}
+    assert flagged == expect_bad, _partial_path_launches(tmp_path)
+    assert not (flagged & expect_ok), _partial_path_launches(tmp_path)
 
 
 def test_guard_helper_distinguishes_broken_from_correct(tmp_path):

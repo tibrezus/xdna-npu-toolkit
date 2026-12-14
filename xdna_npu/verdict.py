@@ -15,6 +15,7 @@ on a 7840HS) via ROCm/HIP, not the NPU.
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 
@@ -22,6 +23,11 @@ from .detect import NpuDevice
 from .timeouts import PROBE_TIMEOUT
 
 MIN_COLS_FOR_LLM = 8
+
+# The pinned ROCm install, probed FIRST: the old bare `rocminfo` probe handed
+# the ISA answer to whatever won the $PATH race (S607, #96), and this string
+# ends up in commands an operator copies. One home so tests can stage it.
+_ROCM_ROCMINFO = "/opt/rocm/bin/rocminfo"
 
 
 @dataclass
@@ -41,53 +47,77 @@ def _igpu() -> tuple[str | None, str | None, set[str]]:
     silent `except Exception: pass` (#99)."""
     hung: set[str] = set()
     name = None
-    try:
-        out = subprocess.run(
-            ["lspci", "-nn"], capture_output=True, text=True, check=False,
-            timeout=PROBE_TIMEOUT).stdout
-        for line in out.splitlines():
-            if "VGA compatible controller" in line and "AMD" in line:
-                # 'c8:00.0 VGA compatible controller [0300]: <NAME> [1002:15bf] (rev c2)'
-                desc = line.split("]:", 1)[-1].strip() if "]:" in line else line
-                desc = re.sub(r"\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", "", desc)  # drop ids
-                desc = re.sub(r"\(rev[^)]*\)", "", desc).strip(" []")
-                name = desc or None
-    except subprocess.TimeoutExpired:
-        hung.add("lspci")
-    except OSError:
-        # lspci missing: the iGPU line is best-effort decoration on the
-        # verdict -- degrade to name=None, never fail the verdict for it
-        # (#101). TimeoutExpired is the arm above (surfaced as a diagnosable
-        # hung probe, #99); other SubprocessErrors are unreachable -- run()
-        # without check=True never raises CalledProcessError.
-        pass
+    # S607 (#96): resolve lspci ONCE via shutil.which and invoke the absolute
+    # path. The bare name re-raced $PATH on every call -- a decoy `lspci`
+    # earlier on PATH could feed the verdict a controller line of its own
+    # choosing. which() -> None skips the probe: the same "lspci absent ->
+    # name=None" degrade the OSError arm below documents (#101).
+    lspci = shutil.which("lspci")
+    if lspci:
+        try:
+            out = subprocess.run(
+                [lspci, "-nn"], capture_output=True, text=True, check=False,
+                timeout=PROBE_TIMEOUT).stdout
+            for line in out.splitlines():
+                if "VGA compatible controller" in line and "AMD" in line:
+                    # 'c8:00.0 VGA compatible controller [0300]: <NAME> [1002:15bf] (rev c2)'
+                    desc = line.split("]:", 1)[-1].strip() if "]:" in line else line
+                    desc = re.sub(r"\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", "", desc)  # drop ids
+                    desc = re.sub(r"\(rev[^)]*\)", "", desc).strip(" []")
+                    name = desc or None
+        except subprocess.TimeoutExpired:
+            hung.add("lspci")
+        except OSError:
+            # lspci resolved but refused to exec (permission, vanished under
+            # us): the iGPU line is best-effort decoration on the verdict --
+            # degrade to name=None, never fail the verdict for it (#101).
+            # TimeoutExpired is the arm above (surfaced as a diagnosable
+            # hung probe, #99); other SubprocessErrors are unreachable --
+            # run() without check=True never raises CalledProcessError.
+            pass
     # gfx arch: ask ROCm, which compiles for the REAL ISA. A marketing-name
     # lookup is a guess that goes wrong across product lines: this 780M box is
     # gfx1103, while a name table would say gfx1100 -- and a hint that exports
     # PYTORCH_ROCM_ARCH=gfx1100 then fails to compile anything on it.
     gfx = None
-    try:
-        for cand in ("rocminfo", "/opt/rocm/bin/rocminfo"):
+    # S607 (#96): the pinned ROCm install is authoritative -- probing the bare
+    # `rocminfo` first let the $PATH race decide the ISA. which() resolves the
+    # PATH candidate ONCE to an absolute path for the fallback arm, and the
+    # dedup keeps a machine whose PATH rocminfo IS the pinned install at a
+    # single probe. Multi-candidate probing (a broken install falls through to
+    # the next) is preserved.
+    candidates = list(dict.fromkeys(
+        c for c in (_ROCM_ROCMINFO, shutil.which("rocminfo")) if c))
+    # The handler is INSIDE the loop: a candidate that is absent or unexecutable
+    # must fall through to the NEXT one, not abort the search. With it outside
+    # (as on main, and as this PR's first draft), whichever candidate came
+    # first masked the other -- a machine whose rocminfo lives only on $PATH,
+    # or only in /opt/rocm, lost its ISA and fell through to the name guess.
+    for cand in candidates:
+        try:
             out = subprocess.run(
                 [cand], capture_output=True, text=True, check=False,
                 timeout=PROBE_TIMEOUT).stdout
-            archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
-            if archs:
-                gfx = archs[0]
-                break
-    except subprocess.TimeoutExpired:
-        # The diagnosable outcome: a hung rocminfo (GPU reset, driver wedge) is
-        # NOT evidence about the ISA. Distinguish it from "rocminfo absent",
-        # which may fall through to the marketing-name guess -- a silent ROCm
-        # must not yield a guessed arch whose override then fails to compile.
-        # assess() names the tool and the bound.
-        hung.add("rocminfo")
-    except OSError:
-        # rocminfo absent degrades to gfx=None; the name-guess fallback below
-        # is the documented last resort (pinned by test_verdict) (#101). A
-        # TIMEOUT is the arm above (#99) and must NOT reach the guess; other
-        # SubprocessErrors are unreachable (no check=True, no CalledProcessError).
-        pass
+        except subprocess.TimeoutExpired:
+            # The diagnosable outcome: a hung rocminfo (GPU reset, driver wedge)
+            # is NOT evidence about the ISA. Distinct from "rocminfo absent",
+            # which may fall through to the marketing-name guess -- a silent
+            # ROCm must not yield a guessed arch whose override then fails to
+            # compile. Stop probing (a second candidate would most likely hang
+            # too) and let assess() name the tool and the bound (#99).
+            hung.add("rocminfo")
+            break
+        except OSError:
+            # This candidate is absent or refused to exec; the NEXT one is
+            # still worth trying (#101: "binary absent" stays its own fact).
+            # Other SubprocessErrors are unreachable -- run() without check=True
+            # never raises CalledProcessError.
+            continue
+        archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
+        if archs:
+            gfx = archs[0]
+            break
+
     if gfx is None and "rocminfo" not in hung and name and any(
             k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):
         gfx = "gfx1100"        # last-resort guess, clearly second-best

@@ -5,10 +5,27 @@ import stat
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
+from collections import namedtuple
 from unittest import mock
 
+import pytest
+
 from xdna_npu import embed
+from xdna_npu.timeouts import PROBE_TIMEOUT
+
+# sys.version_info is a NAMEDTUPLE (a tuple subclass) whose members pytest's
+# own reporting hooks compare with >=. A SimpleNamespace stand-in satisfies
+# .major/.minor but crashes the REPORTER (TypeError: '>=' not supported
+# between SimpleNamespace and tuple) whenever the test it stands in for goes
+# RED, replacing the real failure with a harness error.
+_VersionInfo = namedtuple("_VersionInfo", "major minor micro releaselevel serial")
+
+
+def _not_312():
+    """Force the external-lookup arm: the test interpreter IS 3.12 and would
+    short-circuit find_python312 before it probed anything."""
+    return _VersionInfo(3, 14, 0, "final", 0)
+
 
 
 def test_find_python312_consistent():
@@ -27,23 +44,96 @@ def test_site_packages_of_current():
 # ─── narrow-catch contracts (issue #101 taxonomy) ─────────────────────────────
 
 
-def test_find_python312_degrades_on_a_missing_binary(monkeypatch):
-    """python3.12 absent (OSError) or hung (TimeoutExpired) -> the uv lookup
-    degrades and the function returns what it can. A crash here used to be
-    impossible to distinguish from a bug: the narrow catch (OSError,
-    SubprocessError) is what makes both arms 'candidate absent' by design."""
+def test_find_python312_resolved_probe_failure_still_degrades_to_uv(monkeypatch, tmp_path):
+    """#101 taxonomy, both arms of the candidate catch, ON THE ARM THAT ACTUALLY
+    RUNS. S607 added `if system_py:` -- which() -> None now SKIPS the probe,
+    so the old shape of this test (which() -> None for every name) never
+    executed run() at all and the try/except was untested: deleting the whole
+    catch left every embed/timeout test green. Resolve python3.12 to a real
+    path so the probe RUNS, then fail it as OSError (binary vanished between
+    resolve and exec) and as TimeoutExpired (hung probe): both must degrade to
+    the uv lookup, not raise, and not return the broken candidate.
+    The uv arm IS reached and DOES answer: stubbing which("uv") to None as
+    well would make the assertion `is None` and leave the whole fall-through
+    unpinned (replacing `pass` with `return None` then stayed green). uv
+    resolves and answers with a real base dir holding a 3.12, so the
+    observable end state is THAT interpreter -- proof the degrade continued
+    into the next lookup rather than aborting."""
     for exc in (FileNotFoundError("python3.12"),
-                subprocess.TimeoutExpired(cmd="python3.12", timeout=5)):
+                subprocess.TimeoutExpired(cmd=["/opt/py312", "--version"], timeout=5)):
+        managed = tmp_path / "uvbase" / "cpython-3.12.9" / "bin" / "python3.12"
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_text("")            # only its PATH is globbed
+
+        def run(cmd, *a, _exc=exc, **k):
+            # Match the PROBE, not the binary's name: which() was staged to
+            # "/opt/py312", so a name-based test would never raise and the
+            # exception arm would go uncovered while the assertion still
+            # passed (coverage caught this -- the test was passing for the
+            # wrong reason, the same shape as the vacuity it replaced).
+            if "--version" in cmd:
+                raise _exc
+            return subprocess.CompletedProcess(cmd, 0,
+                                               stdout=str(tmp_path / "uvbase"),
+                                               stderr="")
+
+        monkeypatch.setattr(embed.sys, "version_info", _not_312())
+        monkeypatch.setattr(embed.subprocess, "run", run)
+        monkeypatch.setattr(embed.shutil, "which",
+                            lambda n: "/opt/py312" if n == "python3.12" else "/usr/bin/uv")
+        assert embed.find_python312() == str(managed), exc
+
+
+def test_find_python312_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
+    """The catch is (OSError, SubprocessError), NOT Exception: a broken
+    candidate surfaces as a bug rather than vanishing into the uv degrade
+    (#101 -- narrowing is what makes the taxonomy observable)."""
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    def run(cmd, *a, **k):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: "/opt/py312" if n == "python3.12" else None)
+    with pytest.raises(RuntimeError):
+        embed.find_python312()
+
+
+def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path):
+    """The uv arm's OWN narrow catch (#101: uv absent -> OSError, uv hung ->
+    SubprocessError) had ZERO coverage -- `base = ""` -> `raise` left the
+    whole suite green, and term-missing showed those lines never executed.
+    With uv resolved and its probe failing, the code must fall back to the
+    default uv search dir rather than raise or give up. Stubbing expanduser
+    keeps the assertion hermetic: the fallback path is what is pinned, not
+    whatever happens to sit in the developer's home directory."""
+    default = tmp_path / "home" / ".local" / "share" / "uv" / "python"
+    managed = default / "cpython-3.12.7" / "bin" / "python3.12"
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_text("")
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+    monkeypatch.setattr(embed.os.path, "expanduser", lambda p: str(default))
+    for exc in (FileNotFoundError("uv"),
+                subprocess.TimeoutExpired(cmd=["/usr/bin/uv", "python", "dir"],
+                                          timeout=PROBE_TIMEOUT)):
         def run(cmd, *a, _exc=exc, **k):
             raise _exc
-
-        # The running interpreter is 3.12 in the test env and would short-
-        # circuit the probe; force the external-lookup path. version_info is
-        # not constructible, so a stand-in with the same .major/.minor reads.
-        monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
         monkeypatch.setattr(embed.subprocess, "run", run)
-        monkeypatch.setattr(embed.shutil, "which", lambda name: None)  # no uv either
-        assert embed.find_python312() is None, exc
+        assert embed.find_python312() == str(managed), exc
+
+
+def test_uv_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
+    """Same arm, other side of the narrowing: uv raising anything outside
+    (OSError, SubprocessError) is a bug and must surface, not degrade."""
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+    def run(cmd, *a, **k):
+        raise RuntimeError("uv exploded")
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    with pytest.raises(RuntimeError):
+        embed.find_python312()
 
 
 def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):
@@ -55,6 +145,59 @@ def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):
 
     monkeypatch.setattr(embed.subprocess, "run", run)
     assert embed.site_packages_of("/some/python3.12") is None
+
+
+# ─── S607 (#96): the resolved absolute path is what runs ───────────────────
+
+
+def _executable(path, body):
+    """A real, runnable shell script -- the decoy tests spawn REAL
+    subprocesses (no stubs) so the assertion is which binary executed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_find_python312_probes_and_returns_the_resolved_interpreter(monkeypatch, tmp_path):
+    """PATH holds only a decoy python3.12; shutil.which (the one resolver
+    seam) is staged to answer the REAL script that is OFF PATH.
+    find_python312 must probe AND return that absolute path. The old code
+    probed the bare name -- the decoy executes (marker drops, probe reads
+    'Python 2.7.18') -- and then returned it bare, re-racing $PATH on every
+    downstream invocation, so the validated interpreter and the invoked one
+    could differ."""
+    _executable(tmp_path / "python3.12",
+                        f': > "{tmp_path / "decoy-ran"}"\necho "Python 2.7.18"\n')
+    real = _executable(tmp_path / "real-bin" / "python3.12", 'echo "Python 3.12.7"\n')
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: str(real) if n == "python3.12" else None)
+    # The env interpreter is 3.12 and would short-circuit; force the lookup.
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    found = embed.find_python312()                  # REAL subprocesses
+    assert found == str(real)                       # resolved absolute, not the bare name
+    assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
+
+
+def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tmp_path):
+    """The uv arm resolved `uv` with which() and then invoked the bare name
+    anyway (S607): a decoy `uv` on PATH prints a bogus python dir and the
+    real uv-managed interpreter is lost. The resolved absolute path must be
+    what runs."""
+    _executable(tmp_path / "uv",
+                        f': > "{tmp_path / "decoy-ran"}"\necho "not-a-dir"\n')
+    real_uv = _executable(tmp_path / "real-bin" / "uv", f'echo "{tmp_path / "uvroot"}"\n')
+    managed = tmp_path / "uvroot" / "cpython-3.12.7-bin" / "bin" / "python3.12"
+    managed.parent.mkdir(parents=True)
+    managed.write_text("")                          # only its path is globbed
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: str(real_uv) if n == "uv" else None)
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    found = embed.find_python312()                  # REAL subprocesses
+    assert found == str(managed)                    # the real uv's interpreter
+    assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
 
 
 def test_ep_env_shape():

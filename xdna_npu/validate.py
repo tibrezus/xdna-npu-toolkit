@@ -57,10 +57,14 @@ def _pacman_installed(pkg: str) -> bool | None:
     query must NOT read as False -- "pacman timed out" and "xrt not installed"
     are different facts, and only the second may produce a FAIL.
     """
-    if shutil.which("pacman"):
+    # S607 (#96): the gate already resolved pacman via shutil.which -- invoke
+    # THAT absolute path instead of re-racing $PATH on the bare name (a decoy
+    # `pacman` earlier on PATH could answer "not installed" for any package).
+    pacman = shutil.which("pacman")
+    if pacman:
         try:
             return subprocess.run(
-                ["pacman", "-Q", pkg], capture_output=True, text=True,
+                [pacman, "-Q", pkg], capture_output=True, text=True,
                 timeout=PROBE_TIMEOUT).returncode == 0
         except subprocess.TimeoutExpired:
             return None
@@ -104,7 +108,14 @@ def _xrt_plugin_loadable(xrt_smi: str | None = None,
         # No CLI: resolve the ABI question without starting any NPU worker.
         # `xrt-smi validate` would probe devices but also power the hardware on
         # (and can wedge the SMU on a cold chip), so it is never used here.
-        probe = ["ldd", "-r", XRT_PLUGIN]
+        # S607 (#96), the shape ruff CANNOT see: argv[0] hidden behind a
+        # variable, so the rule never inspects it. `ldd` was resolved from
+        # $PATH at exec time -- a decoy `ldd` could inject its own error text
+        # into the ABI verdict the doctor prints. Resolve ONCE; absent ldd
+        # keeps the existing "could not conclude" arm below (which() -> None
+        # reaches it through the OSError the missing binary raises).
+        ldd = shutil.which("ldd")
+        probe = [ldd or "ldd", "-r", XRT_PLUGIN]
     try:
         r = subprocess.run(probe, capture_output=True,
                            text=True, timeout=timeout)

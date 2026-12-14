@@ -714,3 +714,57 @@ def test_enable_keeps_an_oserror_diagnosis_without_a_remedy(monkeypatch):
     monkeypatch.setattr(enable, "set_power_mode", io_failure)
     msg = enable.enable()["power_mode_error"]
     assert msg == "xrt-smi: Text file busy", msg
+
+
+# ─── S607 (#96): the re-exec must run the sudo shutil.which resolved ────────
+
+
+def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
+    """execvp resolves the bare `sudo` against $PATH AT EXEC TIME -- the race
+    winner would re-exec this package AS ROOT (S607, #96). _ensure_root must
+    exec the path shutil.which resolved. The decoy sudo on PATH is a real
+    script, but there is NO MARKER ASSERTION here: os.execvp is stubbed
+    (the conftest guard forbids re-execing the test process), so the decoy
+    can never be spawned and a marker check would be VACUOUS. argv[0] IS
+    the observable "which binary WOULD exec", and that is what the
+    assertions below pin -- bare "sudo" there means execvp would resolve
+    the decoy at exec time, which is the hazard (#96)."""
+    decoy = tmp_path / "sudo"
+    decoy.write_text("#!/bin/sh\n")
+    decoy.chmod(0o755)                # executable: `which` only reports an
+    # executable file, so without this the decoy is NOT actually the $PATH
+    # winner the prose describes (measured: which("sudo", path=tmp_path)
+    # -> None before chmod, the path after).
+    real = tmp_path / "real-bin" / "sudo"
+    real.parent.mkdir()
+    real.write_text("#!/bin/sh\n")
+    seen = {}
+
+    def capture(file, args):        # signature == os.execvp(file, args)
+        seen["argv"] = (file, list(args))
+
+    monkeypatch.setattr(os, "execvp", capture)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)    # force the re-exec path
+    monkeypatch.setenv("PATH", str(tmp_path))   # the decoy sudo IS the $PATH winner
+    monkeypatch.setattr(enable.shutil, "which",
+                        lambda n: str(real) if n == "sudo" else None)
+    enable._ensure_root("probe")
+    argv_file, argv_list = seen["argv"]
+    assert argv_file == str(real) and argv_list[0] == str(real)
+    assert argv_list[1:] == ["-E", enable.sys.executable, "-m", "xdna_npu", "enable"]
+
+
+def test_ensure_root_keeps_execvp_missing_binary_outcome(monkeypatch):
+    """sudo absent: which() -> None and the bare-name fallback keeps execvp's
+    own PATH-search failure (FileNotFoundError) -- the #101 'binary absent'
+    fact, not a new failure class invented by the resolver."""
+    seen = {}
+
+    def capture(file, args):
+        seen["argv"] = (file, list(args))
+
+    monkeypatch.setattr(os, "execvp", capture)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(enable.shutil, "which", lambda n: None)
+    enable._ensure_root("probe")
+    assert seen["argv"][0] == "sudo"

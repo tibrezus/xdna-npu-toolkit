@@ -141,23 +141,35 @@ def find_python312() -> str | None:
     """Find a CPython 3.12 interpreter (system or uv-managed)."""
     if (3, 12) == (sys.version_info.major, sys.version_info.minor):
         return sys.executable
-    try:
-        out = subprocess.run(["python3.12", "--version"], capture_output=True, text=True, timeout=PROBE_TIMEOUT)
-        version = (out.stdout + out.stderr).strip().split(" ")[-1]
-        if version.startswith("3.12"):
-            return "python3.12"
-    except (OSError, subprocess.SubprocessError):
-        # Missing binary (OSError) or a hung probe (SubprocessError) means
-        # "this candidate does not exist usefully" -- the uv lookup below is
-        # the degrade. A broken python3.12 that raises anything else is a bug
-        # worth seeing (#101).
-        pass
+    # S607 (#96): resolve the system candidate ONCE via shutil.which, probe
+    # AND return that absolute path. The old shape probed the bare
+    # `python3.12` and returned it bare, re-racing $PATH on every downstream
+    # invocation -- the interpreter that was validated and the one that
+    # later ran could be different binaries. which() -> None is the
+    # "candidate absent" arm the OSError catch used to surface (#101).
+    system_py = shutil.which("python3.12")
+    if system_py:
+        try:
+            out = subprocess.run([system_py, "--version"], capture_output=True,
+                                 text=True, timeout=PROBE_TIMEOUT)
+            version = (out.stdout + out.stderr).strip().split(" ")[-1]
+            if version.startswith("3.12"):
+                return system_py
+        except (OSError, subprocess.SubprocessError):
+            # Missing binary (OSError) or a hung probe (SubprocessError) means
+            # "this candidate does not exist usefully" -- the uv lookup below is
+            # the degrade. A broken python3.12 that raises anything else is a bug
+            # worth seeing (#101).
+            pass
     # uv-managed
     import glob
     uv = shutil.which("uv")
     if uv:
         try:
-            base = subprocess.run(["uv", "python", "dir"],
+            # S607 (#96): `uv` was already resolved to an absolute path above
+            # -- invoke THAT, not the bare name (which would re-race $PATH
+            # and let a decoy `uv` answer for the real one).
+            base = subprocess.run([uv, "python", "dir"],
                                   capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             # Missing uv (OSError) or a hung probe (SubprocessError) means
