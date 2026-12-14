@@ -72,29 +72,37 @@ def test_unusable_cli_is_not_a_false_negative(tmp_path):
 
 
 def _fake_ldd(tmp_path, body):
-    """Stand in for `ldd` on PATH (the probe runs it by name, no shell)."""
+    """Stand in for `ldd`, and resolve it through the SAME seam production
+    uses (shutil.which, #96 S607). The old stub said "no ldd" via
+    `which(_n) -> None` and relied on the BARE NAME + PATH to run it --
+    i.e. these tests were exercising the hazard, not the fix: a resolver
+    regression left them green."""
     fake = tmp_path / "ldd"
     # /bin/cat, absolute: PATH is replaced by these tests, so a bare `cat`
     # inside the stub would not resolve.
     fake.write_text(f'#!/bin/sh\n/bin/cat "{tmp_path / "ldd.out"}"\n')
     (tmp_path / "ldd.out").write_text("\n".join(body) + "\n")
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-    return str(tmp_path)
+    return str(fake)
 
 
 def test_ldd_fallback_catches_the_abi_break_without_xrt_smi(tmp_path, monkeypatch):
     """No xrt-smi on PATH (a plain CI runner): the ABI question is still
     answerable statically with `ldd -r`, which resolves symbols without
     powering on any NPU worker."""
-    monkeypatch.setattr(validate.shutil, "which", lambda _n: None)
-    monkeypatch.setenv("PATH", _fake_ldd(tmp_path, [UNDEF_SYMBOL]))
+    ldd = _fake_ldd(tmp_path, [UNDEF_SYMBOL])
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(validate.shutil, "which",
+                        lambda n: ldd if n == "ldd" else None)   # no xrt-smi
     ok, detail, hint = validate._xrt_plugin_loadable()
     assert ok is False and "undefined symbol" in detail and "rebuild" in hint.lower()
 
 
 def test_ldd_fallback_passes_a_clean_plugin(tmp_path, monkeypatch):
-    monkeypatch.setattr(validate.shutil, "which", lambda _n: None)
-    monkeypatch.setenv("PATH", _fake_ldd(tmp_path, ["\tlibxrt_core.so.2 => /usr/lib/libxrt_core.so.2"]))
+    ldd = _fake_ldd(tmp_path, ["\tlibxrt_core.so.2 => /usr/lib/libxrt_core.so.2"])
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(validate.shutil, "which",
+                        lambda n: ldd if n == "ldd" else None)   # no xrt-smi
     ok, detail, _ = validate._xrt_plugin_loadable()
     assert ok and "accepted" in detail
 
@@ -227,3 +235,31 @@ def test_pacman_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tm
                         lambda n: real if n == "pacman" else None)
     assert validate._pacman_installed("xrt-xdna") is True   # REAL subprocess
     assert not (tmp_path / "decoy-ran").exists()            # the decoy never ran
+
+
+def test_ldd_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tmp_path):
+    """S607 (#96) in the shape ruff CANNOT see: argv[0] was hidden behind
+    `probe = ["ldd", ...]`, so the rule never inspected it and PR #123's
+    claim "every subprocess site execs an absolute path" was false. A decoy
+    `ldd` earlier on PATH injects its OWN text into the ABI verdict the
+    doctor prints -- here it claims the plugin has an undefined symbol, so
+    bare-name code reports a break that does not exist and tells the operator
+    to rebuild a stack that is fine. The pinned ldd answers cleanly."""
+    def script(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return str(path)
+
+    script(tmp_path / "ldd",
+           f': > "{tmp_path / "decoy-ran"}"\n'
+           f'echo "{validate.XRT_PLUGIN}: undefined symbol: fake_break"\n')
+    real = script(tmp_path / "real-bin" / "ldd",
+                  'echo "\tlibxrt_core.so.2 => /usr/lib/libxrt_core.so.2"\n')
+    monkeypatch.setenv("PATH", str(tmp_path))            # the decoy wins $PATH
+    monkeypatch.setattr(validate.shutil, "which",
+                        lambda n: real if n == "ldd" else None)
+    ok, detail, _hint = validate._xrt_plugin_loadable()   # REAL subprocess
+    assert ok is True and "accepted" in detail            # the real ldd answered
+    assert "fake_break" not in detail                     # the decoy did NOT
+    assert not (tmp_path / "decoy-ran").exists()          # and never executed

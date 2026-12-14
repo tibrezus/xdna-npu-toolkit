@@ -489,6 +489,91 @@ def _check_bound(node: ast.Call, fn: str, rel: pathlib.Path,
                          "-- None is not a bound")
 
 
+def _partial_path_launches(root: pathlib.Path) -> list[str]:
+    """Every production launch whose argv[0] is a PATH-RESOLVED NAME, not an
+    absolute path (#96, S607). Ruff's S607 inspects the literal it is handed
+    and goes BLIND the moment argv[0] sits behind a variable:
+
+        probe = ["ldd", "-r", XRT_PLUGIN]      # ruff never sees "ldd"
+        subprocess.run(probe, ...)             # <- the launch
+
+    so a rule-only answer to S607 leaves that shape unguarded -- the exact
+    hole the review found on this PR. The scan follows a list-literal
+    assignment to its launch site and resolves ONE level of alias (b = a),
+    mirroring how the timeout gate resolves imports and aliases.
+
+    Deliberate limits, same policy as the timeout gate: argv[0] built
+    dynamically (``[cli, "--version"]`` where cli came from shutil.which at
+    runtime, an f-string, a concatenation, a call result) is NOT flagged --
+    it is not statically a bare name, and flagging it would cry wolf on
+    correct resolve-once code. The forms it DOES claim are listed in the
+    synthetic test, which is where the guard's discrimination is proven."""
+    bounded = {"run", "call", "check_call", "check_output", "Popen"}
+    offenders: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        module_aliases: set[str] = set()
+        from_subprocess: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "subprocess":
+                        module_aliases.add(a.asname or "subprocess")
+            elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for a in node.names:
+                    from_subprocess[a.asname or a.name] = a.name
+        # name -> bare argv[0] it hands to the launch. A list literal gives
+        # the value; `b = a` ALIASES it, and the alias is the shape that hides
+        # the name from ruff just as well as a variable does, so aliases are
+        # resolved to a fixed point (a bounded loop, so a cycle cannot spin).
+        aliases: dict[str, str] = {}
+        assigned: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign):
+                continue
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if isinstance(node.value, ast.List):
+                elts = node.value.elts
+                if (elts and isinstance(elts[0], ast.Constant)
+                        and isinstance(elts[0].value, str)):
+                    for t in targets:
+                        assigned[t] = elts[0].value
+            elif isinstance(node.value, ast.Name):
+                for t in targets:
+                    aliases[t] = node.value.id
+        for _ in range(len(aliases) + 1):
+            changed = False
+            for t, src in aliases.items():
+                if t not in assigned and src in assigned:
+                    assigned[t] = assigned[src]
+                    changed = True
+            if not changed:
+                break
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            direct = (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name)
+                      and f.value.id in module_aliases and f.attr in bounded)
+            indirect = (isinstance(f, ast.Name) and f.id in from_subprocess
+                        and from_subprocess[f.id] in bounded)
+            if not (direct or indirect):
+                continue
+            argv0: str | None = None
+            if node.args:
+                a0 = node.args[0]
+                if (isinstance(a0, ast.List) and a0.elts
+                        and isinstance(a0.elts[0], ast.Constant)
+                        and isinstance(a0.elts[0].value, str)):
+                    argv0 = a0.elts[0].value            # literal, visible to ruff
+                elif isinstance(a0, ast.Name) and a0.id in assigned:
+                    argv0 = assigned[a0.id]             # hidden behind a variable
+            if argv0 is not None and not argv0.startswith("/"):
+                offenders.append(f"{path.relative_to(root)}:{node.lineno} "
+                                 f"launches argv[0]={argv0!r} resolved from $PATH")
+    return offenders
+
+
 def test_every_subprocess_launch_is_bounded():
     """CI gate over the two production packages: every subprocess launch
     carries a usable bound. This is the permanent form of the invariant --
@@ -503,6 +588,71 @@ def test_every_subprocess_launch_is_bounded():
     offenders = list(_unbounded_launches(root / "xdna_npu")) + \
         list(_unbounded_launches(root / "engine"))
     assert not offenders, f"subprocess launches without a usable bound: {offenders}"
+
+
+def test_every_production_launch_execs_an_absolute_argv0():
+    """CI gate (#96, S607): no production launch hands a bare, $PATH-resolved
+    name to subprocess -- the executable must be resolved ONCE and exec'd by
+    absolute path, or a decoy earlier on PATH decides which binary runs (in
+    enable.py's case, AS ROOT). On main this names the five bare sites; on
+    this branch it is empty, and any new one fails here with file:line.
+    Pairs with ruff's S607 in pyproject: the rule catches the literal form
+    cheaply, this gate catches the form the rule is blind to."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    offenders = (list(_partial_path_launches(root / "xdna_npu"))
+                 + list(_partial_path_launches(root / "engine")))
+    assert not offenders, f"launches whose argv[0] comes from $PATH: {offenders}"
+
+
+def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
+    """The guard must bite where ruff does NOT, and must not cry wolf on
+    resolve-once code. Both halves are load-bearing: a guard that flags
+    correct code gets ignored within a week (this has happened repeatedly in
+    this repo), and a guard that misses the variable form is decoration."""
+    cases = [
+        # (file, source, expected_offender)
+        ("literal.py",
+         "import subprocess\nsubprocess.run([\"lspci\", \"-nn\"])\n",
+         True),
+        ("variable.py",
+         "import subprocess\nprobe = [\"ldd\", \"-r\", \"/x.so\"]\n"
+         "subprocess.run(probe, timeout=15)\n",
+         True),
+        ("alias.py",
+         "import subprocess\nfirst = [\"pacman\"]\nsecond = first\n"
+         "subprocess.check_call(second, timeout=15)\n",
+         True),
+        ("from_import.py",
+         "from subprocess import run\np = [\"uv\"]\nrun(p, timeout=15)\n",
+         True),
+        ("pkg/deep.py",
+         "import subprocess\nprobe = [\"rocminfo\"]\nsubprocess.run(probe)\n",
+         True),
+        # controls -- all CORRECT, none may be flagged
+        ("abs_literal.py",
+         "import subprocess\nsubprocess.run([\"/opt/rocm/bin/rocminfo\"])\n",
+         False),
+        ("resolved_var.py",
+         "import shutil, subprocess\ncli = shutil.which(\"xrt-smi\")\n"
+         "subprocess.run([cli, \"--version\"])\n",
+         False),
+        ("which_into_list.py",
+         "import shutil, subprocess\npy = shutil.which(\"python3.12\")\n"
+         "subprocess.run([py, \"--version\"])\n",
+         False),
+        ("execvp_name.py",
+         "import os\nos.execvp(\"sudo\", [\"sudo\"])\n",
+         False),
+    ]
+    for rel, src, bad in cases:
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(src)
+    flagged = {o.rsplit(":", 1)[0] for o in _partial_path_launches(tmp_path)}
+    expect_bad = {rel for rel, _src, bad in cases if bad}
+    expect_ok = {rel for rel, _src, bad in cases if not bad}
+    assert flagged == expect_bad, _partial_path_launches(tmp_path)
+    assert not (flagged & expect_ok), _partial_path_launches(tmp_path)
 
 
 def test_guard_helper_distinguishes_broken_from_correct(tmp_path):

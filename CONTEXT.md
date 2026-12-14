@@ -36,7 +36,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/detect.py` | 217 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
-| `xdna_npu/validate.py` | 275 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
+| `xdna_npu/validate.py` | 282 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 196 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 195 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 310 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
