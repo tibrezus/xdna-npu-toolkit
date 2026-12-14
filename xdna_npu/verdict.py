@@ -88,28 +88,36 @@ def _igpu() -> tuple[str | None, str | None, set[str]]:
     # the next) is preserved.
     candidates = list(dict.fromkeys(
         c for c in (_ROCM_ROCMINFO, shutil.which("rocminfo")) if c))
-    try:
-        for cand in candidates:
+    # The handler is INSIDE the loop: a candidate that is absent or unexecutable
+    # must fall through to the NEXT one, not abort the search. With it outside
+    # (as on main, and as this PR's first draft), whichever candidate came
+    # first masked the other -- a machine whose rocminfo lives only on $PATH,
+    # or only in /opt/rocm, lost its ISA and fell through to the name guess.
+    for cand in candidates:
+        try:
             out = subprocess.run(
                 [cand], capture_output=True, text=True, check=False,
                 timeout=PROBE_TIMEOUT).stdout
-            archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
-            if archs:
-                gfx = archs[0]
-                break
-    except subprocess.TimeoutExpired:
-        # The diagnosable outcome: a hung rocminfo (GPU reset, driver wedge) is
-        # NOT evidence about the ISA. Distinguish it from "rocminfo absent",
-        # which may fall through to the marketing-name guess -- a silent ROCm
-        # must not yield a guessed arch whose override then fails to compile.
-        # assess() names the tool and the bound.
-        hung.add("rocminfo")
-    except OSError:
-        # rocminfo absent degrades to gfx=None; the name-guess fallback below
-        # is the documented last resort (pinned by test_verdict) (#101). A
-        # TIMEOUT is the arm above (#99) and must NOT reach the guess; other
-        # SubprocessErrors are unreachable (no check=True, no CalledProcessError).
-        pass
+        except subprocess.TimeoutExpired:
+            # The diagnosable outcome: a hung rocminfo (GPU reset, driver wedge)
+            # is NOT evidence about the ISA. Distinct from "rocminfo absent",
+            # which may fall through to the marketing-name guess -- a silent
+            # ROCm must not yield a guessed arch whose override then fails to
+            # compile. Stop probing (a second candidate would most likely hang
+            # too) and let assess() name the tool and the bound (#99).
+            hung.add("rocminfo")
+            break
+        except OSError:
+            # This candidate is absent or refused to exec; the NEXT one is
+            # still worth trying (#101: "binary absent" stays its own fact).
+            # Other SubprocessErrors are unreachable -- run() without check=True
+            # never raises CalledProcessError.
+            continue
+        archs = re.findall(r"amdgcn-amd-amdhsa--(gfx[0-9a-z]+)", out)
+        if archs:
+            gfx = archs[0]
+            break
+
     if gfx is None and "rocminfo" not in hung and name and any(
             k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):
         gfx = "gfx1100"        # last-resort guess, clearly second-best

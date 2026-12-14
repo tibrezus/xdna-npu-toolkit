@@ -108,6 +108,31 @@ def _executable(path, body):
     return str(path)
 
 
+class _Probes:
+    """subprocess.run stand-in that records EVERY probe, so a test can assert
+    not just the answer but HOW MANY candidates ran and which one answered.
+    `fail` names candidates that raise OSError (absent / refused exec), `hang`
+    names those that time out; the rest answer `answer`."""
+
+    def __init__(self, answer=None, fail=(), hang=()):
+        self.cmds = []
+        # `or` would turn an EXPLICIT empty answer into the default; None is
+        # the only "use the default" marker here.
+        self._answer = ROCMINFO if answer is None else answer
+        self._fail = set(fail)
+        self._hang = set(hang)
+
+    def __call__(self, cmd, **kw):
+        self.cmds.append(cmd[0])
+        if cmd[0] in self._hang:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw["timeout"])
+        if cmd[0] in self._fail:
+            raise FileNotFoundError(cmd[0])
+        if "rocminfo" in cmd[0]:
+            return _Done(self._answer)
+        return _Done(LSPCI)
+
+
 def _stage_probes(monkeypatch):
     """Production resolves its probes via shutil.which and invokes the
     resolved absolute path (S607, #96). The run-stubs below answer for
@@ -169,4 +194,77 @@ def test_lspci_exec_failure_keeps_the_degrade(monkeypatch, tmp_path):
                         lambda n: str(tmp_path / "gone"))
     monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", str(tmp_path / "also-gone"))
     name, gfx, hung = verdict._igpu()
+    assert name is None and gfx is None and hung == set()
+
+def _which(**resolved):
+    """Resolve ONE name per arm, so a probe count means what it says. Names
+    absent from `resolved` resolve to None (the runner-like case where the
+    lspci arm never runs)."""
+
+    def w(n):
+        return resolved.get(n)
+    return w
+
+
+def test_pinned_arm_absent_still_falls_through_to_the_path_arm(monkeypatch):
+    """"First" must not mean "only". A machine with ROCm installed somewhere
+    other than the pinned prefix (an unrooted pip/conda ROCm, a container that
+    puts it under /usr) has rocminfo on $PATH and nothing at /opt/rocm, so
+    candidate 1 raises OSError and candidate 2 must still be probed. With the
+    handler OUTSIDE the loop the search aborts at candidate 1, gfx comes back
+    None, and the marketing-name guess below silently invents gfx1100 -- an
+    arch whose override then fails to compile. On the pre-fix shape this fails
+    with `assert None == 'gfx1103'`, which is the regression it exists for."""
+    rec = _Probes(fail=("/opt/rocm/bin/rocminfo",))
+    monkeypatch.setattr(verdict.subprocess, "run", rec)
+    monkeypatch.setattr(verdict.shutil, "which",
+                        _which(rocminfo="/usr/local/bin/rocminfo"))
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", "/opt/rocm/bin/rocminfo")
+    name, gfx, hung = verdict._igpu()
+    assert rec.cmds == ["/opt/rocm/bin/rocminfo", "/usr/local/bin/rocminfo"]
+    assert gfx == "gfx1103"                        # the ISA came from candidate 2
+    assert hung == set()                            # absent is not wedged
+
+
+def test_path_arm_absent_still_lets_the_pinned_arm_answer(monkeypatch):
+    """The mirror case -- also broken on main, whose order was PATH-first
+    with a single handler: rocminfo exists ONLY at the pinned install and
+    $PATH resolves nothing. which() -> None leaves one candidate, and it
+    must still produce the arch rather than the name guess."""
+    rec = _Probes()
+    monkeypatch.setattr(verdict.subprocess, "run", rec)
+    monkeypatch.setattr(verdict.shutil, "which", _which())
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", "/opt/rocm/bin/rocminfo")
+    name, gfx, hung = verdict._igpu()
+    assert rec.cmds == ["/opt/rocm/bin/rocminfo"]   # exactly the pinned probe
+    assert gfx == "gfx1103" and hung == set()
+
+
+def test_dedup_keeps_one_probe_when_the_path_hit_IS_the_pinned_install(monkeypatch):
+    """A normal laptop: which() answers the SAME path as the pinned install,
+    so dict.fromkeys collapses the candidates into ONE probe. Drop the dedup
+    and this fails on probe count (2) while every other test stays green --
+    nothing else watches the duplicate. Empty output keeps the loop from
+    breaking on the first hit, so the count reflects the candidate LIST."""
+    rec = _Probes(answer="")
+    monkeypatch.setattr(verdict.subprocess, "run", rec)
+    same = "/opt/rocm/bin/rocminfo"
+    monkeypatch.setattr(verdict.shutil, "which", _which(rocminfo=same))
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", same)
+    name, gfx, hung = verdict._igpu()
+    assert rec.cmds == [same]                       # ONE probe, not two
+    assert gfx is None                                # empty output: no arch
+    assert hung == set()                            # and no hang invented
+
+
+def test_lspci_absent_from_path_degrades_the_same_as_exec_failure(monkeypatch, tmp_path):
+    """#101 keeps "binary absent" and "binary refused" as the SAME degrade for
+    lspci (name=None) and NEITHER is a hang; only TimeoutExpired populates
+    `hung`. This pins the which() -> None arm explicitly -- the arm the
+    resolve-once change ADDED, previously unobservable because the bare-name
+    call always reached an OSError instead."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(verdict.shutil, "which", _which())
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", str(tmp_path / "also-gone"))
+    name, gfx, hung = verdict._igpu()               # REAL subprocesses, none runnable
     assert name is None and gfx is None and hung == set()
