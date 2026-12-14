@@ -43,6 +43,14 @@ jobs:
       # The engine tests need torch. CPU-only wheel index: these runners have
       # no GPU, and GPU workloads are CI-only by policy anyway.
       - run: pip install ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
+      # Case-1 safety, by construction (#111): every pytest invocation in this
+      # job runs from the CHECKOUT ROOT, so the working tree wins sys.path
+      # precedence over the wheel the `pip install .` steps just put in
+      # site-packages -- the suite measures the code under review, not the
+      # installed copy (tests/test_env_hygiene.py fails loudly if that ever
+      # stops holding). Do NOT add a step that `cd`s elsewhere before pytest:
+      # from any other cwd the installed copy shadows the tree, and this job
+      # quietly reports green for code that is not there.
       - run: pip install . pytest && python -m pytest -q tests && xdna-npu --help > /dev/null
       - run: xdna-embed --help > /dev/null
       # Coverage ratchet (issue #104). Baseline was TOTAL 65 % with

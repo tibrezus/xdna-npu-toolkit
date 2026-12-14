@@ -238,10 +238,59 @@ def test_pyproject_derives_the_version_without_a_literal():
     assert dyn["version"] == {"attr": "xdna_npu.__version__"}, dyn
 
 
+def residue_metadata_versions() -> list[tuple[Path, str | None]]:
+    """(dir, version) for same-name `*.egg-info` residue in the repo root --
+    the legacy dist layout `importlib.metadata` reads when the repo root is on
+    sys.path (which it is: the suite runs from the checkout root). `version`
+    is None when a metadata file exists without a Version header -- the same
+    poison, just one that surfaces as a None version instead of a stale one."""
+    out: list[tuple[Path, str | None]] = []
+    stem = DIST_NAME.replace("-", "_")
+    for d in sorted(REPO_ROOT.glob("*.egg-info")):
+        if d.name[: -len(".egg-info")].replace("-", "_") != stem:
+            continue
+        for meta in ("PKG-INFO", "METADATA"):
+            f = d / meta
+            if not f.is_file():
+                continue
+            version: str | None = None
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("Version:"):
+                    version = line.split(":", 1)[1].strip()
+                    break
+            out.append((d, version))
+            break
+    return out
+
+
 def test_installed_metadata_agrees_when_present():
     """Secondary guard, explicitly skipped when the distribution is absent:
     an INSTALLED wheel must report the single literal's value, which proves the
-    dynamic attr actually resolves at build time."""
+    dynamic attr actually resolves at build time.
+
+    Residue first (#111, measured): a `*.egg-info` left in the repo root by an
+    in-tree build sits AHEAD of site-packages on sys.path, so the version()
+    call below reads THE RESIDUE, not the install. A residue whose version
+    disagrees with the working tree is stale -- this fails LOUDLY, naming the
+    residue and the remedy, instead of failing (or silently agreeing) for a
+    reason that has nothing to do with the diff. A FRESH residue -- CI's own
+    in-tree `pip install .` leaves one, at the version it just built -- agrees
+    and must stay green, so the guard keys on DISAGREEMENT, not existence:
+    failing on mere existence would be red on every CI run.
+
+    "Package not installed" without disagreeing residue is still a SKIP: that
+    is a legitimate env shape (no wheel, no residue), not a dirty one.
+    Remedy for the dirty shape: `rm -rf build *.egg-info`, re-run.
+    """
+    stale = [(d, v) for d, v in residue_metadata_versions() if v != xdna_npu.__version__]
+    if stale:
+        pytest.fail(
+            "stale build residue in the repo root would answer the metadata "
+            "read below, not the installed distribution -- the environment is "
+            "dirty, this run says nothing about the diff. Remedy: "
+            "`rm -rf build *.egg-info` and re-run. Residue found:\n  "
+            + "\n  ".join(f"{d} (Version: {v})" for d, v in stale)
+        )
     try:
         found = importlib.metadata.version(DIST_NAME)
     except importlib.metadata.PackageNotFoundError:

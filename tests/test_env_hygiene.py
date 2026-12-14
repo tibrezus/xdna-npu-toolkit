@@ -49,6 +49,23 @@ def test_imported_packages_come_from_the_working_tree():
         + "\n  ".join(offenders)
     )
 
+    # The predicate the #111 measurement turns on, stated as its own check:
+    # NOTHING may be loaded from a site-packages tree. While the exact-path
+    # assertion above holds it is subsumed -- but a repo-local
+    # `.venv/.../site-packages` copy is INSIDE the tree and still wrong (the
+    # case the docstring rules a prefix test out for). If the exact-path check
+    # is ever relaxed, this is the check that must keep firing.
+    shadowed = [
+        mod.__name__
+        for mod in (xdna_npu, engine)
+        if "site-packages" in Path(mod.__file__).resolve().parts
+    ]
+    assert not shadowed, (
+        "loaded from a site-packages copy -- the installed shadow wins, so "
+        "everything this run reports is about code that is not under review: "
+        + ", ".join(shadowed)
+    )
+
 
 def test_the_wrong_copy_is_reachable_so_the_guard_can_fire(tmp_path):
     """Falsifiability for the guard above -- it must be capable of failing.
