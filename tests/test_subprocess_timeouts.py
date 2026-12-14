@@ -561,6 +561,30 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
     def bare(name: str) -> bool:
         return bool(name) and not name.startswith("/")
 
+    def _walk_scope(node: ast.AST):
+        """Every node of THIS scope, without descending into a nested
+        function/class BODY. `collect()` keeps a def in the scope list
+        (its decorators and defaults are evaluated HERE) but not its body;
+        a plain ast.walk would re-enter that body and attribute its launches
+        and its name bindings to the ENCLOSING scope -- so an inner
+        `x = ["/usr/bin/real"]; run(x)` was judged against the outer
+        `x = ["ldd"]` and correct code was flagged (a FALSE POSITIVE, the
+        class of defect that gets a gate ignored). A control that is only
+        green because of such a leak is itself the defect, so the pairing
+        is pinned in the synthetic test."""
+        yield node
+        skip_body = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                      ast.ClassDef))
+        for field, value in ast.iter_fields(node):
+            if skip_body and field == "body":
+                continue          # a def/class body is a separate scope
+            if isinstance(value, list):
+                for v in value:
+                    if isinstance(v, ast.AST):
+                        yield from _walk_scope(v)
+            elif isinstance(value, ast.AST):
+                yield from _walk_scope(value)
+
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         module_aliases: set[str] = set()
@@ -579,6 +603,8 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
             names: dict[str, set[str]] = {}     # name -> bare argv[0] literals
             aliases: dict[str, str] = {}       # name -> aliased name
             looped: dict[str, set[str]] = {}   # for-target -> its element literals
+            # `scope` already excludes nested def/class BODIES (see collect):
+            # a nested binding must not colour this scope's launches.
             for node in scope:
                 if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
                     src = node.iter
@@ -646,7 +672,7 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
             # launch two or three times -- which inflates the "N offenders
             # on main" figure the docstring quotes (measured: 21 reported
             # for 5 distinct sites) and makes the count meaningless.
-            for call in (c for c in ast.walk(scope_root)
+            for call in (c for c in _walk_scope(scope_root)
                          if isinstance(c, ast.Call)):
                     is_exec = (isinstance(call.func, ast.Attribute)
                                and isinstance(call.func.value, ast.Name)
@@ -810,6 +836,20 @@ def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
         ("other_fn.py",
          'import subprocess\ndef bad():\n    x = ["ldd"]\n'
          'def good():\n    subprocess.run(["/usr/bin/real"])\n', False),
+        # the leak pairing: the INNER scope rebinds the name to an absolute
+        # path, so its launch is correct and must not be judged against the
+        # outer binding. Under a leaking walk this control went green by
+        # accident -- it is here precisely to fail if scoping regresses.
+        ("inner_rebind.py",
+         'import subprocess\ndef outer():\n    x = ["ldd"]\n'
+         '    def inner():\n        x = ["/usr/bin/real"]\n'
+         '        subprocess.run(x)\n', False),
+        # and the same leak the other way: an inner launch IS its own scope's
+        # business and must be flagged from THERE, not missed.
+        ("inner_launch.py",
+         'import subprocess\ndef outer():\n    x = ["/usr/bin/a"]\n'
+         '    def inner():\n        x = ["rocminfo"]\n'
+         '        subprocess.run(x)\n', True),
     ]
     for rel, src, bad in cases:
         f = tmp_path / rel
