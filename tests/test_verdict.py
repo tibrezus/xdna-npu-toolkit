@@ -273,3 +273,23 @@ def test_lspci_absent_from_path_degrades_the_same_as_exec_failure(monkeypatch, t
     monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", str(tmp_path / "also-gone"))
     name, gfx, hung = verdict._igpu()               # REAL subprocesses, none runnable
     assert name is None and gfx is None and hung == set()
+
+
+def test_a_hung_pinned_candidate_does_not_burn_a_second_timeout(monkeypatch):
+    """`break` in the TimeoutExpired arm is a POLICY, not a detail: a rocminfo
+    that wedges past PROBE_TIMEOUT means the driver is down, so a second
+    candidate would most likely hang for another 15s -- the doctor would stall
+    for 30s to learn one fact. With the pinned arm hanging and a DISTINCT
+    PATH candidate available, exactly ONE probe may run. Every other timeout
+    test dedups candidates to one entry, so `break` -> `continue` was
+    invisible: this test pins the two-candidate case (probe count 1, and
+    `gfx` stays None so the name guess is still suppressed by `hung`)."""
+    rec = _Probes(hang=("/opt/rocm/bin/rocminfo",))
+    monkeypatch.setattr(verdict.subprocess, "run", rec)
+    monkeypatch.setattr(verdict.shutil, "which",
+                        _which(rocminfo="/usr/local/bin/rocminfo"))
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", "/opt/rocm/bin/rocminfo")
+    name, gfx, hung = verdict._igpu()
+    assert rec.cmds == ["/opt/rocm/bin/rocminfo"]   # candidate 2 NOT probed
+    assert hung == {"rocminfo"}                     # the hang IS the fact
+    assert gfx is None                                # and the guess is suppressed

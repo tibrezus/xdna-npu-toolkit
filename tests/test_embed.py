@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 from xdna_npu import embed
+from xdna_npu.timeouts import PROBE_TIMEOUT
 
 # sys.version_info is a NAMEDTUPLE (a tuple subclass) whose members pytest's
 # own reporting hooks compare with >=. A SimpleNamespace stand-in satisfies
@@ -52,17 +53,30 @@ def test_find_python312_resolved_probe_failure_still_degrades_to_uv(monkeypatch,
     path so the probe RUNS, then fail it as OSError (binary vanished between
     resolve and exec) and as TimeoutExpired (hung probe): both must degrade to
     the uv lookup, not raise, and not return the broken candidate.
-    `uv` resolves to None, so the degrade's observable end state is None."""
+    The uv arm IS reached and DOES answer: stubbing which("uv") to None as
+    well would make the assertion `is None` and leave the whole fall-through
+    unpinned (replacing `pass` with `return None` then stayed green). uv
+    resolves and answers with a real base dir holding a 3.12, so the
+    observable end state is THAT interpreter -- proof the degrade continued
+    into the next lookup rather than aborting."""
     for exc in (FileNotFoundError("python3.12"),
                 subprocess.TimeoutExpired(cmd=["/opt/py312", "--version"], timeout=5)):
+        managed = tmp_path / "uvbase" / "cpython-3.12.9" / "bin" / "python3.12"
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_text("")            # only its PATH is globbed
+
         def run(cmd, *a, _exc=exc, **k):
-            raise _exc
+            if "python3.12" in str(cmd[0]) and "--version" in cmd:
+                raise _exc
+            return subprocess.CompletedProcess(cmd, 0,
+                                               stdout=str(tmp_path / "uvbase"),
+                                               stderr="")
 
         monkeypatch.setattr(embed.sys, "version_info", _not_312())
         monkeypatch.setattr(embed.subprocess, "run", run)
         monkeypatch.setattr(embed.shutil, "which",
-                            lambda n: "/opt/py312" if n == "python3.12" else None)
-        assert embed.find_python312() is None, exc
+                            lambda n: "/opt/py312" if n == "python3.12" else "/usr/bin/uv")
+        assert embed.find_python312() == str(managed), exc
 
 
 def test_find_python312_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
@@ -75,6 +89,44 @@ def test_find_python312_probe_failure_does_not_swallow_an_unrelated_error(monkey
     monkeypatch.setattr(embed.subprocess, "run", run)
     monkeypatch.setattr(embed.shutil, "which",
                         lambda n: "/opt/py312" if n == "python3.12" else None)
+    with pytest.raises(RuntimeError):
+        embed.find_python312()
+
+
+def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path):
+    """The uv arm's OWN narrow catch (#101: uv absent -> OSError, uv hung ->
+    SubprocessError) had ZERO coverage -- `base = ""` -> `raise` left the
+    whole suite green, and term-missing showed those lines never executed.
+    With uv resolved and its probe failing, the code must fall back to the
+    default uv search dir rather than raise or give up. Stubbing expanduser
+    keeps the assertion hermetic: the fallback path is what is pinned, not
+    whatever happens to sit in the developer's home directory."""
+    default = tmp_path / "home" / ".local" / "share" / "uv" / "python"
+    managed = default / "cpython-3.12.7" / "bin" / "python3.12"
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_text("")
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+    monkeypatch.setattr(embed.os.path, "expanduser", lambda p: str(default))
+    for exc in (FileNotFoundError("uv"),
+                subprocess.TimeoutExpired(cmd=["/usr/bin/uv", "python", "dir"],
+                                          timeout=PROBE_TIMEOUT)):
+        def run(cmd, *a, _exc=exc, **k):
+            raise _exc
+        monkeypatch.setattr(embed.subprocess, "run", run)
+        assert embed.find_python312() == str(managed), exc
+
+
+def test_uv_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
+    """Same arm, other side of the narrowing: uv raising anything outside
+    (OSError, SubprocessError) is a bug and must surface, not degrade."""
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+    def run(cmd, *a, **k):
+        raise RuntimeError("uv exploded")
+    monkeypatch.setattr(embed.subprocess, "run", run)
     with pytest.raises(RuntimeError):
         embed.find_python312()
 

@@ -723,15 +723,14 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
     """execvp resolves the bare `sudo` against $PATH AT EXEC TIME -- the race
     winner would re-exec this package AS ROOT (S607, #96). _ensure_root must
     exec the path shutil.which resolved. The decoy sudo on PATH is a real
-    script, but NO MARKER ASSERTION: _ensure_root ends in os.execvp, which
-    the conftest guard forbids running for real, so the decoy is never
-    spawned and a marker check would be VACUOUS. argv[0] IS the observable
-    "which binary would exec" fact here, and it is what the assertions
-    below pin."""
-    # The decoy needs no marker file here: _ensure_root ends in os.execvp,
-    # which the conftest guard forbids running for real, so the decoy is
-    # never spawned and a marker assertion would be VACUOUS. argv[0] IS
-    # the observable "which binary would exec" fact, asserted below.
+    script, but there is NO MARKER ASSERTION here: os.execvp is stubbed
+    (the conftest guard forbids re-execing the test process), so the decoy
+    can never be spawned and a marker check would be VACUOUS. argv[0] IS
+    the observable "which binary WOULD exec", and that is what the
+    assertions below pin -- bare "sudo" there means execvp would resolve
+    the decoy at exec time, which is the hazard (#96)."""
+    decoy = tmp_path / "sudo"          # the $PATH race winner, as described
+    decoy.write_text("#!/bin/sh\n")
     real = tmp_path / "real-bin" / "sudo"
     real.parent.mkdir()
     real.write_text("#!/bin/sh\n")
@@ -742,7 +741,7 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
 
     monkeypatch.setattr(os, "execvp", capture)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)    # force the re-exec path
-    monkeypatch.setenv("PATH", str(tmp_path))           # a decoy IS on $PATH
+    monkeypatch.setenv("PATH", str(tmp_path))   # the decoy sudo IS the $PATH winner
     monkeypatch.setattr(enable.shutil, "which",
                         lambda n: str(real) if n == "sudo" else None)
     enable._ensure_root("probe")
