@@ -575,8 +575,7 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                     from_subprocess[a.asname or a.name] = a.name
 
         for scope in scopes(tree.body):
-            scope_root = ast.Module(body=scope, type_ignores=[]) \
-                if hasattr(ast, "Module") else None
+            scope_root = ast.Module(body=scope, type_ignores=[])
             names: dict[str, set[str]] = {}     # name -> bare argv[0] literals
             aliases: dict[str, str] = {}       # name -> aliased name
             looped: dict[str, set[str]] = {}   # for-target -> its element literals
@@ -647,8 +646,7 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
             # launch two or three times -- which inflates the "N offenders
             # on main" figure the docstring quotes (measured: 21 reported
             # for 5 distinct sites) and makes the count meaningless.
-            calls = {id(n): n for n in ast.walk(scope_root)}
-            for call in (c for c in calls.values()
+            for call in (c for c in ast.walk(scope_root)
                          if isinstance(c, ast.Call)):
                     is_exec = (isinstance(call.func, ast.Attribute)
                                and isinstance(call.func.value, ast.Name)
@@ -698,7 +696,16 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                     if value is not None and bare(value):
                         offenders.append(f"{path.relative_to(root)}:{call.lineno} "
                                          f"launches argv[0]={value!r} resolved from $PATH")
-    return offenders
+    # Report each launch ONCE. `scope` holds compound statements AND their
+    # inner statements, so one launch is reached several times and a raw
+    # count would mean nothing (measured: main reported 21, then 12, for
+    # 5 distinct sites). The message already identifies file:line + argv[0],
+    # so the duplicate is structural; dedupe on it rather than on node
+    # identity, which would need `ast` header semantics (a nested def's
+    # decorators belong to this scope, its body does not).
+    seen: set[str] = set()
+    return [o for o in offenders if o not in seen and not seen.add(o)]
+
 
 
 def test_every_subprocess_launch_is_bounded():
@@ -721,10 +728,18 @@ def test_every_production_launch_execs_an_absolute_argv0():
     """CI gate (#96, S607): no production launch hands a bare, $PATH-resolved
     name to subprocess -- the executable must be resolved ONCE and exec'd by
     absolute path, or a decoy earlier on PATH decides which binary runs (in
-    enable.py's case, AS ROOT). On main this names the five bare sites; on
-    this branch it is empty, and any new one fails here with file:line.
+    enable.py's case, AS ROOT). Measured on clean main: this gate names SEVEN
+    sites, ruff's S607 FIVE -- the two extra are `os.execvp("sudo", ...)` (a
+    different call family the rule does not cover) and verdict.py's
+    `for cand in ("rocminfo", ...)` (no launch site shows a literal bare
+    name; only the iterable does). On this branch both are empty, and any
+    new one fails here with file:line.
+
     Pairs with ruff's S607 in pyproject: the rule catches the literal form
-    cheaply, this gate catches the form the rule is blind to."""
+    cheaply and is reviewer-visible; this gate catches the forms the rule
+    is structurally blind to (argv[0] behind a variable, a keyword arg,
+    an iterable, or the exec* family). Every form it claims is pinned in
+    the synthetic test below, INCLUDING controls that must NOT be flagged."""
     root = pathlib.Path(__file__).resolve().parents[1]
     offenders = (list(_partial_path_launches(root / "xdna_npu"))
                  + list(_partial_path_launches(root / "engine")))
