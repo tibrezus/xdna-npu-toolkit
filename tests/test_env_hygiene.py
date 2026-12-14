@@ -50,6 +50,30 @@ def test_imported_packages_come_from_the_working_tree():
     )
 
 
+def test_no_module_is_loaded_from_site_packages():
+    """The #111 predicate as its OWN check, deliberately not appended to the
+    exact-path test: the first review of this round measured the appended
+    block to be DEAD CODE -- from a foreign cwd the exact-path assert fires
+    first and the appended check is unreachable; from the repo root it can
+    never fire. Split out, it fails from ITS OWN line and can be mutated
+    (and shown to flip) independently.
+
+    A repo-local `.venv/.../site-packages` copy is INSIDE the tree and still
+    wrong -- the case that rules a prefix test out for the exact-path check
+    above. If that check is ever relaxed, this is the one that must keep
+    firing."""
+    shadowed = [
+        f"{mod.__name__}: {Path(mod.__file__).resolve()}"
+        for mod in (xdna_npu, engine)
+        if "site-packages" in Path(mod.__file__).resolve().parts
+    ]
+    assert not shadowed, (
+        "loaded from a site-packages copy -- the installed shadow wins, so "
+        "everything this run reports is about code that is not under review:\n  "
+        + "\n  ".join(shadowed)
+    )
+
+
 def test_the_wrong_copy_is_reachable_so_the_guard_can_fire(tmp_path):
     """Falsifiability for the guard above -- it must be capable of failing.
 

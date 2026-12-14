@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ast
 import importlib.metadata
+import sys
 from pathlib import Path
 
 import pytest
@@ -238,15 +239,195 @@ def test_pyproject_derives_the_version_without_a_literal():
     assert dyn["version"] == {"attr": "xdna_npu.__version__"}, dyn
 
 
+NORM_DIST_NAME = DIST_NAME.replace("-", "_")
+
+
+def _is_our_info_dir(name: str) -> bool:
+    """True for a distribution-info dir of THIS project, versioned or not:
+    both layouts importlib.metadata discovers from a sys.path entry, measured
+    on 3.12: `<name>.egg-info`, `<name>-<ver>.egg-info`, `<name>.dist-info`,
+    `<name>-<ver>.dist-info` (discovery scans the TOP LEVEL of an entry only,
+    so nested build/ or .venv dirs are not a poison channel)."""
+    for suffix in (".egg-info", ".dist-info"):
+        if name.endswith(suffix):
+            stem = name[: -len(suffix)].replace("-", "_")
+            tail = stem[len(NORM_DIST_NAME) + 1 :]
+            return stem == NORM_DIST_NAME or (
+                stem.startswith(NORM_DIST_NAME + "_") and tail[:1].isdigit()
+            )
+    return False
+
+
+def residue_metadata_versions(root: Path = REPO_ROOT) -> list[tuple[Path, str | None]]:
+    """(dir, version) for every on-disk distribution-info dir of THIS project
+    directly under `root` -- exactly the set `importlib.metadata` will discover
+    if `root` lands on sys.path (which it does: the suite runs from the
+    checkout root). Version is None when a metadata file exists without a
+    Version header -- the same poison, surfacing as a None version.
+    `test_residue_scan_matches_importlib_discovery` pins this scan against
+    importlib's OWN discovery so the two cannot drift apart."""
+    out: list[tuple[Path, str | None]] = []
+    for d in sorted(root.glob("*.egg-info")) + sorted(root.glob("*.dist-info")):
+        if not _is_our_info_dir(d.name):
+            continue
+        meta = next(
+            (f for f in (d / n for n in ("PKG-INFO", "METADATA")) if f.is_file()),
+            None,
+        )
+        if meta is None:
+            continue  # without PKG-INFO/METADATA neither does importlib see it
+        version: str | None = None
+        for line in meta.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Version:"):
+                version = line.split(":", 1)[1].strip()
+                break
+        out.append((d, version))
+    return out
+
+
+def assert_no_stale_residue(root: Path = REPO_ROOT) -> None:
+    """The loud branch of the #111 guard, factored out so it is UNIT-TESTABLE:
+    a first draft kept it inline in the test below and the review showed it
+    had no coverage at all. A residue whose version disagrees with the working
+    tree is stale -- it sits AHEAD of site-packages on sys.path, so any
+    version() read would answer THE RESIDUE. Fails naming the directory and
+    the version, with the remedy."""
+    stale = [
+        (d, v) for d, v in residue_metadata_versions(root) if v != xdna_npu.__version__
+    ]
+    if stale:
+        pytest.fail(
+            "stale distribution-info residue would answer metadata reads that "
+            "put this tree on sys.path, not the installed distribution -- the "
+            "environment is dirty, the run says nothing about the diff. "
+            "Remedy: `rm -rf build *.egg-info *.dist-info` and re-run. "
+            "Residue found:\n  "
+            + "\n  ".join(f"{d} (Version: {v})" for d, v in stale)
+        )
+
+
+def installed_version_excluding_tree(root: Path = REPO_ROOT) -> str | None:
+    """Version of the INSTALLED distribution, read with `root` REMOVED from
+    sys.path. Without this, an agreeing in-tree residue shadows the wheel and
+    the agreement assert certifies the residue, not the install -- exactly
+    what CI's own in-tree `pip install .` leaves behind (measured: all four
+    top-level info-dir layouts are discoverable). Uses importlib's own
+    discovery over the remaining entries, so editable installs and repo-local
+    venvs resolve through the machinery rather than a name guess."""
+    entries = [e for e in sys.path if e and Path(e).resolve() != root]
+    for d in importlib.metadata.distributions(path=entries):
+        name = d.metadata.get("Name") or ""
+        if name.replace("-", "_") == NORM_DIST_NAME:
+            return d.version
+    return None
+
+
 def test_installed_metadata_agrees_when_present():
-    """Secondary guard, explicitly skipped when the distribution is absent:
-    an INSTALLED wheel must report the single literal's value, which proves the
-    dynamic attr actually resolves at build time."""
-    try:
-        found = importlib.metadata.version(DIST_NAME)
-    except importlib.metadata.PackageNotFoundError:
+    """Secondary guard: an INSTALLED wheel must report the single literal's
+    value, which proves the dynamic attr actually resolves at build time.
+
+    Three outcomes, each measured (#111):
+    * stale in-tree residue (any discoverable layout) -> FAIL via
+      `assert_no_stale_residue`, naming dir + version + remedy. This branch
+      protects LOCAL runs (a tree that saw `uv build` / `pip wheel`); it
+      cannot fire on a clean CI checkout -- checkout@v4 cleans the workspace
+      and the version CI installs agrees with the tree it just built.
+    * the installed wheel is then certified by `installed_version_excluding_tree`,
+      immune to masking by AGREEING in-tree residue -- THIS half carries in
+      CI, where such residue always exists after the install steps above.
+    * no installed distribution at all -> SKIP (legitimate env shape: no
+      wheel, no residue -- not a dirty one).
+    """
+    assert_no_stale_residue()
+    found = installed_version_excluding_tree()
+    if found is None:
         pytest.skip(f"{DIST_NAME} is not installed in this interpreter")
     assert found == xdna_npu.__version__
+
+
+def test_residue_scan_matches_importlib_discovery(tmp_path):
+    """The scan must see EXACTLY what importlib.metadata would discover -- no
+    more (false alarms on fine setups), no less (poison that slips through).
+    Plants every candidate layout with a wrong version and pins the scan's
+    findings to importlib's own discovery over the same root, so if discovery
+    ever changes, this fails and forces the scan to follow -- the first
+    draft's egg-info-only glob missed the versioned/dist-info layouts the
+    review planted, and the guard failed as a bare version assert with no
+    diagnostic."""
+    for rel, meta in (
+        ("xdna_npu_toolkit.egg-info", "PKG-INFO"),
+        ("xdna_npu_toolkit-9.9.9.egg-info", "PKG-INFO"),
+        ("xdna_npu_toolkit.dist-info", "METADATA"),
+        ("xdna_npu_toolkit-9.9.9.dist-info", "METADATA"),
+    ):
+        d = tmp_path / rel
+        d.mkdir()
+        (d / meta).write_text(
+            "Metadata-Version: 2.1\nName: xdna-npu-toolkit\nVersion: 9.9.9\n"
+        )
+    # NOT residue: a same-stem dir that is not a distribution-info layout at
+    # all, and nested copies (build/, a repo-local venv) that top-level
+    # discovery cannot see -- the scan must ignore them exactly as discovery
+    # does.
+    (tmp_path / "unrelated.egg-info").mkdir()
+    for rel in (
+        "build/lib/xdna_npu_toolkit-9.9.9.dist-info",
+        ".venv/lib/site-packages/xdna_npu_toolkit-9.9.9.dist-info",
+    ):
+        d = tmp_path / rel
+        d.mkdir(parents=True)
+        (d / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: xdna-npu-toolkit\nVersion: 9.9.9\n"
+        )
+
+    scanned = sorted(str(p) for p, _v in residue_metadata_versions(tmp_path))
+    discovered = sorted(
+        str(d._path)
+        for d in importlib.metadata.distributions(path=[str(tmp_path)])
+        if (d.metadata.get("Name") or "").replace("-", "_") == NORM_DIST_NAME
+    )
+    assert scanned == discovered, (
+        "the residue scan and importlib's discovery disagree -- one of them "
+        f"is wrong about what is importable as metadata:\n  scan: {scanned}\n  "
+        f"discovery: {discovered}"
+    )
+    assert scanned, "planted layouts were not discovered at all -- probe void"
+
+
+def test_stale_residue_branch_names_directory_and_version(tmp_path):
+    """Unit coverage for the loud branch itself: with stale residue planted,
+    the guard must FAIL -- and the diagnostic must name the directory and the
+    version, not leave the failure to a bare version assert downstream. This
+    is what was missing when the branch lived inline: mutating the comparison
+    changed no outcome the suite could see."""
+    for rel, meta in (
+        ("xdna_npu_toolkit-9.9.9.egg-info", "PKG-INFO"),
+        ("xdna_npu_toolkit-9.9.9.dist-info", "METADATA"),
+    ):
+        d = tmp_path / rel
+        d.mkdir()
+        (d / meta).write_text(
+            "Metadata-Version: 2.1\nName: xdna-npu-toolkit\nVersion: 9.9.9\n"
+        )
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        assert_no_stale_residue(tmp_path)
+    message = str(excinfo.value)
+    assert "9.9.9" in message and "rm -rf" in message
+    for rel in ("xdna_npu_toolkit-9.9.9.egg-info", "xdna_npu_toolkit-9.9.9.dist-info"):
+        assert rel in message, f"diagnostic does not name the residue dir {rel}"
+
+
+def test_agreeing_residue_does_not_fail_the_guard(tmp_path):
+    """CI's shape: residue at the version the tree just built AGREES and must
+    sail through the loud branch (the wheel certification below reads the
+    install with the tree removed from sys.path, so it is not masked)."""
+    d = tmp_path / "xdna_npu_toolkit.egg-info"
+    d.mkdir()
+    (d / "PKG-INFO").write_text(
+        f"Metadata-Version: 2.1\nName: xdna-npu-toolkit\n"
+        f"Version: {xdna_npu.__version__}\n"
+    )
+    assert_no_stale_residue(tmp_path)  # must not raise
 
 
 # ─── the real values, pinned (nothing else in the suite does) ──────────────
