@@ -66,7 +66,12 @@ def test_find_python312_resolved_probe_failure_still_degrades_to_uv(monkeypatch,
         managed.write_text("")            # only its PATH is globbed
 
         def run(cmd, *a, _exc=exc, **k):
-            if "python3.12" in str(cmd[0]) and "--version" in cmd:
+            # Match the PROBE, not the binary's name: which() was staged to
+            # "/opt/py312", so a name-based test would never raise and the
+            # exception arm would go uncovered while the assertion still
+            # passed (coverage caught this -- the test was passing for the
+            # wrong reason, the same shape as the vacuity it replaced).
+            if "--version" in cmd:
                 raise _exc
             return subprocess.CompletedProcess(cmd, 0,
                                                stdout=str(tmp_path / "uvbase"),
