@@ -61,6 +61,11 @@ def test_recommendation_does_not_hardcode_an_arch(monkeypatch):
     unconditionally, which is wrong on gfx1103 and unnecessary on any tile
     ROCm already lists."""
     monkeypatch.setattr(verdict.subprocess, "run", fake_run())
+    # The recommendation's arch line needs `name` (the lspci answer) to be
+    # produced, so the resolver seam must be staged: on a runner without
+    # lspci the Phoenix1 branch is unreachable and the "gfx1100 not in
+    # recommendation" assertion would pass for the wrong reason.
+    _stage_probes(monkeypatch)
     from xdna_npu.ioctl import AieInfo
     dev = verdict.NpuDevice(
         pci_address="0000:c9:00.1", vendor_id=0x1002, device_id=0x1502,

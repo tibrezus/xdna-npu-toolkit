@@ -8,6 +8,8 @@ import tempfile
 from collections import namedtuple
 from unittest import mock
 
+import pytest
+
 from xdna_npu import embed
 
 # sys.version_info is a NAMEDTUPLE (a tuple subclass) whose members pytest's
@@ -41,23 +43,40 @@ def test_site_packages_of_current():
 # ─── narrow-catch contracts (issue #101 taxonomy) ─────────────────────────────
 
 
-def test_find_python312_degrades_on_a_missing_binary(monkeypatch):
-    """python3.12 absent (OSError) or hung (TimeoutExpired) -> the uv lookup
-    degrades and the function returns what it can. A crash here used to be
-    impossible to distinguish from a bug: the narrow catch (OSError,
-    SubprocessError) is what makes both arms 'candidate absent' by design."""
+def test_find_python312_resolved_probe_failure_still_degrades_to_uv(monkeypatch, tmp_path):
+    """#101 taxonomy, both arms of the candidate catch, ON THE ARM THAT ACTUALLY
+    RUNS. S607 added `if system_py:` -- which() -> None now SKIPS the probe,
+    so the old shape of this test (which() -> None for every name) never
+    executed run() at all and the try/except was untested: deleting the whole
+    catch left every embed/timeout test green. Resolve python3.12 to a real
+    path so the probe RUNS, then fail it as OSError (binary vanished between
+    resolve and exec) and as TimeoutExpired (hung probe): both must degrade to
+    the uv lookup, not raise, and not return the broken candidate.
+    `uv` resolves to None, so the degrade's observable end state is None."""
     for exc in (FileNotFoundError("python3.12"),
-                subprocess.TimeoutExpired(cmd="python3.12", timeout=5)):
+                subprocess.TimeoutExpired(cmd=["/opt/py312", "--version"], timeout=5)):
         def run(cmd, *a, _exc=exc, **k):
             raise _exc
 
-        # The running interpreter is 3.12 in the test env and would short-
-        # circuit the probe; force the external-lookup path. version_info is
-        # not constructible, so a stand-in with the same .major/.minor reads.
         monkeypatch.setattr(embed.sys, "version_info", _not_312())
         monkeypatch.setattr(embed.subprocess, "run", run)
-        monkeypatch.setattr(embed.shutil, "which", lambda name: None)  # no uv either
+        monkeypatch.setattr(embed.shutil, "which",
+                            lambda n: "/opt/py312" if n == "python3.12" else None)
         assert embed.find_python312() is None, exc
+
+
+def test_find_python312_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
+    """The catch is (OSError, SubprocessError), NOT Exception: a broken
+    candidate surfaces as a bug rather than vanishing into the uv degrade
+    (#101 -- narrowing is what makes the taxonomy observable)."""
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    def run(cmd, *a, **k):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: "/opt/py312" if n == "python3.12" else None)
+    with pytest.raises(RuntimeError):
+        embed.find_python312()
 
 
 def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):

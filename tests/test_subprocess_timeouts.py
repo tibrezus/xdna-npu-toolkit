@@ -255,6 +255,13 @@ def test_silent_rocm_surfaces_in_the_recommendation(monkeypatch):
     rec = Recorder(raise_on=lambda cmd: "rocminfo" in cmd[0],
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    # Staged so the lspci arm RUNS on every machine. Without it the test
+    # passes VACUOUSLY on a CI runner: which("lspci") -> None leaves `name`
+    # None, the Phoenix1 guess branch below never fires, and the
+    # `gfx1100 not in recommendation` assertion proves nothing -- it
+    # passes for the wrong reason. The mutation (drop the guess suppression)
+    # only bites when the guess is reachable.
+    _stage_verdict_probes(monkeypatch)
     from xdna_npu.ioctl import AieInfo
     dev = NpuDevice(
         pci_address="0000:c9:00.1", vendor_id=0x1002, device_id=0x1502,

@@ -723,9 +723,11 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
     """execvp resolves the bare `sudo` against $PATH AT EXEC TIME -- the race
     winner would re-exec this package AS ROOT (S607, #96). _ensure_root must
     exec the path shutil.which resolved. The decoy sudo on PATH is a real
-    script that drops a marker; a code path that hands execvp the bare name
-    fails the argv assert (execvp itself is stubbed -- the conftest guard
-    forbids real re-exec, so argv is the observable 'which binary')."""
+    script, but NO MARKER ASSERTION: _ensure_root ends in os.execvp, which
+    the conftest guard forbids running for real, so the decoy is never
+    spawned and a marker check would be VACUOUS. argv[0] IS the observable
+    "which binary would exec" fact here, and it is what the assertions
+    below pin."""
     # The decoy needs no marker file here: _ensure_root ends in os.execvp,
     # which the conftest guard forbids running for real, so the decoy is
     # never spawned and a marker assertion would be VACUOUS. argv[0] IS
@@ -740,7 +742,7 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
 
     monkeypatch.setattr(os, "execvp", capture)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)    # force the re-exec path
-    monkeypatch.setenv("PATH", str(tmp_path))           # the decoy wins $PATH
+    monkeypatch.setenv("PATH", str(tmp_path))           # a decoy IS on $PATH
     monkeypatch.setattr(enable.shutil, "which",
                         lambda n: str(real) if n == "sudo" else None)
     enable._ensure_root("probe")
