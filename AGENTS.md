@@ -153,10 +153,12 @@ fact here and forbids it inside the block.
 - **Test** `python -m pytest -q tests` — CI's pass step, verbatim, so the
   local mirror cannot disagree with CI about what running the suite means.
   CI-side checks are pinned, not silently dropped: the coverage ratchet
-  `--cov-fail-under=79` (#104) instruments the same suite under pytest-cov
+  `--cov-fail-under=90.06` (#104; #119 raised it to the
+  measurement on its rebased tree)
+  instruments the same suite under pytest-cov
   (a CI-side dependency), and the `xdna-npu --help` / `xdna-embed --help`
-  smokes need installed console scripts — locally that surface is
-  `tests/test_cli.py`.
+  smokes need installed console scripts — locally those two entry points are
+  `tests/test_cli.py` and `tests/test_engine_cli.py`.
 - **Lint** — mirrors ci.yml's ruff steps one-for-one, in CI's order (the test
   asserts ordered equality in both directions). `serve/` and `iron/` stay on
   the `F` subset only (ADR-0001: frozen measurement records — a style sweep
