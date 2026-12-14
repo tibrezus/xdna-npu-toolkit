@@ -19,6 +19,7 @@ The PCI device-id table maps the NPU to its XDNA generation:
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 from dataclasses import dataclass, field
@@ -186,10 +187,11 @@ def detect() -> NpuDevice:
             aie = query_aie_metadata(node)
         except NpuIoctlError as exc:
             ioctl_error = str(exc)
-        try:
+        # Best-effort: the live version only feeds status/validate display
+        # (None -> "?"), unlike the geometry query above whose failure is
+        # reported in ioctl_error.
+        with contextlib.suppress(NpuIoctlError):
             fw_loaded = query_firmware_version(node)
-        except NpuIoctlError:
-            pass
 
     # Refine generation from live columns if PCI id was unknown.
     if aie and xdna_gen is None:

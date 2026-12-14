@@ -390,3 +390,30 @@ def test_ioctl_failure_degrades_but_is_reported(monkeypatch, tmp_path):
     assert dev.device_node is not None, dev
     assert dev.aie_info is None, dev
     assert "Permission denied" in (dev.ioctl_error or ""), dev.ioctl_error
+
+
+def test_firmware_query_failure_degrades_silently(monkeypatch, tmp_path):
+    """The live firmware version is best-effort: when its ioctl fails, the
+    scan still completes and firmware_loaded degrades to None (status/validate
+    then display "?"). Unlike the geometry failure above, this one is NOT
+    reported in ioctl_error -- the version feeds display only, so there is
+    nothing to diagnose -- which the ioctl_error assert pins on purpose.
+
+    Behavior lock for #96 stage 2: the swallow is a `contextlib.suppress`
+    (SIM105) and the S110/S112 gate bans the try/except/pass form, so this
+    test is what keeps the degrade itself (not just the idiom) honest."""
+    fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"})
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    stub_live_queries(monkeypatch, cols=8, rows=8)   # geometry succeeds
+
+    def boom(node=None):
+        raise detect.NpuIoctlError(
+            "GET_FIRMWARE_VERSION on node failed: Permission denied (errno 13)")
+
+    monkeypatch.setattr(detect, "query_firmware_version", boom)
+    dev = detect.detect()
+    assert dev.firmware_loaded is None, dev
+    assert dev.aie_info is not None, dev             # geometry unaffected
+    assert dev.device_node is not None, dev
+    assert dev.ioctl_error is None, dev.ioctl_error  # display-only: not reported

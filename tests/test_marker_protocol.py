@@ -28,7 +28,7 @@ import json
 import subprocess
 import sys
 import types
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from pathlib import Path
 
 import pytest
@@ -138,10 +138,8 @@ def _emit_lines(script: str, values: dict) -> str:
     with redirect_stdout(out):
         for line in script.splitlines():
             if any(m in line for m in markers):
-                try:
+                with suppress(SystemExit):
                     exec(line.strip(), glb)
-                except SystemExit:
-                    pass
     return out.getvalue()
 
 
