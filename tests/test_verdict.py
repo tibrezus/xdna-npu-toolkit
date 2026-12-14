@@ -91,3 +91,68 @@ def test_hung_rocminfo_is_not_evidence_for_the_name_guess(monkeypatch):
     assert gfx is None                       # NOT the fallback -- a wedged
     assert "rocminfo" in hung                # ROCm is not evidence (ADR-0004)
     assert name is not None                  # lspci still answered
+
+
+# ─── S607 (#96): $PATH must not decide which binary runs ────────────────────
+
+
+def _executable(path, body):
+    """A real, runnable shell script -- used by the decoy tests, which spawn
+    REAL subprocesses (no stubs) so the assertion is which binary executed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_rocminfo_prefers_the_pinned_absolute_install(monkeypatch, tmp_path):
+    """A decoy `rocminfo` earlier on PATH must NOT decide the ISA: the pinned
+    /opt/rocm install is probed first (S607 -- the exact hazard issue #96
+    names for this module). The decoy reports a different arch and drops a
+    marker file, so a code path that re-races $PATH (the old bare-name-first
+    probe) executes the decoy and fails both assertions."""
+    _executable(tmp_path / "rocminfo",
+                        f'touch "{tmp_path / "decoy-ran"}"\n'
+                        'echo "amdgcn-amd-amdhsa--gfx9999"\n')
+    real = _executable(tmp_path / "real-rocm" / "rocminfo",
+                       'echo "amdgcn-amd-amdhsa--gfx1103"\n')
+    monkeypatch.setenv("PATH", str(tmp_path))     # the decoy is the only PATH hit
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", str(real))
+    name, gfx, hung = verdict._igpu()             # REAL subprocesses
+    assert gfx == "gfx1103"                       # the pinned binary answered
+    assert not (tmp_path / "decoy-ran").exists()  # the decoy never executed
+    assert hung == set()                          # and was not mistaken for a hang
+
+
+def test_lspci_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tmp_path):
+    """lspci has no pinned install to prefer, so the fix is resolve-ONCE: the
+    code must invoke exactly what shutil.which answered (staged here as a real
+    script OFF PATH -- the one mocked seam), never re-race $PATH. The decoy
+    `lspci` on PATH names a controller of its own and drops a marker; the old
+    bare-name invocation executes it and the verdict reads DECOY-GPU."""
+    _executable(tmp_path / "lspci",
+                        f'touch "{tmp_path / "decoy-ran"}"\n'
+                        'echo "00:02.0 VGA compatible controller [0300]: AMD DECOY-GPU"\n')
+    real = _executable(tmp_path / "real-bin" / "lspci", f'echo "{LSPCI.strip()}"\n')
+    fake_rocm = _executable(tmp_path / "rocm" / "rocminfo",
+                            'echo "amdgcn-amd-amdhsa--gfx1103"\n')
+    monkeypatch.setenv("PATH", str(tmp_path))     # the decoy wins $PATH
+    monkeypatch.setattr(verdict.shutil, "which",
+                        lambda n: str(real) if n == "lspci" else None)
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", str(fake_rocm))  # hermetic ISA
+    name, gfx, hung = verdict._igpu()             # REAL subprocesses
+    assert "Phoenix1" in name                     # the resolved binary answered
+    assert gfx == "gfx1103"
+    assert not (tmp_path / "decoy-ran").exists()  # the decoy never executed
+
+
+def test_lspci_exec_failure_keeps_the_degrade(monkeypatch, tmp_path):
+    """Resolve-once opens a new seam: which() answered, the binary is gone by
+    exec time. That OSError must keep the documented name=None degrade
+    (#101 -- 'missing binary' stays its own fact), not fail the verdict."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(verdict.shutil, "which",
+                        lambda n: str(tmp_path / "gone"))
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", str(tmp_path / "also-gone"))
+    name, gfx, hung = verdict._igpu()
+    assert name is None and gfx is None and hung == set()

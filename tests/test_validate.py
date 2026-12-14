@@ -202,3 +202,28 @@ def test_memlock_limit_degrades_to_unknown(monkeypatch):
     import sys
     monkeypatch.setitem(sys.modules, "resource", None)  # `import resource` -> ImportError
     assert validate._memlock_limit() == -2
+
+
+# ─── S607 (#96): $PATH must not decide which binary runs ────────────────────
+
+
+def test_pacman_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tmp_path):
+    """_pacman_installed's which() gate already resolved pacman -- invoking
+    the bare name anyway re-raced $PATH (S607): a decoy `pacman` earlier on
+    PATH that answers 'not installed' would flip a real PASS into a FAIL.
+    The resolved absolute path must be what runs; the decoy drops a marker
+    file, so old code (bare "pacman") executes it and fails both asserts."""
+    def script(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return str(path)
+
+    script(tmp_path / "pacman",
+                   f'touch "{tmp_path / "decoy-ran"}"\nexit 1\n')
+    real = script(tmp_path / "real-bin" / "pacman", "exit 0\n")
+    monkeypatch.setenv("PATH", str(tmp_path))  # the decoy wins $PATH
+    monkeypatch.setattr(validate.shutil, "which",
+                        lambda n: real if n == "pacman" else None)
+    assert validate._pacman_installed("xrt-xdna") is True   # REAL subprocess
+    assert not (tmp_path / "decoy-ran").exists()            # the decoy never ran

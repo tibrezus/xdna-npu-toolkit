@@ -68,8 +68,14 @@ def _ensure_root(action: str) -> None:
     if os.geteuid() == 0:
         return
     print(f"[enable] {action} requires root; re-execing with sudo ...", file=sys.stderr)
+    # S607 (#96): execvp resolves the bare `sudo` against $PATH at exec time --
+    # the PATH-race winner would re-exec this package AS ROOT. Resolve once via
+    # shutil.which and exec the absolute path. An absent sudo keeps execvp's
+    # own outcome: the bare-name fallback fails its PATH search with
+    # FileNotFoundError -- the #101 "binary absent" fact, not a new failure.
+    sudo = shutil.which("sudo") or "sudo"
     # Preserve the calling user's environment/PATH where it matters.
-    os.execvp("sudo", ["sudo", "-E", sys.executable, "-m", "xdna_npu", "enable"])
+    os.execvp(sudo, [sudo, "-E", sys.executable, "-m", "xdna_npu", "enable"])
 
 
 def install_memlock_limits() -> tuple[str, str]:

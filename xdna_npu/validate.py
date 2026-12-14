@@ -57,10 +57,14 @@ def _pacman_installed(pkg: str) -> bool | None:
     query must NOT read as False -- "pacman timed out" and "xrt not installed"
     are different facts, and only the second may produce a FAIL.
     """
-    if shutil.which("pacman"):
+    # S607 (#96): the gate already resolved pacman via shutil.which -- invoke
+    # THAT absolute path instead of re-racing $PATH on the bare name (a decoy
+    # `pacman` earlier on PATH could answer "not installed" for any package).
+    pacman = shutil.which("pacman")
+    if pacman:
         try:
             return subprocess.run(
-                ["pacman", "-Q", pkg], capture_output=True, text=True,
+                [pacman, "-Q", pkg], capture_output=True, text=True,
                 timeout=PROBE_TIMEOUT).returncode == 0
         except subprocess.TimeoutExpired:
             return None

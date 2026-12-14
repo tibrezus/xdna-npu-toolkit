@@ -36,10 +36,10 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/detect.py` | 217 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
-| `xdna_npu/validate.py` | 271 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
-| `xdna_npu/verdict.py` | 166 | `assess(dev)` → `Verdict` | deep |
-| `xdna_npu/enable.py` | 189 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-| `xdna_npu/embed.py` | 298 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
+| `xdna_npu/validate.py` | 275 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
+| `xdna_npu/verdict.py` | 188 | `assess(dev)` → `Verdict` | deep |
+| `xdna_npu/enable.py` | 195 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/embed.py` | 310 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
 | `xdna_npu/runner.py` | 519 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
 | `xdna_npu/cli.py` | 357 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |

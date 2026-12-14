@@ -57,6 +57,59 @@ def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):
     assert embed.site_packages_of("/some/python3.12") is None
 
 
+# ─── S607 (#96): the resolved absolute path is what runs ───────────────────
+
+
+def _executable(path, body):
+    """A real, runnable shell script -- the decoy tests spawn REAL
+    subprocesses (no stubs) so the assertion is which binary executed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_find_python312_probes_and_returns_the_resolved_interpreter(monkeypatch, tmp_path):
+    """PATH holds only a decoy python3.12; shutil.which (the one resolver
+    seam) is staged to answer the REAL script that is OFF PATH.
+    find_python312 must probe AND return that absolute path. The old code
+    probed the bare name -- the decoy executes (marker drops, probe reads
+    'Python 2.7.18') -- and then returned it bare, re-racing $PATH on every
+    downstream invocation, so the validated interpreter and the invoked one
+    could differ."""
+    _executable(tmp_path / "python3.12",
+                        f'touch "{tmp_path / "decoy-ran"}"\necho "Python 2.7.18"\n')
+    real = _executable(tmp_path / "real-bin" / "python3.12", 'echo "Python 3.12.7"\n')
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: str(real) if n == "python3.12" else None)
+    # The env interpreter is 3.12 and would short-circuit; force the lookup.
+    monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
+    found = embed.find_python312()                  # REAL subprocesses
+    assert found == str(real)                       # resolved absolute, not the bare name
+    assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
+
+
+def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tmp_path):
+    """The uv arm resolved `uv` with which() and then invoked the bare name
+    anyway (S607): a decoy `uv` on PATH prints a bogus python dir and the
+    real uv-managed interpreter is lost. The resolved absolute path must be
+    what runs."""
+    _executable(tmp_path / "uv",
+                        f'touch "{tmp_path / "decoy-ran"}"\necho "not-a-dir"\n')
+    real_uv = _executable(tmp_path / "real-bin" / "uv", f'echo "{tmp_path / "uvroot"}"\n')
+    managed = tmp_path / "uvroot" / "cpython-3.12.7-bin" / "bin" / "python3.12"
+    managed.parent.mkdir(parents=True)
+    managed.write_text("")                          # only its path is globbed
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: str(real_uv) if n == "uv" else None)
+    monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
+    found = embed.find_python312()                  # REAL subprocesses
+    assert found == str(managed)                    # the real uv's interpreter
+    assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
+
+
 def test_ep_env_shape():
     env = embed.ep_env(sys.executable)
     assert "voe" + os.sep + "lib" in env["LD_LIBRARY_PATH"]

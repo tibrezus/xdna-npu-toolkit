@@ -144,7 +144,9 @@ def test_pacman_query_is_bounded_and_a_timeout_cannot_read_as_absent(monkeypatch
     monkeypatch.setattr(validate.subprocess, "run", rec)
     assert validate._pacman_installed("xrt") is None
     cmd, kw = rec.calls[0]
-    assert cmd == ["pacman", "-Q", "xrt"]
+    # S607 (#96): the gate resolved pacman via which(); the probe must invoke
+    # THAT absolute path, not re-race $PATH on the bare name.
+    assert cmd == ["/usr/bin/pacman", "-Q", "xrt"]
     assert kw["timeout"] == PROBE_TIMEOUT == 15
 
 
