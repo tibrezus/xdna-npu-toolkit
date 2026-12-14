@@ -33,7 +33,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/server.py` | 425 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
 | `engine/cli.py` | 410 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
-| `xdna_npu/detect.py` | 215 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
+| `xdna_npu/detect.py` | 217 | `detect()` → `NpuDevice` | mixed — the result dataclass has 12 fields (`detect.py:46-58`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 271 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |

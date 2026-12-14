@@ -13,6 +13,8 @@ state without monkeypatching os.listdir.
 import os
 
 
+import pytest
+
 from xdna_npu import detect
 from xdna_npu import ioctl as ioctl_mod
 from xdna_npu.ioctl import AieInfo, FirmwareVersion
@@ -390,3 +392,59 @@ def test_ioctl_failure_degrades_but_is_reported(monkeypatch, tmp_path):
     assert dev.device_node is not None, dev
     assert dev.aie_info is None, dev
     assert "Permission denied" in (dev.ioctl_error or ""), dev.ioctl_error
+
+
+def test_firmware_query_failure_degrades_silently(monkeypatch, tmp_path):
+    """The live firmware version is best-effort: when its ioctl fails, the
+    scan still completes and firmware_loaded degrades to None (status/validate
+    then display "?"). Unlike the geometry failure above, this one is NOT
+    reported in ioctl_error -- the version feeds display only, so there is
+    nothing to diagnose -- which the ioctl_error assert pins on purpose.
+
+    Behavior lock for #96 stage 2: the swallow is a `contextlib.suppress`
+    (SIM105) and the S110/S112 gate bans the try/except/pass form, so this
+    test is what keeps the degrade itself (not just the idiom) honest."""
+    fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"})
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    # Distinct cols/rows: with 8/8 a swapped tuple looks right, and
+    #     an earlier revision of this assertion was probed and SURVIVED for
+    #     exactly that reason.
+    stub_live_queries(monkeypatch, cols=7, rows=9)   # geometry succeeds
+
+    def boom(node=None):
+        raise detect.NpuIoctlError(
+            "GET_FIRMWARE_VERSION on node failed: Permission denied (errno 13)")
+
+    monkeypatch.setattr(detect, "query_firmware_version", boom)
+    dev = detect.detect()
+    assert dev.firmware_loaded is None, dev
+    # The geometry survives with its VALUES, not merely its presence: an
+    # assertion on `is not None` passed even when the firmware failure corrupted
+    # the tuple (gate NIT on this PR).
+    assert dev.aie_info == AieInfo(cols=7, rows=9, col_size=4096,
+                                   aie_version_major=1,
+                                   aie_version_minor=5), dev
+    assert dev.device_node is not None, dev
+    assert dev.ioctl_error is None, dev.ioctl_error  # display-only: not reported
+
+
+def test_firmware_query_rethrows_an_unrelated_error(monkeypatch, tmp_path):
+    """The suppress at the firmware site names NpuIoctlError, and the SIM105
+    rewrite REMOVED it from S110's view (a try/except/pass became a `with
+    suppress(...)`), so widening it to Exception now trips no rule at all --
+    the gate's probe: `suppress(Exception)` passed both ruff and the suite.
+    Only a test that makes a DIFFERENT error escape that call site keeps the
+    breadth honest: a real bug in query_firmware_version must not degrade into
+    `firmware_loaded = None` and be reported as "version unknown"."""
+    fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"})
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    stub_live_queries(monkeypatch, cols=8, rows=8)
+
+    def broken(node=None):
+        raise RuntimeError("bogus ctypes struct in query_firmware_version")
+
+    monkeypatch.setattr(detect, "query_firmware_version", broken)
+    with pytest.raises(RuntimeError, match="bogus ctypes struct"):
+        detect.detect()
