@@ -151,7 +151,7 @@ def test_rocminfo_prefers_the_pinned_absolute_install(monkeypatch, tmp_path):
     marker file, so a code path that re-races $PATH (the old bare-name-first
     probe) executes the decoy and fails both assertions."""
     _executable(tmp_path / "rocminfo",
-                        f'touch "{tmp_path / "decoy-ran"}"\n'
+                        f': > "{tmp_path / "decoy-ran"}"\n'
                         'echo "amdgcn-amd-amdhsa--gfx9999"\n')
     real = _executable(tmp_path / "real-rocm" / "rocminfo",
                        'echo "amdgcn-amd-amdhsa--gfx1103"\n')
@@ -170,7 +170,7 @@ def test_lspci_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tmp
     `lspci` on PATH names a controller of its own and drops a marker; the old
     bare-name invocation executes it and the verdict reads DECOY-GPU."""
     _executable(tmp_path / "lspci",
-                        f'touch "{tmp_path / "decoy-ran"}"\n'
+                        f': > "{tmp_path / "decoy-ran"}"\n'
                         'echo "00:02.0 VGA compatible controller [0300]: AMD DECOY-GPU"\n')
     real = _executable(tmp_path / "real-bin" / "lspci", f'echo "{LSPCI.strip()}"\n')
     fake_rocm = _executable(tmp_path / "rocm" / "rocminfo",

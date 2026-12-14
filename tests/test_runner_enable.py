@@ -726,8 +726,10 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
     script that drops a marker; a code path that hands execvp the bare name
     fails the argv assert (execvp itself is stubbed -- the conftest guard
     forbids real re-exec, so argv is the observable 'which binary')."""
-    decoy = tmp_path / "sudo"
-    decoy.write_text(f'#!/bin/sh\ntouch "{tmp_path / "decoy-ran"}"\n')
+    # The decoy needs no marker file here: _ensure_root ends in os.execvp,
+    # which the conftest guard forbids running for real, so the decoy is
+    # never spawned and a marker assertion would be VACUOUS. argv[0] IS
+    # the observable "which binary would exec" fact, asserted below.
     real = tmp_path / "real-bin" / "sudo"
     real.parent.mkdir()
     real.write_text("#!/bin/sh\n")
@@ -745,7 +747,6 @@ def test_ensure_root_reexecs_the_resolved_absolute_sudo(monkeypatch, tmp_path):
     argv_file, argv_list = seen["argv"]
     assert argv_file == str(real) and argv_list[0] == str(real)
     assert argv_list[1:] == ["-E", enable.sys.executable, "-m", "xdna_npu", "enable"]
-    assert not (tmp_path / "decoy-ran").exists()        # the decoy never ran
 
 
 def test_ensure_root_keeps_execvp_missing_binary_outcome(monkeypatch):

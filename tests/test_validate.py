@@ -220,7 +220,7 @@ def test_pacman_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tm
         return str(path)
 
     script(tmp_path / "pacman",
-                   f'touch "{tmp_path / "decoy-ran"}"\nexit 1\n')
+                   f': > "{tmp_path / "decoy-ran"}"\nexit 1\n')
     real = script(tmp_path / "real-bin" / "pacman", "exit 0\n")
     monkeypatch.setenv("PATH", str(tmp_path))  # the decoy wins $PATH
     monkeypatch.setattr(validate.shutil, "which",

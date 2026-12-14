@@ -5,10 +5,24 @@ import stat
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
+from collections import namedtuple
 from unittest import mock
 
 from xdna_npu import embed
+
+# sys.version_info is a NAMEDTUPLE (a tuple subclass) whose members pytest's
+# own reporting hooks compare with >=. A SimpleNamespace stand-in satisfies
+# .major/.minor but crashes the REPORTER (TypeError: '>=' not supported
+# between SimpleNamespace and tuple) whenever the test it stands in for goes
+# RED, replacing the real failure with a harness error.
+_VersionInfo = namedtuple("_VersionInfo", "major minor micro releaselevel serial")
+
+
+def _not_312():
+    """Force the external-lookup arm: the test interpreter IS 3.12 and would
+    short-circuit find_python312 before it probed anything."""
+    return _VersionInfo(3, 14, 0, "final", 0)
+
 
 
 def test_find_python312_consistent():
@@ -40,7 +54,7 @@ def test_find_python312_degrades_on_a_missing_binary(monkeypatch):
         # The running interpreter is 3.12 in the test env and would short-
         # circuit the probe; force the external-lookup path. version_info is
         # not constructible, so a stand-in with the same .major/.minor reads.
-        monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
+        monkeypatch.setattr(embed.sys, "version_info", _not_312())
         monkeypatch.setattr(embed.subprocess, "run", run)
         monkeypatch.setattr(embed.shutil, "which", lambda name: None)  # no uv either
         assert embed.find_python312() is None, exc
@@ -78,13 +92,13 @@ def test_find_python312_probes_and_returns_the_resolved_interpreter(monkeypatch,
     downstream invocation, so the validated interpreter and the invoked one
     could differ."""
     _executable(tmp_path / "python3.12",
-                        f'touch "{tmp_path / "decoy-ran"}"\necho "Python 2.7.18"\n')
+                        f': > "{tmp_path / "decoy-ran"}"\necho "Python 2.7.18"\n')
     real = _executable(tmp_path / "real-bin" / "python3.12", 'echo "Python 3.12.7"\n')
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(embed.shutil, "which",
                         lambda n: str(real) if n == "python3.12" else None)
     # The env interpreter is 3.12 and would short-circuit; force the lookup.
-    monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
     found = embed.find_python312()                  # REAL subprocesses
     assert found == str(real)                       # resolved absolute, not the bare name
     assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
@@ -96,7 +110,7 @@ def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tm
     real uv-managed interpreter is lost. The resolved absolute path must be
     what runs."""
     _executable(tmp_path / "uv",
-                        f'touch "{tmp_path / "decoy-ran"}"\necho "not-a-dir"\n')
+                        f': > "{tmp_path / "decoy-ran"}"\necho "not-a-dir"\n')
     real_uv = _executable(tmp_path / "real-bin" / "uv", f'echo "{tmp_path / "uvroot"}"\n')
     managed = tmp_path / "uvroot" / "cpython-3.12.7-bin" / "bin" / "python3.12"
     managed.parent.mkdir(parents=True)
@@ -104,7 +118,7 @@ def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tm
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(embed.shutil, "which",
                         lambda n: str(real_uv) if n == "uv" else None)
-    monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
     found = embed.find_python312()                  # REAL subprocesses
     assert found == str(managed)                    # the real uv's interpreter
     assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
