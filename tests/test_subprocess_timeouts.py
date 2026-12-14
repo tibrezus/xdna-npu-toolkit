@@ -589,19 +589,31 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         module_aliases: set[str] = set()
         from_subprocess: dict[str, str] = {}
+        os_aliases: set[str] = set()          # `import os`, `import os as o`
+        from_os_exec: set[str] = set()        # `from os import execvp [as e]`
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
                     if a.name == "subprocess":
                         module_aliases.add(a.asname or "subprocess")
+                    elif a.name == "os":
+                        os_aliases.add(a.asname or "os")
             elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
                 for a in node.names:
                     from_subprocess[a.asname or a.name] = a.name
+            elif isinstance(node, ast.ImportFrom) and node.module == "os":
+                for a in node.names:
+                    if a.name in execs:
+                        from_os_exec.add(a.asname or a.name)
 
         for scope in scopes(tree.body):
             scope_root = ast.Module(body=scope, type_ignores=[])
             names: dict[str, set[str]] = {}     # name -> bare argv[0] literals
-            aliases: dict[str, str] = {}       # name -> aliased name
+            aliases: dict[str, set[str]] = {}  # name -> every aliased source
+            # SETS throughout: `probe` rebound in two branches, or aliased to
+            # two different lists, must keep EVERY candidate. A single stored
+            # value let a correct branch mask the bare one -- a FALSE NEGATIVE
+            # of exactly the shape the scope fix was meant to remove.
             looped: dict[str, set[str]] = {}   # for-target -> its element literals
             # `scope` already excludes nested def/class BODIES (see collect):
             # a nested binding must not colour this scope's launches.
@@ -631,17 +643,23 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)) and \
                         isinstance(node.value, ast.Name):
                     for t in targets:
-                        aliases[t] = node.value.id
+                        aliases.setdefault(t, set()).add(node.value.id)
                 elif isinstance(node, (ast.Assign, ast.AnnAssign)) and \
                         isinstance(node.value, ast.Constant) \
                         and isinstance(node.value.value, str):
                     for t in targets:
                         names.setdefault(t, set()).add(node.value.value)
-            for _ in range(len(aliases) + 1):
+            # A name may be aliased to more than one list AND rebound; union
+            # rather than "only if not already bound", or the first binding
+            # wins and the aliased bare candidate disappears.
+            for _ in range(len(aliases) + len(names) + 2):
                 changed = False
-                for t, src in aliases.items():
-                    if t not in names and src in names:
-                        names[t] = set(names[src])
+                for t, srcs in aliases.items():
+                    merged = names.setdefault(t, set())
+                    for src in srcs:
+                        merged |= names.get(src, set())
+                    if merged != names[t]:
+                        names[t] = merged
                         changed = True
                 if not changed:
                     break
@@ -654,10 +672,10 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                 execvp/execvpe resolve that string against $PATH; that is
                 enable.py's hazard, where the race winner re-execs as ROOT."""
                 if node.args:
-                    if is_exec and isinstance(node.args[0], ast.Constant) \
-                            and isinstance(node.args[0].value, str):
-                        return node.args[0]      # os.exec*: the executable itself
-                    return node.args[0]
+                    return node.args[0]          # for os.exec* this IS the
+                    # executable (a string); for subprocess it is the argv
+                    # list. The value-extraction below handles both shapes,
+                    # so an earlier branch here was dead code.
                 # `run(args=probe)`: `args` IS run()'s parameter name, so it
                 # may legally arrive as a keyword -- and then node.args is
                 # EMPTY, so an early "no positional args" return would blind
@@ -674,10 +692,17 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
             # for 5 distinct sites) and makes the count meaningless.
             for call in (c for c in _walk_scope(scope_root)
                          if isinstance(c, ast.Call)):
-                    is_exec = (isinstance(call.func, ast.Attribute)
-                               and isinstance(call.func.value, ast.Name)
-                               and call.func.value.id == "os"
-                               and call.func.attr in execs)
+                    # The exec family may arrive as os.execvp(...), `import
+                    # os as o` -> o.execvp(...), or `from os import execvp`
+                    # -> execvp(...): a hardcoded "os." would hide the hazard
+                    # behind the alias.
+                    f0 = call.func
+                    is_exec = (
+                        (isinstance(f0, ast.Attribute)
+                         and isinstance(f0.value, ast.Name)
+                         and f0.value.id in (os_aliases or {"os"})
+                         and f0.attr in execs)
+                        or (isinstance(f0, ast.Name) and f0.id in from_os_exec))
                     f, first = call.func, argv0(call, is_exec)
                     if first is None:
                         continue
@@ -817,6 +842,26 @@ def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
          'import os\nos.execvp("sudo", ["sudo"])\n', True),
         ("execvp_var.py",
          'import os\ncmd = "sudo"\nos.execvp(cmd, [cmd])\n', True),
+        # the exec family behind an import alias: a hardcoded "os." would
+        # hide the root-escalation hazard behind the alias, and an aliased
+        # module is exactly the indirection this gate exists to cover.
+        ("execvp_os_alias.py",
+         'import os as o\ncmd = "sudo"\no.execvp(cmd, [cmd])\n', True),
+        ("execvp_from_os.py",
+         'from os import execvp\nexecvp("sudo", ["sudo"])\n', True),
+        ("execvp_abs_control.py",
+         'import os as o\no.execv("/usr/bin/sudo", ["sudo"])\n', False),
+        # an alias to a DIFFERENT list, and one rebound twice: a single stored
+        # value let the correct candidate win and the bare one disappear.
+        ("alias_clobber.py",
+         'import subprocess\nbad = ["ldd"]\nif True:\n    probe = ["/usr/bin/real"]\n'
+         'else:\n    probe = bad\nsubprocess.run(probe)\n', True),
+        ("alias_two_sources.py",
+         'import subprocess\na = ["/usr/bin/x"]\nb = ["rocminfo"]\nprobe = a\n'
+         'probe = b\nsubprocess.run(probe)\n', True),
+        # a cycle must TERMINATE, not spin
+        ("alias_cycle.py",
+         'import subprocess\na = b\nb = a\nsubprocess.run(a)\n', False),
         # controls -- CORRECT code, none may be flagged. A gate that cries
         # wolf on correct resolve-once code gets ignored within a week.
         ("abs_literal.py",
@@ -833,9 +878,13 @@ def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
         # in and flag the inner absolute launch, and an unused binding in one
         # function must not colour another function's launch (the module-flat
         # map got BOTH of these wrong -- a false negative AND a false positive).
+        # a name bound in one function must not colour ANOTHER function's
+        # launch -- and the launch must reference the SHARED name, or the
+        # control proves nothing (the first draft's good() never touched x).
         ("other_fn.py",
          'import subprocess\ndef bad():\n    x = ["ldd"]\n'
-         'def good():\n    subprocess.run(["/usr/bin/real"])\n', False),
+         'def good():\n    x = ["/usr/bin/real"]\n'
+         '    subprocess.run(x)\n', False),
         # the leak pairing: the INNER scope rebinds the name to an absolute
         # path, so its launch is correct and must not be judged against the
         # outer binding. Under a leaking walk this control went green by
