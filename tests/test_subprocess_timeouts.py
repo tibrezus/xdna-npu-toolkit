@@ -206,12 +206,25 @@ LSPCI = ("c8:00.0 VGA compatible controller [0300]: "
          "Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 (rev c2)\n")
 
 
+def _stage_verdict_probes(monkeypatch):
+    """Production resolves its probes via shutil.which and invokes the
+    resolved absolute path (S607, #96); the stubs answer for whichever path
+    is passed, so pin BOTH resolver seams to stand-ins. Without this, these
+    tests were env-dependent: whether the lspci arm runs at all depended on
+    the runner's REAL PATH (CI's runner resolves neither lspci nor rocminfo).
+    Staging _ROCM_ROCMINFO onto the same path also pins the dedup to one
+    rocminfo probe everywhere."""
+    monkeypatch.setattr(verdict.shutil, "which", lambda n: f"/usr/bin/{n}")
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", "/usr/bin/rocminfo")
+
+
 def test_igpu_probes_carry_the_shared_probe_bound(monkeypatch):
     """Both hardware probes (lspci, rocminfo) are bounded, by the ONE home
     constant -- rocminfo used to carry its 15 inline, where it could drift."""
     rec = Recorder(raise_on=lambda cmd: False,
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert gfx == "gfx1103" and "Phoenix1" in name and hung == set()
     assert [kw["timeout"] for _, kw in rec.calls] == [PROBE_TIMEOUT, PROBE_TIMEOUT]
@@ -227,6 +240,7 @@ def test_rocminfo_timeout_does_not_yield_a_guessed_arch(monkeypatch):
     rec = Recorder(raise_on=lambda cmd: "rocminfo" in cmd[0],
                    answer=lambda cmd: ROCM if "rocminfo" in cmd[0] else LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert "Phoenix1" in name and hung == {"rocminfo"}   # the name WAS read (and
     assert gfx is None                                   # 'Phoenix' IS a guess trigger)
@@ -260,6 +274,7 @@ def test_lspci_timeout_degrades_without_raising(monkeypatch):
     still answers: the arch question is independent of the name."""
     rec = Recorder(raise_on=lambda cmd: "lspci" in cmd[0], answer=ROCM)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert name is None and gfx == "gfx1103" and hung == {"lspci"}
     assert [kw["timeout"] for _, kw in rec.calls] == [15, 15]
@@ -273,6 +288,7 @@ def test_lspci_timeout_is_not_silent_in_the_verdict(monkeypatch):
     shape."""
     rec = Recorder(raise_on=lambda cmd: "lspci" in cmd[0], answer=ROCM)
     monkeypatch.setattr(verdict.subprocess, "run", rec)
+    _stage_verdict_probes(monkeypatch)
     from xdna_npu.ioctl import AieInfo
     dev = NpuDevice(
         pci_address="0000:c9:00.1", vendor_id=0x1002, device_id=0x1502,

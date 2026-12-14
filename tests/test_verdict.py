@@ -33,6 +33,7 @@ def fake_run(rocm=ROCMINFO, lspci=LSPCI):
 
 def test_arch_comes_from_rocminfo_not_from_the_model_name(monkeypatch):
     monkeypatch.setattr(verdict.subprocess, "run", fake_run())
+    _stage_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert gfx == "gfx1103"
     assert "Phoenix1" in name
@@ -47,6 +48,7 @@ def test_name_guess_is_only_a_last_resort(monkeypatch):
             raise FileNotFoundError("rocminfo")
         return _Done(LSPCI)
     monkeypatch.setattr(verdict.subprocess, "run", run)
+    _stage_probes(monkeypatch)
     assert verdict._igpu()[1] == "gfx1100"          # documented fallback
     monkeypatch.setattr(verdict.subprocess, "run",
                         lambda cmd, **kw: _Done("") if "lspci" in cmd[0] else (_ for _ in ()).throw(FileNotFoundError()))
@@ -87,6 +89,7 @@ def test_hung_rocminfo_is_not_evidence_for_the_name_guess(monkeypatch):
         return _Done(LSPCI)
 
     monkeypatch.setattr(verdict.subprocess, "run", run)
+    _stage_probes(monkeypatch)
     name, gfx, hung = verdict._igpu()
     assert gfx is None                       # NOT the fallback -- a wedged
     assert "rocminfo" in hung                # ROCm is not evidence (ADR-0004)
@@ -103,6 +106,17 @@ def _executable(path, body):
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(0o755)
     return str(path)
+
+
+def _stage_probes(monkeypatch):
+    """Production resolves its probes via shutil.which and invokes the
+    resolved absolute path (S607, #96). The run-stubs below answer for
+    lspci/rocminfo regardless of the runner's real PATH, so pin BOTH resolver
+    seams to the stand-ins: CI's runner PATH resolves neither binary, and
+    staging _ROCM_ROCMINFO onto the same path keeps the candidate dedup at
+    one rocminfo probe on every machine."""
+    monkeypatch.setattr(verdict.shutil, "which", lambda n: f"/usr/bin/{n}")
+    monkeypatch.setattr(verdict, "_ROCM_ROCMINFO", "/usr/bin/rocminfo")
 
 
 def test_rocminfo_prefers_the_pinned_absolute_install(monkeypatch, tmp_path):
