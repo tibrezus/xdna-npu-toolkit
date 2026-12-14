@@ -575,6 +575,8 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                     from_subprocess[a.asname or a.name] = a.name
 
         for scope in scopes(tree.body):
+            scope_root = ast.Module(body=scope, type_ignores=[]) \
+                if hasattr(ast, "Module") else None
             names: dict[str, set[str]] = {}     # name -> bare argv[0] literals
             aliases: dict[str, str] = {}       # name -> aliased name
             looped: dict[str, set[str]] = {}   # for-target -> its element literals
@@ -640,8 +642,14 @@ def _partial_path_launches(root: pathlib.Path) -> list[str]:
                         return kw.value
                 return None
 
-            for node in scope:
-                for call in [n for n in ast.walk(node) if isinstance(n, ast.Call)]:
+            # Visit each CALL ONCE. `scope` holds compound statements AND
+            # their inner statements, so walking every entry reports one
+            # launch two or three times -- which inflates the "N offenders
+            # on main" figure the docstring quotes (measured: 21 reported
+            # for 5 distinct sites) and makes the count meaningless.
+            calls = {id(n): n for n in ast.walk(scope_root)}
+            for call in (c for c in calls.values()
+                         if isinstance(c, ast.Call)):
                     is_exec = (isinstance(call.func, ast.Attribute)
                                and isinstance(call.func.value, ast.Name)
                                and call.func.value.id == "os"
