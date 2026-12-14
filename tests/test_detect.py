@@ -13,6 +13,8 @@ state without monkeypatching os.listdir.
 import os
 
 
+import pytest
+
 from xdna_npu import detect
 from xdna_npu import ioctl as ioctl_mod
 from xdna_npu.ioctl import AieInfo, FirmwareVersion
@@ -417,3 +419,24 @@ def test_firmware_query_failure_degrades_silently(monkeypatch, tmp_path):
     assert dev.aie_info is not None, dev             # geometry unaffected
     assert dev.device_node is not None, dev
     assert dev.ioctl_error is None, dev.ioctl_error  # display-only: not reported
+
+
+def test_firmware_query_rethrows_an_unrelated_error(monkeypatch, tmp_path):
+    """The suppress at the firmware site names NpuIoctlError, and the SIM105
+    rewrite REMOVED it from S110's view (a try/except/pass became a `with
+    suppress(...)`), so widening it to Exception now trips no rule at all --
+    the gate's probe: `suppress(Exception)` passed both ruff and the suite.
+    Only a test that makes a DIFFERENT error escape that call site keeps the
+    breadth honest: a real bug in query_firmware_version must not degrade into
+    `firmware_loaded = None` and be reported as "version unknown"."""
+    fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
+    fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"})
+    fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
+    stub_live_queries(monkeypatch, cols=8, rows=8)
+
+    def broken(node=None):
+        raise RuntimeError("bogus ctypes struct in query_firmware_version")
+
+    monkeypatch.setattr(detect, "query_firmware_version", broken)
+    with pytest.raises(RuntimeError, match="bogus ctypes struct"):
+        detect.detect()
