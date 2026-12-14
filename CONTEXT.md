@@ -196,7 +196,7 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    imports `MODEL_RUN_TIMEOUT`, legal for the same reasons (no reverse
    import; `xdna_npu.timeouts` is stdlib-only). Listed by SET, not by ordinal —
    the direct `engine -> xdna_npu` edges, each with its reason, are:
-   `engine/__init__.py`'s `xdna_npu.__version__` re-export (item 2, #87),
+   `engine/__init__.py`'s `xdna_npu.__version__` re-export (item 2, #94),
    `engine/backends.py`'s `xdna_npu.ioctl` (item 2),
    `engine/backends.py`'s `xdna_npu.errors` (`StackNotReadyError`, item 6, #101),
    `engine/cli.py`'s `xdna_npu.ansi` (item 2, #98),
