@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import importlib
 import ctypes
 from pathlib import Path
 
@@ -80,17 +81,45 @@ def _base_names(bases: list[ast.expr]) -> list[str]:
         if isinstance(b, ast.Name):
             out.append(b.id)
         elif isinstance(b, ast.Attribute):
-            out.append(b.attr)
+            # The DOTTED name, not just the attribute: `class Klaxon(subprocess.
+            # SubprocessError)` must be recognisable as an unresolvable base
+            # (keeping only `SubprocessError` hid it from the one-home guard --
+            # builtins has no such name, so the seed test saw nothing).
+            parts = []
+            node = b
+            while isinstance(node, ast.Attribute):
+                parts.append(node.attr)
+                node = node.value
+            if isinstance(node, ast.Name):
+                parts.append(node.id)
+            out.append(".".join(reversed(parts)))
     return out
 
 
 def _is_exc_base(name: str) -> bool:
-    """True if `name` resolves to a builtin exception type (RuntimeError,
-    OSError, ...) -- the seeds of the inheritance walk."""
-    if name.startswith(("builtins.",)):
+    """True if `name` resolves to an exception type -- the seeds of the walk.
+
+    A DOTTED base is resolved for REAL (import the module, read the attribute)
+    instead of guessed at, so `subprocess.SubprocessError` seeds and
+    `ctypes.Structure` does not: the ioctl kernel-struct mirrors must not be
+    mistaken for exception homes (#117 review round 3 -- a blanket "any base
+    this walk cannot resolve seeds" rule flagged all three of them). An
+    UNRESOLVABLE dotted name still seeds: hiding is the failure mode, and a
+    false positive here is loud, not silent.
+    """
+    if name.startswith("builtins."):
         name = name.split(".", 1)[1]
     b = getattr(builtins, name, None)
-    return isinstance(b, type) and issubclass(b, BaseException)
+    if isinstance(b, type) and issubclass(b, BaseException):
+        return True
+    if "." not in name:
+        return False      # a local class name -- the transitive walk covers it
+    mod, _, attr = name.rpartition(".")
+    try:
+        obj = getattr(importlib.import_module(mod), attr)
+    except Exception:
+        return True       # unresolvable -> seed conservatively
+    return isinstance(obj, type) and issubclass(obj, BaseException)
 
 
 def exception_classdefs_in(tree: ast.AST) -> set[str]:
