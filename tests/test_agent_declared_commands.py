@@ -301,13 +301,15 @@ def test_declared_lint_respects_the_frozen_boundary():
 # longer runs is a stale excuse, and a CI check absent from both the
 # declaration and this set is a silent mirror gap.
 CI_ONLY_TEST_STEPS = {
-    # coverage ratchet (#104): instruments the SAME suite; --cov-fail-under
-    # needs pytest-cov, a CI-side dependency, and the floor only ever moves
-    # up. Not a second pass/fail gate, so it is not duplicated locally.
+    # coverage ratchet (#104, raised to the new measurement by #119):
+    # instruments the SAME suite; --cov-fail-under needs pytest-cov, a CI-side
+    # dependency, and the floor only ever moves up. Not a second pass/fail
+    # gate, so it is not duplicated locally.
     "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
-    "--cov-fail-under=79 tests",
+    "--cov-fail-under=90.06 tests",
     # entry-point smokes need the console scripts installed; locally the same
-    # surface is exercised by tests/test_cli.py.
+    # surface is exercised by tests/test_cli.py (xdna-npu) and
+    # tests/test_engine_cli.py (xdna-embed).
     "xdna-npu --help > /dev/null",
     "xdna-embed --help > /dev/null",
 }

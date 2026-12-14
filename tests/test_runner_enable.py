@@ -694,3 +694,23 @@ def test_enable_prints_an_unnamed_message_unchanged(monkeypatch):
 
     monkeypatch.setattr(enable, "set_power_mode", complete)
     assert enable.enable()["power_mode_error"] == text
+
+
+def test_enable_keeps_an_oserror_diagnosis_without_a_remedy(monkeypatch):
+    """`enable` catches (OSError, XdnaToolkitError) around set_power_mode, so
+    an OSError really is reachable at the `_diagnose` call -- and it has NO
+    taxonomy category, so it must pass through UNDECORATED. The uncovered
+    line was the fall-through that keeps it that way: inventing a remedy for
+    a subprocess failure would send the user to `xdna-npu validate` for a
+    problem the message already names."""
+    # The memlock step is stubbed so the run reaches the power step instead of
+    # stopping at _ensure_root's re-exec guard (conftest blocks re-execs).
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+
+    def io_failure(mode):
+        raise OSError("xrt-smi: Text file busy")
+
+    monkeypatch.setattr(enable, "set_power_mode", io_failure)
+    msg = enable.enable()["power_mode_error"]
+    assert msg == "xrt-smi: Text file busy", msg
