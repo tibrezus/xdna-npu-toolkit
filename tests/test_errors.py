@@ -322,7 +322,8 @@ def test_every_taxonomy_class_pulls_its_weight():
 
 # ─── the blind-catch invariant ──────────────────────────────────────────────
 
-def _handler_type_names(type_node: ast.expr | None) -> set[str]:
+def _handler_type_names(type_node: ast.expr | None,
+                        imports: dict[str, str] | None = None) -> set[str]:
     """Every name a handler's type expression names: a bare ``Name.id``, and
     an ``Attribute``'s full dotted name AND its attr -- so
     ``builtins.BaseException`` (bare or inside a tuple) names BaseException
@@ -337,13 +338,24 @@ def _handler_type_names(type_node: ast.expr | None) -> set[str]:
     for n in ast.walk(type_node):
         if isinstance(n, ast.Name):
             names.add(n.id)
+            # A handler class may be an ALIAS: `from builtins import Base
+            # Exception as BE` + `except BE:` names BaseException, and name
+            # collection that ignores the file's import bindings saw only
+            # "BE" -- the same alias blind spot that let `class K(DOE)` hide
+            # from the one-home guard (round-3 gate MINOR).
+            if imports:
+                bound = imports.get(n.id)
+                if bound:
+                    names.add(bound)
+                    names.add(bound.rpartition(".")[2])
         elif isinstance(n, ast.Attribute):
             names.add(n.attr)
             names.add(ast.unparse(n))
     return names
 
 
-def _is_catch_all(type_node: ast.expr | None) -> bool:
+def _is_catch_all(type_node: ast.expr | None,
+                   imports: dict[str, str] | None = None) -> bool:
     """True for every form that means "catch everything": bare (None is
     handled by the caller), ``Exception``, ``BaseException``, or any tuple
     containing either. ``BaseException`` is not flagged so much as FORBIDDEN
@@ -352,7 +364,7 @@ def _is_catch_all(type_node: ast.expr | None) -> bool:
     Ctrl-C -- no marker licenses it, whatever the spelling."""
     if type_node is None:
         return True
-    return bool(_handler_type_names(type_node) & EXC_ROOTS)
+    return bool(_handler_type_names(type_node, imports) & EXC_ROOTS)
 
 
 def _marker_reason(text: str) -> str | None:
@@ -460,15 +472,16 @@ def blind_catch_problems(tree: ast.AST, src: str, rel: str) -> list[str]:
     """Violations of the blind-catch invariant in one parsed module."""
     problems: list[str] = []
     lines = src.splitlines()
+    imports = _import_bindings(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.ExceptHandler):
             continue
-        if not _is_catch_all(node.type):
+        if not _is_catch_all(node.type, imports):
             continue
         if node.type is None:
             problems.append(f"{rel}:{node.lineno}: bare `except:`")
             continue
-        if "BaseException" in _handler_type_names(node.type):
+        if "BaseException" in _handler_type_names(node.type, imports):
             # No marker makes this acceptable: BaseException also catches
             # KeyboardInterrupt and SystemExit, so a handler of this kind eats
             # Ctrl-C. A marker documents a decision; it cannot license this one.
@@ -509,12 +522,14 @@ def documented_blind_sites(
             rel = str(path)
         src = path.read_text(encoding="utf-8")
         lines = src.splitlines()
-        for node in ast.walk(parse(path)):
+        tree = parse(path)
+        imports = _import_bindings(tree)
+        for node in ast.walk(tree):
             if not isinstance(node, ast.ExceptHandler):
                 continue
-            if node.type is None or not _is_catch_all(node.type):
+            if node.type is None or not _is_catch_all(node.type, imports):
                 continue
-            if "BaseException" in _handler_type_names(node.type):
+            if "BaseException" in _handler_type_names(node.type, imports):
                 continue            # never acceptable, so never a "site"
             if _blind_marker_missing(src, lines, node) is not None:
                 continue
@@ -615,6 +630,11 @@ def _flagged(src: str) -> list[str]:
     #     handler's own line (round-3 review MAJOR): string content, not a
     #     marker.
     "try:\n    pass\nexcept Exception: _ = f'{1  # blind: inside f-string\n}'\n",
+    # 14. the BaseException ban reached through an ALIAS -- name collection
+    #     that ignores import bindings saw only "BE".
+    "from builtins import BaseException as BE\ntry:\n    pass\n# blind: a why\nexcept BE:\n    pass\n",
+    # 15. an ALIASED Exception with no marker must still read as a catch-all.
+    "from builtins import Exception as E\ntry:\n    pass\nexcept E:\n    pass\n",
 ])
 def test_the_guard_rejects_each_bypass(src):
     """Each historically-passing bypass of the marker check must FAIL: a
