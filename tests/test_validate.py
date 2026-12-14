@@ -267,3 +267,18 @@ def test_ldd_runs_the_resolved_absolute_path_not_a_path_decoy(monkeypatch, tmp_p
     assert ok is True and "accepted" in detail            # the real ldd answered
     assert "fake_break" not in detail                     # the decoy did NOT
     assert not (tmp_path / "decoy-ran").exists()          # and never executed
+
+
+def test_absent_ldd_keeps_the_could_not_conclude_arm(monkeypatch, tmp_path):
+    """S607 left `probe = [ldd or "ldd", ...]` -- the fallback is deliberate,
+    not a hole: when which() finds nothing, exec's own FileNotFoundError IS
+    #101's "binary absent" fact, and it must reach the SAME arm an absent
+    tool always did ("plugin load not probed"), never a crash and never a
+    guessed "accepted". Deleting the `or "ldd"` would pass None into argv[0]
+    -- a TypeError, a NEW failure class the taxonomy says must not be
+    invented -- and nothing else in the suite notices, which is exactly why
+    this is pinned here."""
+    monkeypatch.setattr(validate.shutil, "which", lambda n: None)  # no xrt-smi
+    monkeypatch.setenv("PATH", str(tmp_path))                      # no ldd either
+    ok, detail, _hint = validate._xrt_plugin_loadable()
+    assert ok is True and detail == "plugin load not probed (FileNotFoundError)"
