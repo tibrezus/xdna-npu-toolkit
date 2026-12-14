@@ -84,15 +84,20 @@ structurally by `tests/test_errors.py`.
 
 - `tests/test_errors.py` pins the hierarchy shape, forbids parallel
   exception homes (detected by INHERITANCE, not by name — a differently
-  named `BaseException` subclass fails too), requires every category to be
-  raised and the base to be caught, and makes a new undocumented catch-all
-  a CI failure. The marker contract is strict: every form that catches
-  everything (bare, `Exception`, `BaseException`, a tuple containing
-  either — `BaseException` strictly worse, it eats Ctrl-C) needs a
-  NON-EMPTY reason after `blind:`, attached to the handler (on its line or
-  in the directly-above comment block); the historically-passing bypasses
-  are pinned as failing cases, and the documented-site inventory is pinned
-  to exactly eight.
+  named `BaseException` subclass fails too; the detection resolves the
+  file's import bindings, dotted bases for real, and seeds anything it
+  cannot name), requires every category to be raised (and the bare base
+  to be raised NOWHERE), and makes a new undocumented catch-all a CI
+  failure. The marker contract is strict: every form that catches
+  everything (bare, `Exception`, or a tuple containing either) needs a
+  NON-EMPTY reason after `blind:`, attached to the handler (on its line
+  or in the directly-above comment block of pure comment lines).
+  `BaseException` is the one form a marker CANNOT license: it is
+  forbidden outright in every spelling (`builtins.BaseException`, a
+  tuple member included) because it also catches
+  `KeyboardInterrupt`/`SystemExit` — a `blind:` handler of that kind
+  eats Ctrl-C; the historically-passing bypasses are pinned as failing
+  cases, and the documented-site inventory is pinned to exactly eight.
 - Every taxonomy-class re-raise inside an `except` must chain `from` —
   enforced structurally over all five wrap sites (3 ioctl + 2 enable
   timeout diagnoses), so dropping any one fails CI.

@@ -38,7 +38,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 271 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
 | `xdna_npu/verdict.py` | 166 | `assess(dev)` → `Verdict` | deep |
-| `xdna_npu/enable.py` | 182 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
+| `xdna_npu/enable.py` | 189 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 298 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
 | `xdna_npu/runner.py` | 473 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
 | `xdna_npu/cli.py` | 346 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
@@ -165,7 +165,7 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    asserts no production module ASSIGNS `__version__` except that one -- a value scan
    cannot catch a re-export of a DIFFERENT version, a binding scan can.
 
-   A THIRD, same-direction reason (#98): `engine/cli.py` and `xdna_npu/cli.py` import
+   Another same-direction reason (#98): `engine/cli.py` and `xdna_npu/cli.py` import
    the colour vocabulary from `xdna_npu/ansi.py` (`c` plus the escape constants; both
    keep the local name `_c` as a thin alias for call-site readability). Before #98 two
    private `_c` helpers existed with OPPOSITE parameter orders (engine `(code, text)`,
@@ -194,13 +194,16 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    Inside `xdna_npu`, `enable`, `validate`, `verdict`, `embed` and `runner`
    import it — plain intra-package imports. Across the boundary, `engine/cli.py`
    imports `MODEL_RUN_TIMEOUT`, legal for the same reasons (no reverse
-   import; `xdna_npu.timeouts` is stdlib-only). Listed by SET, not by ordinal:
-   the direct `engine -> xdna_npu` edges are `engine/backends.py`'s
-   `xdna_npu.ioctl` (item 2), `engine/__init__.py`'s version re-export (the
-   other reason under item 2 above), `engine/cli.py`'s `xdna_npu.ansi` (the
-   third reason under item 2), and `engine/cli.py`'s `xdna_npu.timeouts` (here).
-   An ordinal for that list went stale the moment #98 added an edge, which is
-   why it is written as a set. Single-site bounds deliberately
+   import; `xdna_npu.timeouts` is stdlib-only). Listed by SET, not by ordinal —
+   the direct `engine -> xdna_npu` edges, each with its reason, are:
+   `engine/__init__.py`'s `xdna_npu.__version__` re-export (item 2, #87),
+   `engine/backends.py`'s `xdna_npu.ioctl` (item 2),
+   `engine/backends.py`'s `xdna_npu.errors` (`StackNotReadyError`, item 6, #101),
+   `engine/cli.py`'s `xdna_npu.ansi` (item 2, #98),
+   `engine/cli.py`'s `xdna_npu.errors` (`XdnaToolkitError`, item 6, #101),
+   and `engine/cli.py`'s `xdna_npu.timeouts` (this item). An ordinal for
+   that list went stale the moment #98 added an edge, and again when #101
+   added two — which is why it is written as a set. Single-site bounds
    stay local (`IMPORT_PROBE_TIMEOUT` in `runner.py`, `INSTALL_TIMEOUT` in
    `xdna_npu/embed.py`, the EP probe's 240, `export_model.py`'s 600): centralising a
    fact with no second consumer is indirection, not de-duplication.
@@ -221,7 +224,13 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    the no-torch path; a torch import in errors.py would break `xdna-npu detect`
    on a bare host. `NpuIoctlError` stays DEFINED in ioctl.py next to its raisers
    (its ctypes call sites are the only raisers), so the class hierarchy is rooted
-   in errors.py without a second import path for the leaf. Catch contracts:
-   boundaries catch `(OSError, XdnaToolkitError)` (`enable`, `cmd_embed_export`);
-   the eight remaining broad `except Exception` sites are deliberate and carry
-   the `blind:` why-marker (`tests/test_errors.py` enforces it). See ADR-0005.
+   in errors.py without a second import path for the leaf. Catch contracts,
+   per boundary, as the code has them: `enable`'s power step catches
+   `(OSError, XdnaToolkitError)` (`xdna_npu/enable.py#XdnaToolkitError`);
+   `cmd_embed_export` catches `(XdnaToolkitError, OSError,
+   subprocess.SubprocessError)` (`xdna_npu/cli.py#SubprocessError`); and
+   `engine/cli.py`'s backend dispatch catches `XdnaToolkitError` alone
+   (`engine/cli.py#XdnaToolkitError`) — a plain RuntimeError there is a bug
+   and propagates. The eight remaining broad `except Exception` sites are
+   deliberate and carry the `blind:` why-marker (`tests/test_errors.py`
+   enforces it). See ADR-0005.

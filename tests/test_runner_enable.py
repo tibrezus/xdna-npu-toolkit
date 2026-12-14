@@ -648,3 +648,49 @@ def test_enable_does_not_print_the_same_hint_twice(monkeypatch):
     msg = res["power_mode_error"]
     assert msg.count("dmesg") == 1, msg
     assert "xdna-npu validate" in msg, msg   # the part it lacked is still added
+    assert "check driver state" in msg, msg  # the remedy prefix survives (it
+    # was stripped by the old whole-string split on ", ")
+
+
+def test_enable_does_not_reprint_a_command_the_message_already_names(monkeypatch):
+    """Round-3 review MINOR: the per-command dedup must hold for EACH command,
+    not only the dmesg-in-the-timeout case. A diagnosis already naming the
+    category's own command must not print it twice -- the old substring split
+    reprinted `xdna-npu doctor` (and `xdna-npu validate`) whenever the message
+    carried the command but not the remedy's surrounding words."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+
+    def doctor_named(mode):
+        raise enable.StackNotReadyError(
+            "no usable NPU node; run `xdna-npu doctor` after installing xrt")
+
+    monkeypatch.setattr(enable, "set_power_mode", doctor_named)
+    msg = enable.enable()["power_mode_error"]
+    assert msg.count("xdna-npu doctor") == 1, msg
+
+    def validate_named(mode):
+        raise enable.DeviceOperationError(
+            "SET_STATE refused; see `xdna-npu validate` output")
+
+    monkeypatch.setattr(enable, "set_power_mode", validate_named)
+    msg = enable.enable()["power_mode_error"]
+    assert msg.count("xdna-npu validate") == 1, msg
+    assert "dmesg | grep amdxdna" in msg, msg     # the part it lacked is added
+    assert "check driver state" in msg, msg       # under the remedy prefix
+
+
+def test_enable_prints_an_unnamed_message_unchanged(monkeypatch):
+    """Nothing missing -> the message IS the diagnosis: the remedy machinery
+    must not wrap it (the old code's `if not missing` arm existed but its
+    replacement must keep the contract -- a message naming every command is
+    returned byte-for-byte)."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    text = "wedged; run `xdna-npu validate` and check `dmesg | grep amdxdna`"
+
+    def complete(mode):
+        raise enable.DeviceOperationError(text)
+
+    monkeypatch.setattr(enable, "set_power_mode", complete)
+    assert enable.enable()["power_mode_error"] == text

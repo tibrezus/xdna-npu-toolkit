@@ -14,15 +14,19 @@ taxonomy cannot silently rot the way the catches did:
   raised somewhere, the base is caught at a boundary);
 * no bare ``except:`` and no undocumented catch-all in production. A
   catch-all is any handler whose type resolves to catch EVERYTHING: bare,
-  ``Exception``, ``BaseException``, or a tuple containing either --
-  ``BaseException`` is flagged too, and is strictly worse: it also catches
-  ``KeyboardInterrupt``/``SystemExit``, so a ``blind:`` handler of that kind
-  eats Ctrl-C. The marker contract: a NON-EMPTY reason after ``blind:``,
-  written either as the comment on the ``except`` line itself or in the
-  comment block DIRECTLY attached to it (no blank line between marker and
-  handler). A marker floating above a blank line, above a statement inside
-  the ``try:`` body, or inside a string literal does NOT document anything
-  -- each of those bypasses is pinned below as a failing case;
+  ``Exception``, or a tuple containing either -- each needs a marker. The
+  marker contract: a NON-EMPTY reason after ``blind:``, written either as
+  the comment on the ``except`` line itself or in the comment block
+  DIRECTLY attached to it (no blank line between marker and handler; the
+  marker lines above the handler must be PURE comment lines, and a comment
+  inside an f-string expression is string content, not documentation).
+  A marker floating above a blank line, above a statement inside the
+  ``try:`` body, trailing on a code line above the handler, or inside a
+  string literal does NOT document anything -- each of those bypasses is
+  pinned below as a failing case. ``BaseException`` is FORBIDDEN outright,
+  in any spelling (``builtins.BaseException`` and a tuple member
+  included): it also catches ``KeyboardInterrupt``/``SystemExit``, so a
+  handler of that kind eats Ctrl-C, and no ``blind:`` marker licenses it;
 * every taxonomy-class re-raise inside an ``except`` block chains ``from`` --
   dropping any ``from exc`` wrap fails here, structurally, not just the one
   site the behavioural pin exercises.
@@ -75,7 +79,15 @@ def parse(path: Path) -> ast.AST:
 EXC_ROOTS = {"Exception", "BaseException"}
 
 
+DYNAMIC_BASE = "*dynamic*"   # a base expression this walk cannot even name
+
+
 def _base_names(bases: list[ast.expr]) -> list[str]:
+    """The resolvable base NAMES, plus `*dynamic*` for any base expression
+    this walk cannot name. The old version silently DROPPED those (a starred
+    base returned []), so `_bases = (RuntimeError,);
+    class K(*_bases)` was an invisible exception home (round-3 review) --
+    un-namable must mean seedable: hiding is the failure mode."""
     out = []
     for b in bases:
         if isinstance(b, ast.Name):
@@ -92,28 +104,70 @@ def _base_names(bases: list[ast.expr]) -> list[str]:
                 node = node.value
             if isinstance(node, ast.Name):
                 parts.append(node.id)
-            out.append(".".join(reversed(parts)))
+                out.append(".".join(reversed(parts)))
+            else:
+                out.append(DYNAMIC_BASE)
+        else:
+            # Starred, Call, Subscript, ...: `class K(*_bases)` must seed.
+            out.append(DYNAMIC_BASE)
     return out
 
 
-def _is_exc_base(name: str) -> bool:
+def _import_bindings(tree: ast.AST) -> dict[str, str]:
+    """File-level import bindings, bound name -> imported dotted path
+    (``as`` aliases included; relative imports keep their leading dots).
+    The lookup a BARE base name goes through before the walk gives up:
+    `from subprocess import SubprocessError` + `class K(SubprocessError)`
+    used to fall through to the "local class" branch and hide (round-3
+    review -- the guard never imported what the file had already bound)."""
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                out[a.asname or a.name.split(".")[0]] = a.name
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level + (node.module or "")
+            for a in node.names:
+                out[a.asname or a.name] = f"{prefix}.{a.name}" if a.name else prefix
+    return out
+
+
+def _is_exc_base(name: str, imports: dict[str, str] | None = None,
+                 local: frozenset[str] = frozenset()) -> bool:
     """True if `name` resolves to an exception type -- the seeds of the walk.
 
-    A DOTTED base is resolved for REAL (import the module, read the attribute)
-    instead of guessed at, so `subprocess.SubprocessError` seeds and
-    `ctypes.Structure` does not: the ioctl kernel-struct mirrors must not be
-    mistaken for exception homes (#117 review round 3 -- a blanket "any base
-    this walk cannot resolve seeds" rule flagged all three of them). An
-    UNRESOLVABLE dotted name still seeds: hiding is the failure mode, and a
-    false positive here is loud, not silent.
+    Resolution order (round-3 review): a bare name goes through the file's
+    IMPORT BINDINGS first (`from subprocess import SubprocessError` seeds;
+    `DeviceOperationError as DOE` resolves through the alias), then builtins;
+    a DOTTED name is resolved for REAL (import the module, read the
+    attribute), so `subprocess.SubprocessError` seeds and `ctypes.Structure`
+    does not -- the ioctl kernel-struct mirrors are not exception homes. A
+    bare name that is a CLASSDEF of the same module is left to the
+    transitive walk (`class Sub(Innocent)`); anything still unrecognised
+    seeds CONSERVATIVELY -- hiding is the failure mode, a false positive
+    here is loud, not silent. `*dynamic*` (a base the walk cannot name)
+    seeds too.
     """
+    if name == DYNAMIC_BASE:
+        return True
+    if imports:
+        bound = imports.get(name)
+        if bound is not None and bound != name:
+            return _is_exc_base(bound, imports, local)
     if name.startswith("builtins."):
         name = name.split(".", 1)[1]
     b = getattr(builtins, name, None)
     if isinstance(b, type) and issubclass(b, BaseException):
         return True
+    if b is not None:
+        # A RESOLVED builtin that is not an exception (`str`, `dict`): decided,
+        # not unknown -- `class Status(str, Enum)` must not seed.
+        return False
     if "." not in name:
-        return False      # a local class name -- the transitive walk covers it
+        # Un-dotted and unresolvable: a classdef of the same module is the
+        # transitive walk's business; an UNKNOWN name seeds loud instead of
+        # hiding behind "some module we cannot see".
+        return name not in local
     mod, _, attr = name.rpartition(".")
     try:
         obj = getattr(importlib.import_module(mod), attr)
@@ -122,53 +176,58 @@ def _is_exc_base(name: str) -> bool:
     return isinstance(obj, type) and issubclass(obj, BaseException)
 
 
-def exception_classdefs_in(tree: ast.AST) -> set[str]:
-    """Names of classes in one tree that inherit from an exception base,
-    directly or transitively. Inheritance is the signal -- a name suffix is
-    not: ``class Abort(BaseException)`` is as much an exception home as
-    ``AbortError`` would be (that bypass is pinned by a test below)."""
-    # Seeding: a builtin exception base, or ANY other base at all. Over-seeding
-    # is deliberate -- the assertion is "production defines no exception home
-    # outside errors.py", so a base this suite cannot resolve (subprocess.
-    # SubprocessError, json.JSONDecodeError, a sibling module class) must still
-    # count; an under-seeded walk is what let `class Klaxon(subprocess.Subprocess
-    # Error)` hide (#117 review).
-    classdefs: dict[str, list[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
-            classdefs[node.name] = _base_names(node.bases)
-    out = {n for n, bases in classdefs.items()
-           if any(_is_exc_base(b) for b in bases)}
+def _class_homes(files: list[tuple[str, ast.AST]]) -> dict[str, set[str]]:
+    """name -> set of files defining a class that inherits from an exception
+    base, directly or transitively. The walk's entries are a LIST of
+    (file, name, bases): keying by NAME alone let a duplicate definition
+    OVERWRITE the first -- `class StackNotReadyError(Exception)` appended to
+    engine/cli.py was silently replaced by errors.py's entry and the
+    one-home guard PASSED on the parallel home, same for two same-named
+    classes in one file (round-3 review MAJOR). Inheritance is the signal --
+    a name suffix is not: `class Abort(BaseException)` is as much an
+    exception home as `AbortError` would be (that bypass is pinned below).
+    A name claimed by more than one file survives as TWO homes, so no
+    equality against a single-home map can pass while it does."""
+    entries: list[tuple[str, str, list[str]]] = []
+    imports: dict[str, dict[str, str]] = {}
+    local: dict[str, frozenset[str]] = {}
+    for rel, tree in files:
+        defs = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+        entries += [(rel, n.name, _base_names(n.bases)) for n in defs]
+        imports[rel] = _import_bindings(tree)
+        local[rel] = frozenset(n.name for n in defs)
+    homes = {(rel, name) for rel, name, bases in entries
+             if any(_is_exc_base(b, imports[rel], local[rel]) for b in bases)}
     changed = True
     while changed:                      # transitive: subclass of a subclass
         changed = False
-        for n, bases in classdefs.items():
-            if n not in out and set(bases) & out:
-                out.add(n)
+        names = {name for _rel, name in homes}
+        for rel, name, bases in entries:
+            if (rel, name) not in homes and set(bases) & names:
+                homes.add((rel, name))
                 changed = True
-    return out
+    claimed: dict[str, set[str]] = {}
+    for rel, name in homes:
+        claimed.setdefault(name, set()).add(rel)
+    return claimed
 
 
-def error_classdefs() -> dict[str, str]:
-    """name -> module-relative file, for every production exception class
-    (inheritance-based; see exception_classdefs_in). The transitive walk is
-    cross-file: ioctl.py's leaf bases on errors.py's DeviceOperationError."""
-    classdefs: dict[str, tuple[str, list[str]]] = {}
-    for path in production_sources():
-        rel = str(path.relative_to(REPO_ROOT))
-        for node in ast.walk(parse(path)):
-            if isinstance(node, ast.ClassDef):
-                classdefs[node.name] = (rel, _base_names(node.bases))
-    out = {n for n, (_rel, bases) in classdefs.items()
-           if any(_is_exc_base(b) for b in bases)}
-    changed = True
-    while changed:
-        changed = False
-        for n, (_rel, bases) in classdefs.items():
-            if n not in out and set(bases) & out:
-                out.add(n)
-                changed = True
-    return {n: classdefs[n][0] for n in out}
+def exception_classdefs_in(tree: ast.AST) -> set[str]:
+    """Names of classes in one tree that inherit from an exception base,
+    directly or transitively (see _class_homes for the inheritance signal
+    and the duplicate-name handling)."""
+    return set(_class_homes([("<tree>", tree)]))
+
+
+def error_classdefs() -> dict[str, set[str]]:
+    """name -> set of module-relative files defining a production exception
+    class (inheritance-based; see _class_homes). The transitive walk is
+    cross-file: ioctl.py's leaf bases on errors.py's DeviceOperationError.
+    A name claimed by TWO files is a parallel home the pinned map cannot
+    equal -- collapsing it back into one entry would re-create the
+    duplicate-name bypass."""
+    return _class_homes([(str(p.relative_to(REPO_ROOT)), parse(p))
+                         for p in production_sources()])
 
 
 def raises_of(path: Path) -> set[str]:
@@ -193,6 +252,11 @@ def except_types(path: Path) -> list[ast.expr]:
 
 
 # ─── hierarchy shape ────────────────────────────────────────────────────────
+
+def _one_home(d: dict[str, str]) -> dict[str, set[str]]:
+    """The pinned {name: file} map in the shape error_classdefs() returns."""
+    return {name: {rel} for name, rel in d.items()}
+
 
 def test_taxonomy_home_and_shape():
     """One base, two categories, one home -- and nothing more. A third
@@ -220,8 +284,10 @@ def test_no_parallel_exception_homes():
     """Every production exception class is a taxonomy member or the ioctl
     leaf -- a NEW ``class SomethingError`` elsewhere in production is either
     a category the taxonomy must absorb (amend errors.py + this test) or a
-    parallel home (forbidden)."""
-    assert error_classdefs() == {**TAXONOMY_CLASSES, **IOCTL_LEAF}
+    parallel home (forbidden). One file per name: a name claimed by a SECOND
+    file survives as two homes and cannot equal this map (the duplicate-name
+    overwrite is pinned by its own test below)."""
+    assert error_classdefs() == _one_home({**TAXONOMY_CLASSES, **IOCTL_LEAF})
 
 
 def test_every_taxonomy_class_pulls_its_weight():
@@ -245,22 +311,48 @@ def test_every_taxonomy_class_pulls_its_weight():
     assert raised["StackNotReadyError"], "no production site raises StackNotReadyError"
     assert raised["DeviceOperationError"], "no production site raises DeviceOperationError"
     assert base_caught, "XdnaToolkitError is never caught -- a category nobody distinguishes"
+    # The base's own weight: it is the common CATCH type, never a raise
+    # target (errors.py: "Nothing in production raises the bare base"). The
+    # dict above already collected the raises; nothing asserted their absence,
+    # so a `raise XdnaToolkitError(...)` anywhere kept all tests green
+    # (round-3 review MAJOR).
+    assert not raised["XdnaToolkitError"], \
+        f"production raises the bare base: {sorted(raised['XdnaToolkitError'])}"
 
 
 # ─── the blind-catch invariant ──────────────────────────────────────────────
 
+def _handler_type_names(type_node: ast.expr | None) -> set[str]:
+    """Every name a handler's type expression names: a bare ``Name.id``, and
+    an ``Attribute``'s full dotted name AND its attr -- so
+    ``builtins.BaseException`` (bare or inside a tuple) names BaseException
+    in every spelling. ONE home for this collection: the catch-all test and
+    the BaseException ban used to collect names independently and the ban's
+    copy matched bare ``ast.Name`` only, so ``except builtins.BaseException:``
+    with a marker was ACCEPTED and COUNTED as a documented site (round-3
+    review MAJOR)."""
+    if type_node is None:
+        return set()
+    names: set[str] = set()
+    for n in ast.walk(type_node):
+        if isinstance(n, ast.Name):
+            names.add(n.id)
+        elif isinstance(n, ast.Attribute):
+            names.add(n.attr)
+            names.add(ast.unparse(n))
+    return names
+
+
 def _is_catch_all(type_node: ast.expr | None) -> bool:
     """True for every form that means "catch everything": bare (None is
     handled by the caller), ``Exception``, ``BaseException``, or any tuple
-    containing either. ``BaseException`` is flagged deliberately and is the
-    STRICTLY WORSE form: it also catches ``KeyboardInterrupt``/``SystemExit``,
-    so a blind handler of that kind eats Ctrl-C -- it needs a marker even
-    more than ``except Exception`` does."""
+    containing either. ``BaseException`` is not flagged so much as FORBIDDEN
+    (see the ban in blind_catch_problems): it also catches
+    ``KeyboardInterrupt``/``SystemExit``, so a handler of that kind eats
+    Ctrl-C -- no marker licenses it, whatever the spelling."""
     if type_node is None:
         return True
-    names = {n.id for n in ast.walk(type_node) if isinstance(n, ast.Name)}
-    names |= {n.attr for n in ast.walk(type_node) if isinstance(n, ast.Attribute)}
-    return bool(names & EXC_ROOTS)
+    return bool(_handler_type_names(type_node) & EXC_ROOTS)
 
 
 def _marker_reason(text: str) -> str | None:
@@ -272,22 +364,35 @@ def _marker_reason(text: str) -> str | None:
     return text[i + len("blind:"):].strip()
 
 
-def _comment_tokens(src: str) -> list[tuple[int, int, str]]:
-    """(line, col, text) of every REAL COMMENT token, from tokenize.
+def _comment_tokens(src: str) -> list[tuple[int, int, str, bool]]:
+    """(line, col, text, inside_fstring) of every REAL COMMENT token, from
+    tokenize.
 
     Raw string scanning was the bug: `except Exception: _ = "# blind: x"`
     has no comment at all (the `#` is inside a string literal), a triple-quoted
     string whose LAST physical line begins with `#` is not a comment, and
-    neither is a comment indented into the try body above the handler.
+    neither is a comment indented into the try body above the handler. The
+    4th field flags PEP 701 (3.12) COMMENT tokens INSIDE an f-string
+    expression: `except Exception: _ = f'{1  # blind: x\n}'` yields a
+    comment on the handler's own line that is string CONTENT, not
+    documentation (round-3 review MAJOR); FSTRING_START/END tokens from the
+    same stream track the depth.
     """
     import io
     import tokenize
 
-    out = []
+    fstring_start = getattr(tokenize, "FSTRING_START", None)
+    fstring_end = getattr(tokenize, "FSTRING_END", None)
+    out: list[tuple[int, int, str, bool]] = []
+    depth = 0
     try:
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-            if tok.type == tokenize.COMMENT:
-                out.append((tok.start[0], tok.start[1], tok.string))
+            if fstring_start is not None and tok.type == fstring_start:
+                depth += 1
+            elif fstring_end is not None and tok.type == fstring_end:
+                depth = max(0, depth - 1)
+            elif tok.type == tokenize.COMMENT:
+                out.append((tok.start[0], tok.start[1], tok.string, depth > 0))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     return out
@@ -301,18 +406,26 @@ def _attached_comments(src: str, lines: list[str],
     one that belongs to the last statement of the try body."""
     col = handler.col_offset
     out: list[str] = []
-    for lineno, tcol, text in _comment_tokens(src):
+    for lineno, tcol, text, in_fstring in _comment_tokens(src):
+        if in_fstring:
+            # String content, even on the handler's own line (PEP 701).
+            continue
         if lineno == handler.lineno:
             out.append(text)
         elif lineno < handler.lineno:
-            # Attached only if EVERY physical line strictly between the comment
-            # (1-indexed token line) and the handler is itself a comment at the
-            # handler's indentation. `lines` is 0-indexed, so the lines between
-            # token line `lineno` and the handler are indices
+            # Attached only if the marker line is a PURE comment line at the
+            # handler's indentation AND every physical line strictly between
+            # it and the handler is such a comment too. "Pure" is the round-3
+            # fix: a trailing comment on a closing-delimiter line directly
+            # above the handler (`  ) # blind: trailing` under a col-4
+            # handler) had the right token line AND column but documents the
+            # code it trails, not the handler. `lines` is 0-indexed, so the
+            # lines between token line `lineno` and the handler are indices
             # lineno .. handler.lineno-2 -- an off-by-one here made a
             # multi-line comment block above a handler look detached (measured:
             # all 8 legitimate markers failed at once).
-            ok = tcol == col
+            ok = (tcol == col
+                  and not lines[lineno - 1][:tcol].strip())
             for k in range(lineno, handler.lineno - 1):
                 stripped = lines[k].strip()
                 if not (stripped.startswith("#")
@@ -355,11 +468,14 @@ def blind_catch_problems(tree: ast.AST, src: str, rel: str) -> list[str]:
         if node.type is None:
             problems.append(f"{rel}:{node.lineno}: bare `except:`")
             continue
-        names = {n.id for n in ast.walk(node.type) if isinstance(n, ast.Name)}
-        if "BaseException" in names:
+        if "BaseException" in _handler_type_names(node.type):
             # No marker makes this acceptable: BaseException also catches
             # KeyboardInterrupt and SystemExit, so a handler of this kind eats
             # Ctrl-C. A marker documents a decision; it cannot license this one.
+            # The shared _handler_type_names keeps this ban and the catch-all
+            # test in step: a name-only collection let the dotted spelling
+            # (`builtins.BaseException`) slip past the ban into the marker
+            # check (round-3 review MAJOR).
             problems.append(f"{rel}:{node.lineno}: `except BaseException` is "
                             "never acceptable (it eats KeyboardInterrupt/"
                             "SystemExit); catch a named class or Exception")
@@ -371,7 +487,8 @@ def blind_catch_problems(tree: ast.AST, src: str, rel: str) -> list[str]:
     return problems
 
 
-def documented_blind_sites() -> list[tuple[str, str]]:
+def documented_blind_sites(
+        sources: list[Path] | None = None) -> list[tuple[str, str]]:
     """The (file, marker-first-line) inventory of deliberately-blind catches
     that carry a valid marker -- pinned to exactly the eight known sites so
     any change to the blind-catch surface must UPDATE this inventory to pass
@@ -380,10 +497,16 @@ def documented_blind_sites() -> list[tuple[str, str]]:
     edit above a handler, the reason does not. Uses the same comment-token
     helpers as the guard, so the inventory and the acceptance rule cannot
     disagree (the old string-based copy here is what let a marked
-    `except BaseException` be counted as a legitimate site)."""
+    `except BaseException` be counted as a legitimate site). The `sources`
+    parameter exists ONLY for this inventory's own self-tests: the ban and
+    the marker rule must be exercisable on synthetic files, or a mutation of
+    either stays green (round-3 review MAJOR)."""
     sites: list[tuple[str, str]] = []
-    for path in production_sources():
-        rel = str(path.relative_to(REPO_ROOT))
+    for path in (sources if sources is not None else production_sources()):
+        try:
+            rel = str(path.relative_to(REPO_ROOT))
+        except ValueError:          # synthetic self-test source outside the repo
+            rel = str(path)
         src = path.read_text(encoding="utf-8")
         lines = src.splitlines()
         for node in ast.walk(parse(path)):
@@ -391,8 +514,7 @@ def documented_blind_sites() -> list[tuple[str, str]]:
                 continue
             if node.type is None or not _is_catch_all(node.type):
                 continue
-            names = {n.id for n in ast.walk(node.type) if isinstance(n, ast.Name)}
-            if "BaseException" in names:
+            if "BaseException" in _handler_type_names(node.type):
                 continue            # never acceptable, so never a "site"
             if _blind_marker_missing(src, lines, node) is not None:
                 continue
@@ -405,10 +527,12 @@ def documented_blind_sites() -> list[tuple[str, str]]:
 
 def test_no_bare_except_and_every_catch_all_is_documented():
     """No production module contains a bare ``except:``; every catch-all
-    form (bare / Exception / BaseException / tuple containing either) carries
-    an attached, non-empty ``blind:`` why-marker. Narrowing a documented
-    catch back to a bare form without the marker fails here: that is the
-    permanent form of the #101 invariant."""
+    form that a marker can license (bare / Exception / tuple containing
+    either) carries an attached, non-empty ``blind:`` why-marker, and
+    ``BaseException`` -- in any spelling, tuple member included -- is
+    banned outright. Narrowing a documented catch back to a bare form
+    without the marker fails here: that is the permanent form of the #101
+    invariant."""
     problems: list[str] = []
     for path in production_sources():
         rel = path.relative_to(REPO_ROOT)
@@ -471,6 +595,26 @@ def _flagged(src: str) -> list[str]:
     # 9. BaseException WITH a valid attached marker: a marker documents a
     #    decision; it cannot make eating KeyboardInterrupt/SystemExit one.
     "try:\n    pass\n# blind: arbitrary third-party code fails in any way\nexcept BaseException:\n    pass\n",
+    # 10. the DOTTED spelling slips past a name-only ban (round-3 review):
+    #     `builtins.BaseException` with a marker is still forbidden ...
+    "try:\n    pass\nexcept builtins.BaseException:  # blind: reason\n    pass\n",
+    # 11. ... including as a tuple member
+    "try:\n    pass\nexcept (builtins.BaseException,):  # blind: reason\n    pass\n",
+    # 12. a trailing comment on a CLOSING DELIMITER line directly above the
+    #     handler: the token line is handler.lineno-1 and the column matches,
+    #     but the '#' trails code, so it documents that line, not the handler
+    #     (round-3 review MAJOR; the comment column equals the handler's).
+    "def f():\n"
+    "    try:\n"
+    "        pass\n"
+    "        x = (1\n"
+    "  ) # blind: trailing\n"
+    "    except Exception:\n"
+    "        pass\n",
+    # 13. PEP 701 (3.12) COMMENT token INSIDE an f-string expression on the
+    #     handler's own line (round-3 review MAJOR): string content, not a
+    #     marker.
+    "try:\n    pass\nexcept Exception: _ = f'{1  # blind: inside f-string\n}'\n",
 ])
 def test_the_guard_rejects_each_bypass(src):
     """Each historically-passing bypass of the marker check must FAIL: a
@@ -501,6 +645,107 @@ def test_the_guard_flags_a_differently_named_exception_home():
         "class Innocent:\n    pass\nclass Sub(Innocent):\n    pass\n"))
     assert "Leaf" in exception_classdefs_in(ast.parse(
         "class Root(Exception):\n    pass\nclass Leaf(Root):\n    pass\n"))
+
+
+# ─── the guards' self-tests: each capability pinned, so mutating it fails ──
+
+def test_duplicate_class_names_in_another_file_cannot_overwrite_a_home():
+    """The walk's entries keyed by NAME alone: a `class StackNotReadyError(
+    Exception)` appended to engine/cli.py was silently overwritten by
+    errors.py's definition and `test_no_parallel_exception_homes` PASSED on
+    the parallel home (round-3 review MAJOR). Every definition must survive
+    the walk, and a name claimed by two files must be visible as two homes."""
+    homes = _class_homes([
+        ("engine/cli.py", ast.parse(
+            "class StackNotReadyError(Exception):\n    pass\n")),
+        ("xdna_npu/errors.py", ast.parse(
+            "class StackNotReadyError(XdnaToolkitError):\n    pass\n")),
+    ])
+    assert homes["StackNotReadyError"] == {"engine/cli.py", "xdna_npu/errors.py"}, homes
+
+
+def test_duplicate_class_names_in_one_file_cannot_overwrite_a_home():
+    """Same failure mode inside ONE file: the second same-named classdef
+    overwrote the first's BASES, so `class Twice(Exception)` followed by a
+    plain `class Twice` made the exception definition invisible to the seed.
+    Two plain same-named classes must stay NON-homes (the loud direction is
+    pinned, not just the quiet one)."""
+    homes = _class_homes([("engine/cli.py", ast.parse(
+        "class Twice(Exception):\n    pass\n"
+        "class Twice:\n    pass\n"))])
+    assert "Twice" in homes, homes
+    plain = _class_homes([("engine/cli.py", ast.parse(
+        "class Twice:\n    pass\nclass Twice:\n    pass\n"))])
+    assert "Twice" not in plain, plain
+
+
+@pytest.mark.parametrize("src, name, present", [
+    # dotted stdlib base: resolved for REAL, not guessed
+    ("class K(subprocess.SubprocessError):\n    pass\n", "K", True),
+    # dotted NON-exception: the ioctl kernel-struct mirrors are not homes
+    ("class S(ctypes.Structure):\n    pass\n", "S", False),
+    # from-import base, plain name
+    ("from subprocess import SubprocessError\n"
+     "class K(SubprocessError):\n    pass\n", "K", True),
+    # from-import with an as-alias of a taxonomy class
+    ("from xdna_npu.errors import DeviceOperationError as DOE\n"
+     "class K(DOE):\n    pass\n", "K", True),
+    # from builtins with an as-alias
+    ("from builtins import RuntimeError as RE\n"
+     "class K(RE):\n    pass\n", "K", True),
+    # call base -- the other un-namable form (sentinel, not a silent drop)
+    ("def b():\n    return Exception\n"
+     "class K(b()):\n    pass\n", "K", True),
+    # subscript base and Attribute rooted in a non-Name: the sentinel has to
+    # cover every base expression the walk cannot name, not just Starred
+    ("B = [Exception]\nclass K(B[0]):\n    pass\n", "K", True),
+    ("def f():\n    return Exception\n"
+     "class K(f().Exc):\n    pass\n", "K", True),
+    # a bare base this walk cannot resolve AT ALL seeds conservatively: the
+    # round-2 code returned False here and unknown bases hid silently
+    ("class K(NeverHeardOfIt):\n    pass\n", "K", True),
+    # a base imported from a NON-exception module resolves to NOT-a-home:
+    # this is the direction the import bindings are load-bearing in once
+    # unknown bare names seed conservatively (stub the bindings and this
+    # false-positive tripwire fires)
+    ("from enum import Enum\nclass S(Enum):\n    pass\n", "S", False),
+    # starred (dynamic) base -- _base_names used to drop it silently
+    ("_bases = (RuntimeError,)\nclass K(*_bases):\n    pass\n", "K", True),
+    # local non-exception base: transitive walk, NOT conservative seeding
+    ("class Innocent:\n    pass\nclass Sub(Innocent):\n    pass\n", "Sub", False),
+])
+def test_exception_home_detection_pins_each_base_form(src, name, present):
+    """Every seed-resolution capability of the one-home guard, against
+    synthetic sources through the same helper the production scan uses.
+    Round-3 review: the round-2 fixes had NO self-test -- stubbing the
+    dotted resolution to `return False` or deleting the import-binding
+    lookup kept all 22 tests green. Each `present` case is the mutation
+    tripwire: delete the capability it pins and this test fails."""
+    homes = exception_classdefs_in(ast.parse(src))
+    assert (name in homes) is present, (name, present, homes)
+
+
+def test_documented_blind_sites_rejects_marked_base_exception(tmp_path):
+    """documented_blind_sites shares the guard's ban and marker rule -- the
+    inventory must not count a marked `except builtins.BaseException` (the
+    dotted spelling bypassed the inventory's own name-only ban, round-3
+    review MAJOR), while a marked catch-all of the licensed forms is a site.
+    Runs on synthetic sources through the `sources` parameter."""
+    banned = tmp_path / "banned.py"
+    banned.write_text(
+        "try:\n"
+        "    pass\n"
+        "except builtins.BaseException:  # blind: would eat Ctrl-C\n"
+        "    pass\n", encoding="utf-8")
+    assert documented_blind_sites([banned]) == [], documented_blind_sites([banned])
+
+    licensed = tmp_path / "licensed.py"
+    licensed.write_text(
+        "try:\n"
+        "    pass\n"
+        "except (Exception,):  # blind: third-party code fails in any way\n"
+        "    pass\n", encoding="utf-8")
+    assert len(documented_blind_sites([licensed])) == 1, documented_blind_sites([licensed])
 
 
 # ─── cause chain ────────────────────────────────────────────────────────────
@@ -569,3 +814,23 @@ def test_the_cause_chain_scan_rejects_a_dropped_from():
     assert unchained_taxonomy_wraps(ast.parse(bad)) == [(4, "NpuIoctlError")]
     assert unchained_taxonomy_wraps(ast.parse(good)) == []
     assert unchained_taxonomy_wraps(ast.parse(other)) == []
+
+
+@pytest.mark.parametrize("src, expected", [
+    # `from None` EXPLICITLY drops the cause -- flagged like a missing `from`.
+    # Deleting this branch kept every test green until round 3 (no self-test).
+    ("try:\n    f()\nexcept OSError as exc:\n"
+     "    raise NpuIoctlError('x') from None\n", [(4, "NpuIoctlError")]),
+    # missing `from`
+    ("try:\n    f()\nexcept OSError as exc:\n"
+     "    raise NpuIoctlError('x')\n", [(4, "NpuIoctlError")]),
+    # chained -- clean
+    ("try:\n    f()\nexcept OSError as exc:\n"
+     "    raise NpuIoctlError('x') from exc\n", []),
+])
+def test_the_cause_chain_scan_pins_each_cause_form(src, expected):
+    """Each cause form the scan must distinguish, parametrised so that
+    deleting a branch of `unchained_taxonomy_wraps` (the `from None` arm was
+    deletable with zero red tests, round-3 review) fails HERE, not only at
+    the next review."""
+    assert unchained_taxonomy_wraps(ast.parse(src)) == expected

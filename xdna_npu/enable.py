@@ -139,25 +139,32 @@ def enable() -> dict:
     # category's remedy, so `xdna-npu enable` prints the NEXT STEP -- install
     # (doctor) for machine-missing, driver state (validate/dmesg) for
     # device-refused -- instead of leaving the class distinction unprinted.
+    # A remedy is a PREFIX + the commands that diagnose the category, modelled
+    # separately (round-3 review MINOR): the old whole-string split on ", "
+    # both stripped the "check driver state:" prefix from the output and
+    # double-printed a command the message already named.
     remedies = {
-        StackNotReadyError: "run `xdna-npu doctor` to see what is missing",
-        DeviceOperationError: "check driver state: `xdna-npu validate`, "
-                              "`dmesg | grep amdxdna`",
+        StackNotReadyError: ("run", ("xdna-npu doctor",)),
+        DeviceOperationError: ("check driver state",
+                               ("xdna-npu validate", "dmesg | grep amdxdna")),
     }
 
     def _diagnose(exc: Exception) -> str:
-        remedy = next((r for cls, r in remedies.items() if isinstance(exc, cls)), None)
-        if not remedy:
-            return str(exc)
-        # The timeout diagnoses in set_power_mode already name `dmesg | grep
-        # amdxdna`, so appending the category remedy verbatim printed the same
-        # command twice -- one diagnosis reading as two instructions. Only the
-        # parts the message does not already carry are appended.
-        already = str(exc)
-        missing = [part for part in remedy.split(", ") if part not in already]
-        if not missing:
-            return already
-        return f"{already} (→ {', '.join(missing)})"
+        for cls, (prefix, cmds) in remedies.items():
+            if not isinstance(exc, cls):
+                continue
+            # Only the commands the message does not already carry are
+            # appended: the timeout diagnoses in set_power_mode already name
+            # `dmesg | grep amdxdna`, and appending the remedy verbatim
+            # printed the same command twice -- one diagnosis reading as two
+            # instructions. Nothing missing -> the message IS the diagnosis.
+            already = str(exc)
+            missing = [c for c in cmds if c not in already]
+            if not missing:
+                return already
+            listed = ", ".join(f"`{c}`" for c in missing)
+            return f"{already} (→ {prefix}: {listed})"
+        return str(exc)
 
     try:
         path, note = install_memlock_limits()
