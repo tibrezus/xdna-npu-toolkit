@@ -42,7 +42,10 @@ def _memlock_limit() -> int:
 
         soft, _hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
         return -1 if soft == resource.RLIM_INFINITY else int(soft)
-    except Exception:
+    except (ImportError, OSError):
+        # The only reachable failures: the stdlib module missing (ImportError)
+        # or the syscall refusing (OSError). -2 is the "could not conclude"
+        # contract -- validate renders it as a WARN, never a FAIL (#101).
         return -2
 
 

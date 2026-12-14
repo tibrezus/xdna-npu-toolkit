@@ -54,7 +54,12 @@ def _igpu() -> tuple[str | None, str | None, set[str]]:
                 name = desc or None
     except subprocess.TimeoutExpired:
         hung.add("lspci")
-    except Exception:
+    except OSError:
+        # lspci missing: the iGPU line is best-effort decoration on the
+        # verdict -- degrade to name=None, never fail the verdict for it
+        # (#101). TimeoutExpired is the arm above (surfaced as a diagnosable
+        # hung probe, #99); other SubprocessErrors are unreachable -- run()
+        # without check=True never raises CalledProcessError.
         pass
     # gfx arch: ask ROCm, which compiles for the REAL ISA. A marketing-name
     # lookup is a guess that goes wrong across product lines: this 780M box is
@@ -77,7 +82,11 @@ def _igpu() -> tuple[str | None, str | None, set[str]]:
         # must not yield a guessed arch whose override then fails to compile.
         # assess() names the tool and the bound.
         hung.add("rocminfo")
-    except Exception:
+    except OSError:
+        # rocminfo absent degrades to gfx=None; the name-guess fallback below
+        # is the documented last resort (pinned by test_verdict) (#101). A
+        # TIMEOUT is the arm above (#99) and must NOT reach the guess; other
+        # SubprocessErrors are unreachable (no check=True, no CalledProcessError).
         pass
     if gfx is None and "rocminfo" not in hung and name and any(
             k in name for k in ("780M", "760M", "Phoenix", "Radeon 700M")):

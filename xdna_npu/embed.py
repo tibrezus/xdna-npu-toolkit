@@ -146,7 +146,11 @@ def find_python312() -> str | None:
         version = (out.stdout + out.stderr).strip().split(" ")[-1]
         if version.startswith("3.12"):
             return "python3.12"
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
+        # Missing binary (OSError) or a hung probe (SubprocessError) means
+        # "this candidate does not exist usefully" -- the uv lookup below is
+        # the degrade. A broken python3.12 that raises anything else is a bug
+        # worth seeing (#101).
         pass
     # uv-managed
     import glob
@@ -155,7 +159,9 @@ def find_python312() -> str | None:
         try:
             base = subprocess.run(["uv", "python", "dir"],
                                   capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
+            # Missing uv (OSError) or a hung probe (SubprocessError) means
+            # "no usable uv": fall through to the default search dir (#101).
             base = ""
         base = base or os.path.expanduser("~/.local/share/uv/python")
         for p in sorted(glob.glob(os.path.join(base, "cpython-3.12*/bin/python3.12"))):
@@ -168,8 +174,8 @@ def site_packages_of(python: str) -> str | None:
         out = subprocess.run([python, "-c", "import site;print(site.getsitepackages()[0])"],
                              capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
         return out or None
-    except Exception:
-        return None
+    except (OSError, subprocess.SubprocessError):
+        return None   # unprovable interpreter -> caller treats stack as absent
 
 
 def lib_dirs(site: str) -> list[str]:

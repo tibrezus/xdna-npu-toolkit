@@ -6,6 +6,8 @@ box is `gfx1103`, and exporting PYTORCH_ROCM_ARCH=gfx1100 on it breaks the
 compile. So the ISA must come from the tool that compiles for it.
 """
 
+import subprocess
+
 from xdna_npu import verdict
 
 ROCMINFO = (
@@ -69,3 +71,23 @@ def test_recommendation_does_not_hardcode_an_arch(monkeypatch):
     # the detected arch must be the one quoted, and the wrong one must not be
     assert "gfx1103" in v.recommendation
     assert "gfx1100" not in v.recommendation
+
+
+def test_hung_rocminfo_is_not_evidence_for_the_name_guess(monkeypatch):
+    """The #101 narrowing keeps OSError and #99's TimeoutExpired arms apart,
+    and they must NOT behave the same: a rocminfo that hangs past its bound
+    is a wedged ROCm, so guessing gfx1100 from a marketing name would hand
+    the user an arch whose override fails to compile -- the guess is
+    suppressed (gfx None, hung named); only a rocminfo that is genuinely
+    absent (OSError arm, pinned in the sibling test) falls through to the
+    documented fallback."""
+    def run(cmd, **kw):
+        if cmd[0].endswith("rocminfo"):
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+        return _Done(LSPCI)
+
+    monkeypatch.setattr(verdict.subprocess, "run", run)
+    name, gfx, hung = verdict._igpu()
+    assert gfx is None                       # NOT the fallback -- a wedged
+    assert "rocminfo" in hung                # ROCm is not evidence (ADR-0004)
+    assert name is not None                  # lspci still answered

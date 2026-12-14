@@ -129,6 +129,10 @@ def test_enable_reports_the_hang_not_a_traceback(monkeypatch):
     monkeypatch.setattr(enable.subprocess, "run", Recorder())
     res = enable.enable()
     assert "did not answer within 15s" in res["power_mode_error"], res
+    # The timeout diagnosis is a taxonomy member now (DeviceOperationError --
+    # a wedged driver is the device failing to answer), so the boundary can
+    # and must name the category's remedy (finding 3 + 2, #101 review).
+    assert "xdna-npu validate" in res["power_mode_error"], res
     assert "99-amd-npu.conf" in res["memlock"], res
 
 

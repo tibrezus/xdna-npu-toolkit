@@ -186,3 +186,19 @@ def test_detect_fallback_delegates_to_ioctl_discovery(monkeypatch):
     monkeypatch.setattr(detect, "_find_accel_pci", lambda: None)
     dev = detect.detect()
     assert dev.device_node == "/dev/accel/accel7"
+
+
+def test_memlock_limit_degrades_to_unknown(monkeypatch):
+    """The #101 narrowing: only (ImportError, OSError) is reachable reading
+    RLIMIT_MEMLOCK, and both degrade to -2 -- the "could not conclude" value
+    validate renders as WARN, never as FAIL or a crash."""
+    def refuse(*_a):
+        raise OSError("getrlimit refused")
+
+    monkeypatch.setattr("resource.getrlimit", refuse)
+    assert validate._memlock_limit() == -2
+
+    # the other reachable arm: the stdlib module itself absent
+    import sys
+    monkeypatch.setitem(sys.modules, "resource", None)  # `import resource` -> ImportError
+    assert validate._memlock_limit() == -2

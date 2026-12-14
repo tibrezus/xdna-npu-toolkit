@@ -24,7 +24,7 @@ only in the PR body.
    `rocminfo`, `xrt-smi examine`, `xrt-smi --version`, `ldd -r`,
    `python3.12 --version`, `uv python dir`, `python -c "import site"` —
    the bound is stated against the SLOWEST member, `xrt-smi examine`,
-   measured ~1-3 s healthy on the reference machine (same range `enable.py:32`
+   measured ~1-3 s healthy on the reference machine (same range `enable.py:34`
    records), so 15 s is ~5x, not 15x; the expiry diagnosis names the tool,
    so the bound is one fact, not five),
    `MODEL_RUN_TIMEOUT = 300` (one model run in a worker subprocess; the

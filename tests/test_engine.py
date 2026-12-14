@@ -24,6 +24,7 @@ import torch
 
 from engine import backends, cli, models, server
 from engine.models import ModelSpec
+from xdna_npu.errors import StackNotReadyError
 
 
 # ─── fakes ──────────────────────────────────────────────────────────────────
@@ -200,6 +201,41 @@ def test_gpu_available_honors_the_disable_gate(monkeypatch):
     assert backends.gpu_available() is True
     monkeypatch.setenv("XDNA_DISABLE_GPU", "1")
     assert backends.gpu_available() is False
+
+
+def test_gpu_name_degrades_on_a_vanished_device(monkeypatch):
+    """The #101 narrowing of gpu_name: torch.cuda failures are RuntimeError
+    subclasses; a device that vanishes between the availability gate and the
+    name query degrades to the generic word, and the narrow catch makes a
+    non-torch bug propagate instead of hiding behind 'accelerator'."""
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backends.torch.cuda, "get_device_name",
+                        lambda i: (_ for _ in ()).throw(RuntimeError("device vanished")))
+    assert backends.gpu_name() == "accelerator"
+
+
+def test_gpu_name_stops_hiding_programming_bugs(monkeypatch):
+    """Pre-#101 the catch was `except Exception`, so a TypeError in a patched
+    torch read as 'no name'. Under the narrow catch a non-RuntimeError
+    propagates -- the falsifiable direction of the narrowing."""
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backends.torch.cuda, "get_device_name",
+                        lambda i: (_ for _ in ()).throw(TypeError("wiring bug")))
+    with pytest.raises(TypeError, match="wiring bug"):
+        backends.gpu_name()
+
+
+def test_info_reports_an_unreadable_memlock_limit(capsys, monkeypatch):
+    """The #101 narrowing of `info`'s memlock read: (ImportError, OSError) are
+    the reachable failures, and the line must state the gap instead of
+    silently vanishing -- an info command that hides a field reads like a
+    field that read fine."""
+    monkeypatch.setattr("resource.getrlimit",
+                        lambda *_a: (_ for _ in ()).throw(OSError("refused")))
+    cli.cmd_info(None)
+    assert "memlock      : unreadable (OSError)" in capsys.readouterr().out
 
 
 def test_npu_backend_refuses_model_without_kernels(monkeypatch):
@@ -847,8 +883,47 @@ def test_engine_reports_unusable_node_as_unavailable(monkeypatch):
     import xdna_npu.ioctl as ioctl
     monkeypatch.setattr(ioctl, "find_device_node", lambda: None)
     assert backends.npu_available() is False
-    with pytest.raises(RuntimeError, match="no accessible NPU device node"):
+    with pytest.raises(StackNotReadyError, match="no accessible NPU device node"):
         backends.NpuBackend(models.REGISTRY["minilm"])
+
+
+def test_no_node_is_one_category_on_both_sides_of_the_boundary(monkeypatch):
+    """Finding-7 pin (#101 review): 'no /dev/accel node' is ONE condition and
+    must be ONE category everywhere. The engine gate (NpuBackend) and the
+    ioctl query helpers must raise the SAME class -- stack-not-ready (run
+    doctor/enable), not the device leaf (there is no driver to refuse
+    anything). If one side drifts to NpuIoctlError/RuntimeError-different,
+    a caller cannot branch on the category (#101's point)."""
+    import xdna_npu.ioctl as ioctl
+    monkeypatch.setattr(ioctl, "find_device_node", lambda: None)
+    with pytest.raises(StackNotReadyError, match="no accessible"):
+        ioctl.query_aie_metadata()
+    with pytest.raises(StackNotReadyError, match="no accessible"):
+        ioctl.query_firmware_version()
+    with pytest.raises(StackNotReadyError, match="no accessible NPU device node"):
+        backends.NpuBackend(models.REGISTRY["minilm"])
+
+
+def test_backend_for_formats_diagnoses_and_propagates_bugs(monkeypatch, capsys):
+    """_backend_for's boundary follows the taxonomy (#101): a taxonomy error
+    (machine/device diagnosis) becomes the one-line `error:` + exit 1; a
+    plain RuntimeError is a design/registry BUG (unknown adapter, bad
+    geometry) and must propagate as the loud traceback it deserves -- the
+    pre-#101 catch of bare RuntimeError formatted bugs as if they were
+    diagnoses. Both directions pinned."""
+    monkeypatch.setattr(cli, "make_backend",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            StackNotReadyError("no usable node")))
+    with pytest.raises(SystemExit) as ei:
+        cli._backend_for("cpu", models.REGISTRY["minilm"], use_compile=False)
+    assert ei.value.code == 1
+    assert "error: no usable node" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "make_backend",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            RuntimeError("adapter 'nope' not implemented")))
+    with pytest.raises(RuntimeError, match="adapter 'nope' not implemented"):
+        cli._backend_for("cpu", models.REGISTRY["minilm"], use_compile=False)
 
 
 def test_cmd_info_prints_the_discovered_node(capsys, monkeypatch, tmp_path):

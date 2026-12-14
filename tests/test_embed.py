@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest import mock
 
 from xdna_npu import embed
@@ -21,6 +22,39 @@ def test_find_python312_consistent():
 def test_site_packages_of_current():
     sp = embed.site_packages_of(sys.executable)
     assert sp and os.path.isdir(sp)
+
+
+# ─── narrow-catch contracts (issue #101 taxonomy) ─────────────────────────────
+
+
+def test_find_python312_degrades_on_a_missing_binary(monkeypatch):
+    """python3.12 absent (OSError) or hung (TimeoutExpired) -> the uv lookup
+    degrades and the function returns what it can. A crash here used to be
+    impossible to distinguish from a bug: the narrow catch (OSError,
+    SubprocessError) is what makes both arms 'candidate absent' by design."""
+    for exc in (FileNotFoundError("python3.12"),
+                subprocess.TimeoutExpired(cmd="python3.12", timeout=5)):
+        def run(cmd, *a, _exc=exc, **k):
+            raise _exc
+
+        # The running interpreter is 3.12 in the test env and would short-
+        # circuit the probe; force the external-lookup path. version_info is
+        # not constructible, so a stand-in with the same .major/.minor reads.
+        monkeypatch.setattr(embed.sys, "version_info", SimpleNamespace(major=3, minor=14))
+        monkeypatch.setattr(embed.subprocess, "run", run)
+        monkeypatch.setattr(embed.shutil, "which", lambda name: None)  # no uv either
+        assert embed.find_python312() is None, exc
+
+
+def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):
+    """An interpreter that hangs the site query (TimeoutExpired) reads as 'no
+    site-packages' -- the caller then reports the stack as absent instead of
+    crashing the probe (#101)."""
+    def run(cmd, *a, **k):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    assert embed.site_packages_of("/some/python3.12") is None
 
 
 def test_ep_env_shape():

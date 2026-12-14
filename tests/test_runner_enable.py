@@ -506,3 +506,191 @@ def test_enable_collects_both_failures_instead_of_stopping(monkeypatch):
     assert res["power_mode"] == "performance", res
     assert "read-only /etc" in res["memlock_error"], res
     assert "login shell" in res["note"], res
+
+
+# ─── the taxonomy categories (issue #101) ────────────────────────────────────
+
+
+def test_power_mode_missing_xrt_smi_is_a_stack_diagnosis(monkeypatch):
+    """xrt-smi absent is "this machine is missing something" -- the doctor
+    category (StackNotReadyError), NOT the device category: the remedy is an
+    install, not a driver/permission fix. (The sibling test above pins the
+    message text and the RuntimeError ancestry; this pins the category.)"""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: None)
+    with pytest.raises(enable.StackNotReadyError, match="xrt-smi not found"):
+        enable.set_power_mode("performance")
+
+
+def test_refused_configure_is_a_device_diagnosis(monkeypatch):
+    """xrt-smi ran and the device/driver refused (SET_STATE) -- the validate
+    category (DeviceOperationError), NOT the stack category: the stack is
+    installed, the operation was refused."""
+    monkeypatch.setattr(enable.shutil, "which", lambda name: "/usr/bin/xrt-smi")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def fake_run(cmd, *a, **k):
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "examine":
+            r.stdout = "Available devices: [0000:c8:00.1] amdnpu"
+            return r
+        r.returncode = 1
+        r.stderr = "device busy"
+        return r
+
+    monkeypatch.setattr(enable.subprocess, "run", fake_run)
+    with pytest.raises(enable.DeviceOperationError, match="configure failed"):
+        enable.set_power_mode("performance")
+
+
+def test_enable_collects_taxonomy_failures_per_fix(monkeypatch):
+    """A StackNotReadyError from one fix lands in its own `*_error` key while
+    the other fix still runs -- the narrow catch (OSError + XdnaToolkitError)
+    must keep collecting, not crash."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    monkeypatch.setattr(enable, "set_power_mode",
+                        lambda mode: (_ for _ in ()).throw(
+                            enable.StackNotReadyError("xrt-smi not found")))
+    res = enable.enable()
+    assert res["memlock"].startswith("installed"), res
+    assert "xrt-smi not found" in res["power_mode_error"], res
+
+
+def test_enable_stops_hiding_programming_bugs(monkeypatch):
+    """The pre-#101 catch was `except Exception`: a TypeError in the drop-in
+    writer degraded into memlock_error like a real diagnosis. The narrow
+    catch (OSError for the memlock writer, OSError + XdnaToolkitError for
+    the power step) must let a bug propagate -- this is the falsifiable
+    direction of the narrowing."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: (_ for _ in ()).throw(TypeError("None is not callable")))
+    with pytest.raises(TypeError, match="None is not callable"):
+        enable.enable()
+
+
+def test_enable_memlock_catch_is_exactly_the_reachable_set(monkeypatch):
+    """install_memlock_limits only touches files: a taxonomy error CANNOT
+    arise there (its raise sites live in set_power_mode/export/runner), so
+    catching the base on the memlock step would be dead breadth -- the
+    #101 review's finding. The OSError-only catch must let a taxonomy error
+    from a hypothetical miswiring propagate loudly, like any other bug."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: (_ for _ in ()).throw(
+                            enable.StackNotReadyError("miswired")))
+    with pytest.raises(enable.StackNotReadyError, match="miswired"):
+        enable.enable()
+
+
+# ─── the split made observable (#101 test plan: assert on the category) ─────
+
+
+def test_enable_prints_the_stack_categorys_remedy(monkeypatch):
+    """The taxonomy split must be OBSERVABLE, not just structural: a
+    StackNotReadyError from the power step carries the machine-missing
+    remedy (doctor) in the printed error -- the user's next step differs by
+    category, which is the whole point of the two classes."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    monkeypatch.setattr(enable, "set_power_mode",
+                        lambda mode: (_ for _ in ()).throw(
+                            enable.StackNotReadyError("xrt-smi not found")))
+    res = enable.enable()
+    assert "xdna-npu doctor" in res["power_mode_error"], res
+
+
+def test_enable_prints_the_device_categorys_remedy(monkeypatch):
+    """Same boundary, other arm: a DeviceOperationError (refused configure /
+    wedged driver) carries the driver-state remedy (validate + dmesg), NOT
+    the doctor line -- if both arms printed the same remedy the split would
+    be dead abstraction."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    monkeypatch.setattr(enable, "set_power_mode",
+                        lambda mode: (_ for _ in ()).throw(
+                            enable.DeviceOperationError("configure failed")))
+    res = enable.enable()
+    assert "xdna-npu validate" in res["power_mode_error"], res
+    assert "doctor" not in res["power_mode_error"], res
+
+
+def test_cpu_python_timeout_skips_the_candidate(monkeypatch):
+    """A hung candidate (SubprocessError) must skip like a missing binary
+    (OSError, pinned by test_a_failing_probe_does_not_abort_the_search): the
+    narrowed catch covers both arms of the probe contract."""
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/hung"])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: p)
+    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(runner.sys, "executable", "/current")
+
+    def fake_run(cmd, *a, **k):
+        if cmd[0] == "/hung":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    assert runner.cpu_python_with_transformers() == "/current"
+
+
+def test_enable_does_not_print_the_same_hint_twice(monkeypatch):
+    """#117 review MINOR: the timeout diagnoses already name `dmesg | grep
+    amdxdna`, and appending the category remedy verbatim printed it twice.
+    One diagnosis must read as ONE instruction, so only the parts the message
+    does not already carry may be appended."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    def wedged(mode):
+        raise enable.DeviceOperationError(
+            "xrt-smi configure did not answer within 30s -- SET_STATE is "
+            "wedged (device busy? `dmesg | grep amdxdna`, or reboot)")
+    monkeypatch.setattr(enable, "set_power_mode", wedged)
+    res = enable.enable()
+    msg = res["power_mode_error"]
+    assert msg.count("dmesg") == 1, msg
+    assert "xdna-npu validate" in msg, msg   # the part it lacked is still added
+    assert "check driver state" in msg, msg  # the remedy prefix survives (it
+    # was stripped by the old whole-string split on ", ")
+
+
+def test_enable_does_not_reprint_a_command_the_message_already_names(monkeypatch):
+    """Round-3 review MINOR: the per-command dedup must hold for EACH command,
+    not only the dmesg-in-the-timeout case. A diagnosis already naming the
+    category's own command must not print it twice -- the old substring split
+    reprinted `xdna-npu doctor` (and `xdna-npu validate`) whenever the message
+    carried the command but not the remedy's surrounding words."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+
+    def doctor_named(mode):
+        raise enable.StackNotReadyError(
+            "no usable NPU node; run `xdna-npu doctor` after installing xrt")
+
+    monkeypatch.setattr(enable, "set_power_mode", doctor_named)
+    msg = enable.enable()["power_mode_error"]
+    assert msg.count("xdna-npu doctor") == 1, msg
+
+    def validate_named(mode):
+        raise enable.DeviceOperationError(
+            "SET_STATE refused; see `xdna-npu validate` output")
+
+    monkeypatch.setattr(enable, "set_power_mode", validate_named)
+    msg = enable.enable()["power_mode_error"]
+    assert msg.count("xdna-npu validate") == 1, msg
+    assert "dmesg | grep amdxdna" in msg, msg     # the part it lacked is added
+    assert "check driver state" in msg, msg       # under the remedy prefix
+
+
+def test_enable_prints_an_unnamed_message_unchanged(monkeypatch):
+    """Nothing missing -> the message IS the diagnosis: the remedy machinery
+    must not wrap it (the old code's `if not missing` arm existed but its
+    replacement must keep the contract -- a message naming every command is
+    returned byte-for-byte)."""
+    monkeypatch.setattr(enable, "install_memlock_limits",
+                        lambda: ("/etc/security/limits.d/99-amd-npu.conf", ""))
+    text = "wedged; run `xdna-npu validate` and check `dmesg | grep amdxdna`"
+
+    def complete(mode):
+        raise enable.DeviceOperationError(text)
+
+    monkeypatch.setattr(enable, "set_power_mode", complete)
+    assert enable.enable()["power_mode_error"] == text

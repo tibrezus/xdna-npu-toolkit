@@ -43,6 +43,7 @@ from . import _frozen_seam  # noqa: F401  -- importing performs the coupling
 # and checks os.access R|W, so both cases are answered correctly. No import cycle:
 # xdna_npu never imports engine, and xdna_npu.ioctl is stdlib-only (~13 ms measured). Placed here, above the system-site-packages block below, so it resolves from our own tree.
 from xdna_npu import ioctl as _npu_ioctl
+from xdna_npu.errors import StackNotReadyError
 
 
 # IMPORTANT: pyxrt (the NPU/XRT runtime) ships in the Arch SYSTEM site-packages,
@@ -105,6 +106,10 @@ def check_npu_geometry(spec: ModelSpec) -> None:
     frozen backend code with no pointer back to the cause.
     """
     if spec.max_seq != NPU_MAX_SEQ:
+        # Plain RuntimeError, deliberately NOT in the taxonomy (#101): a spec
+        # that cannot run on the compiled kernels is a design/registry error
+        # to fix (asserted device-free in CI), not a machine diagnosis -- a
+        # degrade path must never classify it as "environment".
         raise RuntimeError(
             f"model '{spec.alias}' has max_seq={spec.max_seq} but the published "
             f"NPU kernels are compiled at M={NPU_COMPILED_M} with seq={NPU_MAX_SEQ} "
@@ -159,7 +164,10 @@ def gpu_name() -> str:
         return ""
     try:
         return torch.cuda.get_device_name(0)
-    except Exception:
+    except RuntimeError:
+        # torch.cuda failures (incl. OutOfMemoryError) are RuntimeError
+        # subclasses; the availability gate above makes anything else a bug.
+        # Report-only: degrade to the generic word instead of a name (#101).
         return "accelerator"
 
 
@@ -268,7 +276,7 @@ class GpuBackend(TorchBackend):
 
     def __init__(self, spec: ModelSpec, use_compile: bool = False):
         if not gpu_available():
-            raise RuntimeError(
+            raise StackNotReadyError(
                 "no accelerator visible to torch (torch.cuda.is_available() is False). "
                 "Needs a ROCm/HIP or CUDA torch build (Arch: python-pytorch with HIP); "
                 "otherwise use --backend cpu.")
@@ -291,15 +299,22 @@ class NpuBackend:
 
     def __init__(self, spec: ModelSpec):
         if not npu_available():
-            raise RuntimeError(
+            # StackNotReady: the machine lacks a usable node -- doctor/enable
+            # is the remedy, which is the "environment" category (#101).
+            raise StackNotReadyError(
                 "no accessible NPU device node (globs /dev/accel/accelN and checks "
                 "read+write). Run `xdna-npu doctor` and `xdna-npu enable` (needs root).")
         if spec.npu is None:
+            # Plain RuntimeError (see check_npu_geometry): a model without
+            # compiled kernels is a registry fact, not a broken machine.
             raise RuntimeError(
                 f"model '{spec.alias}' has no compiled NPU kernels. The NPU is not "
                 f"a universal JIT — see `xdna-embed compile {spec.alias}`. "
                 f"Use --backend cpu for this model.")
         if spec.npu not in _NPU_ADAPTERS:
+            # Plain RuntimeError: an adapter name with no implementation is a
+            # registry bug that must propagate loudly, never be diagnosed as
+            # "environment" or "device" by a degrade path (#101).
             raise RuntimeError(f"NPU adapter '{spec.npu}' not implemented.")
         # Ordering is deliberate: this check only means anything once the model
         # *has* compiled kernels, so it comes after both guards above.
@@ -598,6 +613,9 @@ class AutoBackend:
                 try:
                     eng = (GpuBackend(self.spec, use_compile=self._use_compile)
                            if name == "gpu" else NpuBackend(self.spec))
+                # blind: third-party backend init fails in ANY way (torch
+                # asserts, HF downloads, device refusals); "unavailable" is
+                # the verdict and the reason+error go to stderr
                 except Exception as e:
                     sys.stderr.write(f"[auto] {name} unavailable ({e}); skipping\n")
                     continue
@@ -612,6 +630,8 @@ class AutoBackend:
                         sync()
                     ts.append(time.monotonic() - t0)
                 measured.append((name, statistics.median(ts), eng))
+            # blind: measuring a candidate runs arbitrary model code; any
+            # failure means "candidate unusable", the reason+error go to stderr
             except Exception as e:
                 sys.stderr.write(f"[auto] {name} probe failed ({e}); skipping\n")
         if not measured:
@@ -638,6 +658,9 @@ class AutoBackend:
                 continue
             try:
                 out = eng.embed(texts)
+            # blind: degrade-don't-raise contract -- a device/adapter
+            # failure must fall back to a correct CPU answer, not kill the
+            # request; reason+error go to stderr and _last_choice flips
             except Exception as e:
                 sys.stderr.write(f"[auto] {name} failed ({e}); falling back\n")
                 self._pool.pop(name, None)

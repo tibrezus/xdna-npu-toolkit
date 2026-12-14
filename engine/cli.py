@@ -21,6 +21,7 @@ from . import __version__
 from .models import REGISTRY, resolve
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
                         AutoBackend, compile_requested, NPU_BATCH, npu_device_node)
+from xdna_npu.errors import XdnaToolkitError
 from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
 
 # Bound for the re-exec'd bench worker (`_bench_one_subprocess`). The child
@@ -84,7 +85,12 @@ def _backend_for(backend: str, spec, use_compile: bool | None = None):
         return make_backend("cpu", spec, use_compile=False)
     try:
         return make_backend(backend, spec, use_compile=use_compile)
-    except RuntimeError as e:
+    except XdnaToolkitError as e:
+        # Taxonomy errors are machine/device diagnoses -- format them as the
+        # CLI's one-line error (exit 1). A plain RuntimeError is a design or
+        # registry bug (unknown adapter, bad geometry): per the taxonomy it
+        # must NOT be formatted as if it were a diagnosis -- it propagates as
+        # the loud traceback a bug deserves (#101).
         sys.stderr.write(f"error: {e}\n")
         sys.exit(1)
 
@@ -238,6 +244,8 @@ def _bench_one_inproc(b, spec, sizes, sample, compiled: bool = False):
     try:
         eng = make_backend(b, spec, use_compile=compiled)
         eng.warmup()
+    # blind: benching a backend runs arbitrary model/init code; "unavailable"
+    # is the row, the reason goes into the printed row itself
     except Exception as e:
         return [f"{b:<14} {'-':>6} {'-':>9} {'-':>9}  (unavailable: {str(e)[:30]})"]
     for n in sizes:
@@ -304,8 +312,12 @@ def cmd_info(args):
         soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
         ok = (soft == resource.RLIM_INFINITY or soft == -1)
         print(f"  memlock      : {soft}  {_c('OK', GREEN) if ok else _c('UNLIMITED needed (run under login shell / pam_limits)', YELLOW)}")
-    except Exception:
-        pass
+
+    except (ImportError, OSError) as exc:
+        # Narrow (#101): the reachable failures are the stdlib import and the
+        # syscall. Report the gap instead of silently dropping the line -- an
+        # info command that hides the field reads like a field that read fine.
+        print(f"  memlock      : unreadable ({type(exc).__name__})")
     print()
     print("  compiled NPU models:")
     for s in REGISTRY.values():
