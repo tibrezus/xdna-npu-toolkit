@@ -115,8 +115,35 @@ def modules_with_literal_prefix(prefix: str) -> list[tuple[Path, int]]:
     return hits
 
 
-# ─── one home per fact ──────────────────────────────────────────────────────
+def modules_with_literal_containing(substring: str) -> list[tuple[Path, int]]:
+    """Catches the OTHER realistic drift: the fact restated INSIDE a longer
+    literal (help text, error hint). Neither exact equality nor a prefix scan
+    sees "Place it under <path>/<name>/" -- only containment does."""
+    hits = []
+    for path in production_sources():
+        n = sum(1 for _ln, v in string_literals(path) if substring in v)
+        if n:
+            hits.append((path, n))
+    return hits
 
+
+# ─── one home per fact ──────────────────────────────────────────────────────
+def test_models_dir_and_override_name_have_exactly_one_home():
+    """#103: the compiled-model directory was stated three times (the
+    EmbedConfig default, the missing-model hint, the --model help text), all
+    frozen to the same fixed path with no override. Now runner.py owns the
+    default + the XDNA_MODELS_DIR name and cli.py derives its strings from
+    them. Containment scan, not equality: a restatement hides inside longer
+    help/hint literals."""
+    home = REPO_ROOT / "xdna_npu" / "runner.py"
+    assert modules_with_literal_containing("ryzen-ai-models") == [(home, 1)], (
+        "the compiled-model directory must be a literal only in runner.py "
+        "(default_models_dir); cli.py derives its help and hint text from it"
+    )
+    assert modules_with_literal_containing("XDNA_MODELS_DIR") == [(home, 1)], (
+        "the env override name must be assigned only as runner.MODELS_DIR_ENV; "
+        "cli.py interpolates it into help text rather than restating it"
+    )
 
 def test_amd_index_url_has_exactly_one_home():
     home = REPO_ROOT / "xdna_npu" / "embed.py"

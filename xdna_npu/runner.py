@@ -86,19 +86,65 @@ VAIP_CONFIG_DEVICE_PHX = {
 }
 
 
+# One home for the compiled-model location (#103): the default directory, the
+# env override's name and the resolution order all live here. cli.py derives
+# its --models-dir/--model help text and the missing-model hint from these, so
+# the path is a literal in exactly this module (tests/test_single_source.py
+# pins that; it drifted to three inline copies before).
+MODELS_DIR_ENV = "XDNA_MODELS_DIR"
+
+
+def default_models_dir() -> Path:
+    """The compiled-model directory used when nothing overrides it."""
+    return Path.home() / ".local" / "share" / "ryzen-ai-models"
+
+
 @dataclass
 class EmbedConfig:
     """Where to find a compiled PHX embedding model + cache.
 
     By default we look under the standard ryzen-ai model layout
     (``<dir>/<model>/`` containing the compiled ONNX + ``cache/``). Override
-    via fields for ad-hoc models.
+    the directory with an explicit value (--models-dir) or the env var named
+    by MODELS_DIR_ENV (same expanduser semantics as engine's XDNA_HOME);
+    resolution happens at construction, not import, so an override set after
+    import still counts.
     """
-    models_dir: Path = Path.home() / ".local" / "share" / "ryzen-ai-models"
+
+    models_dir: Path | None = None    # None/blank = resolved in __post_init__
     model_name: str = ""              # e.g. "bert-mini-embedding-phx"
     device: str = "phx"               # phx (XDNA1) | stx (XDNA2)
     cache_subdir: str = "cache"       # compiled subgraph cache
     compiled_onnx: str = "model_compiled.onnx"
+
+    def __post_init__(self):
+        # Explicit value > env var > default, resolved HERE, not as a class-level
+        # default: a dataclass default evaluates once at import, freezing
+        # Path.home() and the env, so no test could prove the override works.
+        #
+        # Blank is NOT a value: `--models-dir ""` or XDNA_MODELS_DIR="  " must
+        # fall through to the next source rather than become Path(""), which
+        # silently means CWD -- a model lookup that would then fail with
+        # "model not found" pointing at a directory nobody chose. An explicit
+        # path gets the same expanduser() as the env var, so `--models-dir
+        # ~/m` and `XDNA_MODELS_DIR=~/m` name the same directory (asymmetric
+        # tilting was the #118 review finding: the flag silently created a
+        # literal `~` directory instead).
+        explicit = self.models_dir
+        if isinstance(explicit, Path):
+            # A Path is not a str, so a blank PATH object would skip the str
+            # check and survive as Path("   "): strip it the same way.
+            explicit = None if not str(explicit).strip() else explicit
+        elif isinstance(explicit, str) and not explicit.strip():
+            explicit = None
+        if explicit is None:
+            env = (os.environ.get(MODELS_DIR_ENV) or "").strip()
+            self.models_dir = (Path(env).expanduser() if env
+                               else default_models_dir())
+        else:
+            # strip() BEFORE expanduser: `--models-dir " ~/x "` must name the
+            # same directory as the env var spelling of the same text.
+            self.models_dir = Path(str(explicit).strip()).expanduser()
 
     @property
     def model_dir(self) -> Path:

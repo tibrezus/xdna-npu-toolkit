@@ -507,17 +507,17 @@ def test_cli_prints_the_io_diagnostics_on_failure(monkeypatch, capsys):
     """The SOLE consumer of EmbedResult.io. An error path with no test is
     where the TypeError above hid: `', '.join(names)` is given the reader's
     coerced key strings, and the diagnostics must actually reach the user."""
-    import argparse
-
     from xdna_npu import cli as npu_cli
     bad = EmbedResult(text="t", device="npu", embedding=None, dim=0, ms=0.0,
                       error="boom",
                       io={"tokenizer_keys": ["input_ids"],
                           "model_inputs": ["input_text"]})
     monkeypatch.setattr(npu_cli, "run_on_npu", lambda *a, **k: bad)
-    rc = npu_cli.cmd_embed_run(argparse.Namespace(
-        text="hi", model="m", device="npu", cpu=False, as_json=False,
-        python=None, tokenizer=None))
+    # Built from the parser, not typed by hand: every flag the command reads
+    # must exist, and a hand-written Namespace is what let `--models-dir`
+    # (#103) break this test with an AttributeError instead of a real failure.
+    args = npu_cli.build_parser().parse_args(["embed-run", "hi", "--model", "m"])
+    rc = npu_cli.cmd_embed_run(args)
     out = capsys.readouterr().out
     assert rc == 1, rc
     assert "boom" in out, out

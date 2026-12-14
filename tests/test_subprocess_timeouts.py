@@ -19,7 +19,6 @@ are frozen measurement records, ADR-0001; tests may stay unbounded).
 
 No device, no root, no real subprocess: every test stubs the launch.
 """
-import argparse
 import ast
 import os
 import pathlib
@@ -318,7 +317,8 @@ def test_installer_timeout_is_reported_not_hung(monkeypatch, capsys):
     monkeypatch.setattr(shutil, "which", lambda n: None)   # no uv -> the pip path
     rec = Recorder()
     monkeypatch.setattr(npu_cli.subprocess, "run", rec)
-    rc = npu_cli.cmd_embed_setup(argparse.Namespace(python="/py312"))
+    rc = npu_cli.cmd_embed_setup(npu_cli.build_parser().parse_args(
+        ["embed-setup", "--python", "/py312"]))
     assert rc == 124
     out = capsys.readouterr().out
     assert "pip did not finish within 600s" in out, out
@@ -341,7 +341,8 @@ def test_installer_names_uv_pip_when_uv_is_the_installer(monkeypatch, capsys):
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/uv" if n == "uv" else None)
     rec = Recorder()
     monkeypatch.setattr(npu_cli.subprocess, "run", rec)
-    rc = npu_cli.cmd_embed_setup(argparse.Namespace(python="/py312"))
+    rc = npu_cli.cmd_embed_setup(npu_cli.build_parser().parse_args(
+        ["embed-setup", "--python", "/py312"]))
     assert rc == 124
     out = capsys.readouterr().out
     assert "uv pip did not finish within 600s" in out, out
