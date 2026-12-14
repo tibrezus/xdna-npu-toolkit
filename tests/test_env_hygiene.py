@@ -49,21 +49,28 @@ def test_imported_packages_come_from_the_working_tree():
         + "\n  ".join(offenders)
     )
 
-    # The predicate the #111 measurement turns on, stated as its own check:
-    # NOTHING may be loaded from a site-packages tree. While the exact-path
-    # assertion above holds it is subsumed -- but a repo-local
-    # `.venv/.../site-packages` copy is INSIDE the tree and still wrong (the
-    # case the docstring rules a prefix test out for). If the exact-path check
-    # is ever relaxed, this is the check that must keep firing.
+
+def test_no_module_is_loaded_from_site_packages():
+    """The #111 predicate as its OWN check, deliberately not appended to the
+    exact-path test: the first review of this round measured the appended
+    block to be DEAD CODE -- from a foreign cwd the exact-path assert fires
+    first and the appended check is unreachable; from the repo root it can
+    never fire. Split out, it fails from ITS OWN line and can be mutated
+    (and shown to flip) independently.
+
+    A repo-local `.venv/.../site-packages` copy is INSIDE the tree and still
+    wrong -- the case that rules a prefix test out for the exact-path check
+    above. If that check is ever relaxed, this is the one that must keep
+    firing."""
     shadowed = [
-        mod.__name__
+        f"{mod.__name__}: {Path(mod.__file__).resolve()}"
         for mod in (xdna_npu, engine)
         if "site-packages" in Path(mod.__file__).resolve().parts
     ]
     assert not shadowed, (
         "loaded from a site-packages copy -- the installed shadow wins, so "
-        "everything this run reports is about code that is not under review: "
-        + ", ".join(shadowed)
+        "everything this run reports is about code that is not under review:\n  "
+        + "\n  ".join(shadowed)
     )
 
 

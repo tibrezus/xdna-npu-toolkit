@@ -43,14 +43,17 @@ jobs:
       # The engine tests need torch. CPU-only wheel index: these runners have
       # no GPU, and GPU workloads are CI-only by policy anyway.
       - run: pip install ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
-      # Case-1 safety, by construction (#111): every pytest invocation in this
-      # job runs from the CHECKOUT ROOT, so the working tree wins sys.path
-      # precedence over the wheel the `pip install .` steps just put in
-      # site-packages -- the suite measures the code under review, not the
-      # installed copy (tests/test_env_hygiene.py fails loudly if that ever
-      # stops holding). Do NOT add a step that `cd`s elsewhere before pytest:
-      # from any other cwd the installed copy shadows the tree, and this job
-      # quietly reports green for code that is not there.
+      # Case-1 safety (#111) -- the mechanism is MEASURED, and it is exactly
+      # this invocation shape: `python -m pytest` run from the CHECKOUT ROOT.
+      # The -m form is load-bearing: it puts the checkout (sys.path[0] == '')
+      # ahead of site-packages, so the working tree wins over the wheel the
+      # `pip install .` steps just installed. Both neighbouring shapes import
+      # the INSTALLED copy even from the checkout root (measured): the bare
+      # `pytest` console script (script dir on sys.path, cwd is not) and
+      # `python -P -m pytest` (-P drops ''). So do not "simplify" the
+      # invocation, and do not add a step that cd's elsewhere before pytest --
+      # either way this job quietly reports green for code that is not there
+      # (tests/test_env_hygiene.py fails loudly when run from a foreign cwd).
       - run: pip install . pytest && python -m pytest -q tests && xdna-npu --help > /dev/null
       - run: xdna-embed --help > /dev/null
       # Coverage ratchet (issue #104). Baseline was TOTAL 65 % with
