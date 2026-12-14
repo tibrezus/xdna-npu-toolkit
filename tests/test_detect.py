@@ -407,7 +407,10 @@ def test_firmware_query_failure_degrades_silently(monkeypatch, tmp_path):
     fake_pci(monkeypatch, tmp_path, {"0000:c8:00.1": NPU})
     fake_accel_sysfs(monkeypatch, tmp_path, {"accel0": "0000:c8:00.1"})
     fake_dev_nodes(monkeypatch, tmp_path, ["accel0"])
-    stub_live_queries(monkeypatch, cols=8, rows=8)   # geometry succeeds
+    # Distinct cols/rows: with 8/8 a swapped tuple looks right, and
+    #     an earlier revision of this assertion was probed and SURVIVED for
+    #     exactly that reason.
+    stub_live_queries(monkeypatch, cols=7, rows=9)   # geometry succeeds
 
     def boom(node=None):
         raise detect.NpuIoctlError(
@@ -416,7 +419,12 @@ def test_firmware_query_failure_degrades_silently(monkeypatch, tmp_path):
     monkeypatch.setattr(detect, "query_firmware_version", boom)
     dev = detect.detect()
     assert dev.firmware_loaded is None, dev
-    assert dev.aie_info is not None, dev             # geometry unaffected
+    # The geometry survives with its VALUES, not merely its presence: an
+    # assertion on `is not None` passed even when the firmware failure corrupted
+    # the tuple (gate NIT on this PR).
+    assert dev.aie_info == AieInfo(cols=7, rows=9, col_size=4096,
+                                   aie_version_major=1,
+                                   aie_version_minor=5), dev
     assert dev.device_node is not None, dev
     assert dev.ioctl_error is None, dev.ioctl_error  # display-only: not reported
 
