@@ -779,12 +779,16 @@ def test_every_production_launch_execs_an_absolute_argv0():
     """CI gate (#96, S607): no production launch hands a bare, $PATH-resolved
     name to subprocess -- the executable must be resolved ONCE and exec'd by
     absolute path, or a decoy earlier on PATH decides which binary runs (in
-    enable.py's case, AS ROOT). Measured on clean main: this gate names SEVEN
-    sites, ruff's S607 FIVE -- the two extra are `os.execvp("sudo", ...)` (a
-    different call family the rule does not cover) and verdict.py's
-    `for cand in ("rocminfo", ...)` (no launch site shows a literal bare
-    name; only the iterable does). On this branch both are empty, and any
-    new one fails here with file:line.
+    enable.py's case, AS ROOT). Measured on clean main (c5b83f7 and c0331e5):
+    this gate names SEVEN sites, ruff's S607 FIVE. Ruff DOES flag
+    `os.execvp("sudo", ["sudo"])` -- the literal string is visible to it --
+    so the two sites ONLY this gate sees are `validate.py`'s
+    `probe = ["ldd", ...]` (argv[0] held in a VARIABLE) and verdict.py's
+    `for cand in ("rocminfo", ...)` (a name reached only through an ITERABLE,
+    which is why that bug survived review). This gate additionally covers the
+    exec family behind an import ALIAS (`import os as o` -> `o.execvp(cmd,
+    [cmd])`), where a bare name IS invisible to the rule. On this branch the
+    gate is empty, and any new site fails here with file:line.
 
     Pairs with ruff's S607 in pyproject: the rule catches the literal form
     cheaply and is reviewer-visible; this gate catches the forms the rule
