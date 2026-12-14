@@ -40,8 +40,8 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/verdict.py` | 166 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 189 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 298 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
-| `xdna_npu/runner.py` | 473 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 346 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/runner.py` | 519 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
+| `xdna_npu/cli.py` | 357 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
 
@@ -126,7 +126,11 @@ named here so an operator is not guessing which one a given component reads.
 production (`engine/`, `xdna_npu/`): `XDNA_HOME` (`engine/models.py:25`, read at
 import, default `~/source/NPU`), `XDNA_SYSTEM_SITE` (`engine/backends.py#XDNA_SYSTEM_SITE`),
 `XDNA_DISABLE_GPU` (`engine/backends.py#XDNA_DISABLE_GPU`), `XDNA_TORCH_COMPILE`
-(`engine/backends.py#compile_requested`), `XDNA_WEIGHTS_<ALIAS>` (`engine/backends.py#_resolve_weights`).
+(`engine/backends.py#compile_requested`), `XDNA_WEIGHTS_<ALIAS>` (`engine/backends.py#_resolve_weights`),
+`XDNA_MODELS_DIR` (`xdna_npu/runner.py#MODELS_DIR_ENV`, or `--models-dir`, default
+`~/.local/share/ryzen-ai-models` — where `xdna-npu embed-run` looks for compiled
+models; read at **construction**, not import, and a BLANK value falls through to
+the next source — so an unset shell variable cannot redirect the lookup to CWD).
 
 frozen (`serve/`): `XDNA_GEMM_ROOT`, `MINILM_GEMM_DIR`, `MINILM_WEIGHTS`,
 `QWEN_WEIGHTS`, `HF_HOME`, `XDNA_QWEN_ROOT`, `XDNA_HOME`.

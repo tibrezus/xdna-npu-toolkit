@@ -16,6 +16,7 @@ code a shell sees).
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -524,11 +525,86 @@ def test_embed_run_npu_mode_defaults_device_to_phx(capsys, monkeypatch):
 def test_embed_run_npu_requires_model_and_hints_model_location(capsys, monkeypatch):
     stub, calls = recorder(ok_result(device="NPU"))
     monkeypatch.setattr(cli, "run_on_npu", stub)
+    monkeypatch.delenv("XDNA_MODELS_DIR", raising=False)
     rc, out, _ = run_main(capsys, ["embed-run", "hi"])
     assert rc == 2
     assert "--model <name> is required for NPU mode" in out
-    assert "Place it under ~/.local/share/ryzen-ai-models/<name>/" in out
+    # The hint names the directory the run will ACTUALLY use (resolved), not a
+    # hardcoded string: with no override that is the previous default, spelled
+    # out here as the real-value pin (the production AST guard in
+    # test_single_source.py keeps it a literal in runner.py alone).
+    assert (f"Place it under {Path.home() / '.local' / 'share' / 'ryzen-ai-models'}"
+            "/<name>/" in out)
     assert calls == []
+
+
+def test_embed_config_env_override_resolves_at_construction(monkeypatch):
+    # expanduser form, matching engine's XDNA_HOME (engine/models.py); reading
+    # the env at construction (not import) is what makes this test able to
+    # setenv after import and see the value.
+    monkeypatch.setenv("XDNA_MODELS_DIR", "~/custom-models")
+    assert EmbedConfig(model_name="m").models_dir == Path("~/custom-models").expanduser()
+
+
+def test_embed_config_default_is_the_previous_path(monkeypatch):
+    # No behaviour change for existing users: without any override the resolved
+    # directory is exactly the pre-#103 frozen default. The literal lives here
+    # (not imported from runner.default_models_dir, which would be circular).
+    monkeypatch.delenv("XDNA_MODELS_DIR", raising=False)
+    assert EmbedConfig(model_name="m").models_dir == (
+        Path.home() / ".local" / "share" / "ryzen-ai-models")
+
+
+def test_embed_run_models_dir_precedence_flag_over_env_over_default(capsys, monkeypatch):
+    stub, calls = recorder(ok_result(device="NPU"))
+    monkeypatch.setattr(cli, "run_on_npu", stub)
+    monkeypatch.setenv("XDNA_MODELS_DIR", "/env/models")
+    rc, _, _ = run_main(capsys, ["embed-run", "hi", "--model", "m",
+                                 "--models-dir", "/flag/models"])
+    assert calls[-1][0][1].models_dir == Path("/flag/models")   # flag beats env
+    rc, _, _ = run_main(capsys, ["embed-run", "hi", "--model", "m"])
+    assert calls[-1][0][1].models_dir == Path("/env/models")    # env beats default
+    monkeypatch.delenv("XDNA_MODELS_DIR")
+    rc, _, _ = run_main(capsys, ["embed-run", "hi", "--model", "m"])
+    assert calls[-1][0][1].models_dir == (
+        Path.home() / ".local" / "share" / "ryzen-ai-models")   # default
+
+
+def test_embed_run_missing_model_hint_names_resolved_dir(capsys, monkeypatch):
+    # The diagnosis must follow the override: a user whose models live
+    # elsewhere gets told THAT directory, not the fixed default.
+    monkeypatch.setenv("XDNA_MODELS_DIR", "/env/models")
+    rc, out, _ = run_main(capsys, ["embed-run", "hi"])
+    assert rc == 2
+    assert "Place it under /env/models/<name>/" in out
+    rc, out, _ = run_main(capsys, ["embed-run", "hi", "--models-dir", "/flag/models"])
+    assert rc == 2
+    assert "Place it under /flag/models/<name>/" in out
+
+
+def test_embed_run_help_derives_the_models_dir(capsys, monkeypatch):
+    # Rendered at a width that FORCES wrapping (COLUMNS=40 splits
+    # `ryzen-ai-models` mid-token), so the test cannot pass by nobody ever
+    # wrapping: an earlier version set COLUMNS=200 and thereby proved nothing.
+    # Comparison is on the help with ALL whitespace removed, because argparse's
+    # wrap inserts a newline inside the path ("ryzen-ai-\nmodels"), which
+    # " ".join() reconstructs wrongly as "ryzen-ai- models".
+    monkeypatch.setenv("COLUMNS", "40")
+    home = str(Path.home() / ".local" / "share" / "ryzen-ai-models")
+    rc, out, _ = run_main(capsys, ["embed-run", "--help"])
+    assert rc == 0
+    compact = "".join(out.split())
+    # BOTH help strings must derive from the resolved dir -- `--models-dir`
+    # AND `--model`. Pinning only the first left the second free to hardcode
+    # the path (round-3 gate: mutating cli.py's --model help to a literal
+    # "/hardcoded/models/" stayed GREEN).
+    assert f"default:{home};" in compact, compact
+    assert f"under{home}/;" in compact, compact
+    assert "--models-dir" in compact
+    assert "XDNA_MODELS_DIR" in compact
+    # And the wrap really happened: the path is NOT contiguous in the raw
+    # help, which is why the comparisons above are whitespace-free.
+    assert home not in out, out
 
 
 # --- status ---------------------------------------------------------------------
@@ -568,3 +644,77 @@ def test_python_dash_m_xdna_npu_help_smoke():
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0
     assert "xdna-npu" in proc.stdout
+
+
+def test_embed_config_blank_override_falls_through(monkeypatch):
+    """Blank is NOT a value. `--models-dir ""` (what a shell variable that
+    happens to be empty hands over) and XDNA_MODELS_DIR="   " used to become
+    Path('.') / Path('   '): the model lookup then silently searched CWD and
+    failed with "model not found" naming a directory nobody chose."""
+    monkeypatch.delenv("XDNA_MODELS_DIR", raising=False)
+    assert EmbedConfig(model_name="m", models_dir="").models_dir == (
+        Path.home() / ".local" / "share" / "ryzen-ai-models")
+    assert EmbedConfig(model_name="m", models_dir="   ").models_dir == (
+        Path.home() / ".local" / "share" / "ryzen-ai-models")
+    monkeypatch.setenv("XDNA_MODELS_DIR", "  ")
+    assert EmbedConfig(model_name="m").models_dir == (
+        Path.home() / ".local" / "share" / "ryzen-ai-models")
+    # ...and a blank flag must not SHADOW a real env value either.
+    monkeypatch.setenv("XDNA_MODELS_DIR", "/env/models")
+    assert EmbedConfig(model_name="m", models_dir="").models_dir == Path("/env/models")
+
+
+def test_embed_config_flag_and_env_share_expanduser(monkeypatch):
+    """The flag and the env var must name the SAME directory for the same
+    text. Asymmetric tilting made `--models-dir ~/m` create a literal `~`
+    directory while `XDNA_MODELS_DIR=~/m` resolved to $HOME/m."""
+    home_tilde = Path("~/custom-models").expanduser()
+    monkeypatch.setenv("XDNA_MODELS_DIR", "~/custom-models")
+    assert EmbedConfig(model_name="m").models_dir == home_tilde
+    assert EmbedConfig(model_name="m", models_dir="~/custom-models").models_dir == (
+        home_tilde)
+
+
+def test_embed_run_blank_models_dir_falls_through(capsys, monkeypatch):
+    # The flag is the shell-facing surface; a `--models-dir "$MODELS"` with
+    # MODELS unset must behave exactly like the flag being absent.
+    stub, calls = recorder(ok_result(device="NPU"))
+    monkeypatch.setattr(cli, "run_on_npu", stub)
+    monkeypatch.delenv("XDNA_MODELS_DIR", raising=False)
+    rc, _, _ = run_main(capsys, ["embed-run", "hi", "--model", "m",
+                                 "--models-dir", ""])
+    assert rc == 0
+    assert calls[-1][0][1].models_dir == (
+        Path.home() / ".local" / "share" / "ryzen-ai-models")
+
+
+def test_embed_run_blank_model_and_device_fall_back(capsys, monkeypatch):
+    """A whitespace-only value is not a value. `--model "   "` passed the
+    `if not args.model` guard and reached run_on_npu with model_name="   ",
+    i.e. a model path ending in a directory nobody typed, and rc=0;
+    `--device "   "` slipped through `args.device or "phx"` and asked for a
+    device named three spaces (#118 gate: the same blank-is-not-a-value
+    defect class the models-dir fix closed, on its two sibling arguments)."""
+    stub, calls = recorder(ok_result(device="NPU"))
+    monkeypatch.setattr(cli, "run_on_npu", stub)
+    rc, out, _ = run_main(capsys, ["embed-run", "hi", "--model", "   "])
+    assert rc == 2 and "--model <name> is required for NPU mode" in out, out
+    assert calls == []
+
+    rc, _, _ = run_main(capsys, ["embed-run", "hi", "--model", "m",
+                                 "--device", "   "])
+    assert rc == 0
+    assert calls[-1][0][1].device == "phx", calls[-1][0][1]
+
+
+def test_embed_config_blank_path_object_or_padded_string(monkeypatch):
+    """The blank rule must hold for every spelling of the value: a Path built
+    from whitespace (not a str, so the str check skipped it) and a padded
+    string (the env path strips, so the flag has to strip too, or the two
+    sources name different directories for the same text)."""
+    monkeypatch.delenv("XDNA_MODELS_DIR", raising=False)
+    default = Path.home() / ".local" / "share" / "ryzen-ai-models"
+    assert EmbedConfig(model_name="m",
+                       models_dir=Path("   ")).models_dir == default
+    assert EmbedConfig(model_name="m",
+                       models_dir=" ~/x ").models_dir == Path.home() / "x"

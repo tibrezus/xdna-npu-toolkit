@@ -185,11 +185,11 @@ def test_engine_list_and_info_render_the_styled_text(monkeypatch):
     into a stream that reports isatty() lets the TTY branch run for real,
     which capsys alone cannot do (it is never a tty).
     """
-    import argparse
     import io
     from engine import cli as ecli
+    from engine.cli import build_parser
 
-    def render(fn):
+    def render(fn, name):
         class _Tty(io.StringIO):
             def isatty(self_inner):
                 return True
@@ -197,15 +197,19 @@ def test_engine_list_and_info_render_the_styled_text(monkeypatch):
         buf = _Tty()
         monkeypatch.setattr(sys, "stdout", buf)
         try:
-            fn(argparse.Namespace())
+            # Built from the parser: `list`/`info` read no flags today, but a
+            # hand-made empty Namespace means the next flag added to either
+            # command breaks THIS colour test with an AttributeError (#118's
+            # fixture lesson -- an unrelated test failing on a flag change).
+            fn(build_parser().parse_args([name]))
         finally:
             monkeypatch.undo()      # restore stdout even if the command raises
         return buf.getvalue()
 
-    out = render(ecli.cmd_list)
+    out = render(ecli.cmd_list, "list")
     assert "\033[2mModels with an NPU adapter name" in out, repr(out[-200:])
     assert "\033[2mdim\033[0m" not in out, repr(out[-200:])
 
-    out = render(ecli.cmd_info)
+    out = render(ecli.cmd_info, "info")
     assert "\033[2mTip: run `xdna-npu doctor`" in out, repr(out[-200:])
     assert "\033[2mdim\033[0m" not in out, repr(out[-200:])

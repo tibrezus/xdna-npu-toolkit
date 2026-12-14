@@ -22,7 +22,8 @@ from .detect import detect
 from .embed import AMD_INDEX, INSTALL_TIMEOUT, probe_ep
 from .errors import XdnaToolkitError
 from .export_model import export_to_onnx
-from .runner import EmbedConfig, run_on_cpu, run_on_npu, status as runner_status
+from .runner import (EmbedConfig, MODELS_DIR_ENV, default_models_dir,
+                     run_on_cpu, run_on_npu, status as runner_status)
 from .enable import enable
 from .validate import validate_stack
 from .verdict import assess
@@ -227,10 +228,17 @@ def cmd_embed_run(args: argparse.Namespace) -> int:
             return 2
         r = run_on_cpu(text, args.model, tokenizer_dir=args.tokenizer, python=args.python)
     else:
-        cfg = EmbedConfig(model_name=args.model or "", device=args.device or "phx")
-        if not args.model:
+        # strip() so a whitespace-only value is treated as absent: `--model
+        # "   "` used to pass `if not args.model` and reach run_on_npu with
+        # model_name="   ", i.e. a path ending in a directory nobody typed,
+        # and rc=0 instead of the rc=2 hint the empty value gets (#118 gate).
+        model = (args.model or "").strip()
+        device = (args.device or "").strip() or "phx"
+        cfg = EmbedConfig(model_name=model, device=device,
+                          models_dir=args.models_dir)
+        if not model:
             print(_c("  ✗ --model <name> is required for NPU mode (a compiled PHX embedding model)", RED))
-            print("     Place it under ~/.local/share/ryzen-ai-models/<name>/  (see wiki: Embed-Runner)")
+            print(f"     Place it under {cfg.models_dir}/<name>/  (see wiki: Embed-Runner)")
             return 2
         r = run_on_npu(text, cfg, python=args.python)
     if r.error:
@@ -328,7 +336,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("embed-run", help="run an embedding model (NPU compiled, or CPU reference)")
     sp.add_argument("text", help="text to embed")
-    sp.add_argument("--model", help="NPU: model name under ~/.local/share/ryzen-ai-models/; CPU: path to .onnx")
+    models_home = default_models_dir()
+    sp.add_argument("--model", help=f"NPU: model name under {models_home}/; CPU: path to .onnx")
+    sp.add_argument("--models-dir",
+                    help=f"override the NPU compiled-model dir (default: {models_home}; env {MODELS_DIR_ENV})")
     sp.add_argument("--cpu", action="store_true", help="run on CPU with stock onnxruntime (reference backend)")
     sp.add_argument("--tokenizer", help="tokenizer dir (CPU mode; defaults to model dir)")
     sp.add_argument("--device", default="phx", help="NPU target: phx (XDNA1) or stx (XDNA2)")
