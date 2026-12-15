@@ -68,10 +68,12 @@ SEAM_IMPORTS: dict[str, frozenset[str]] = {
 #
 # absolute(), not resolve(): no symlink resolution and no normpath -- a
 # symlinked checkout keeps inserting ITS path, and sys.path entries are matched
-# as strings (both facts pinned in tests/test_packaging.py). Under exotic
-# layouts (PYTHONPATH=<path>/../<path>, where __file__ carries `..`) absolute()
-# preserves the `..` where abspath would normpath it away; resolve() would
-# additionally canonicalize symlinks, which no layout wants here.
+# as strings (both facts pinned in tests/test_packaging.py, on a synthesized
+# layout -- the machine's own layout cannot distinguish these). If a `..`
+# segment reaches __file__ (only via a RUNTIME sys.path manipulation:
+# PYTHONPATH entries are normalised at interpreter startup -- measured),
+# absolute() preserves it where the old abspath chain normpathed it away;
+# resolve() would additionally resolve symlinks, which no layout wants here.
 FROZEN_SERVE_DIR = str(Path(__file__).absolute().parents[1] / "serve")
 
 # Importing this module IS the declaration of the coupling. One mechanism on purpose:

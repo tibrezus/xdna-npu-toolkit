@@ -181,7 +181,10 @@ def test_a_failing_candidate_does_not_end_the_search(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "find_python312", lambda: None)
     monkeypatch.setattr(runner.glob, "glob", lambda pat: [str(bad)])   # sorts first
     monkeypatch.setattr(runner.shutil, "which", lambda p: None)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    # (no os.path.exists stub: bad is a REAL file, so Path(bad).exists() is
+    # True on the real seam -- the stub was inert after the pathlib pass; the
+    # real-off-PATH-candidate-wins arm is pinned by
+    # test_off_path_candidates_are_skipped_only_when_they_do_not_exist)
     probed = []
 
     timeouts = []
@@ -274,8 +277,10 @@ def test_a_failing_probe_does_not_abort_the_search(monkeypatch):
 
 def test_off_path_candidates_are_skipped_only_when_they_do_not_exist(monkeypatch, tmp_path):
     """The existence arm of the candidate loop, pinned on the REAL seam
-    (#96 review: after the pathlib pass the two os.path.exists stubs were
-    inert, and mutating the arm to ``not True`` left all 440 tests green).
+    (#96 review rounds: FIVE inert os.path.exists stubs came out of this file
+    -- three in round one, two in round two -- after the pathlib pass moved
+    the check to Path(py).exists(), and mutating the arm to ``not True`` left
+    the whole suite green).
     A candidate that is neither on PATH nor on disk must be SKIPPED without a
     probe (no doomed subprocess spawn), while a REAL file that is merely off
     PATH must still be probed and can still win. Two mutations, both caught:
@@ -306,6 +311,9 @@ def test_off_path_candidates_are_skipped_only_when_they_do_not_exist(monkeypatch
         f"the real off-PATH candidate must still be probed and win, got {found!r}"
     assert probed == [str(real)], \
         f"off-PATH + nonexistent {ghost} must be skipped without a probe; probed: {probed}"
+
+
+def test_duplicate_candidates_are_probed_once(monkeypatch):
     """sys.executable is both an explicit last candidate and a possible venv
     member; probing twice doubles the startup cost of every CPU run."""
     monkeypatch.setattr(runner, "find_python312", lambda: "/same")
@@ -662,7 +670,8 @@ def test_cpu_python_timeout_skips_the_candidate(monkeypatch):
     monkeypatch.setattr(runner, "find_python312", lambda: None)
     monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/hung"])
     monkeypatch.setattr(runner.shutil, "which", lambda p: p)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    # (no os.path.exists stub: which() answers for /hung, so the existence
+    # arm never fires here -- the stub was inert after the pathlib pass)
     monkeypatch.setattr(runner.sys, "executable", "/current")
 
     def fake_run(cmd, *a, **k):

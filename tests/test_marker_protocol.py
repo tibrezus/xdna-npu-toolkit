@@ -326,10 +326,10 @@ def test_cpu_script_bare_model_name_gets_the_cwd_as_tokenizer_dir(monkeypatch, t
     path, dirname(abspath(name)) is the CWD, and the generated script must
     embed THAT absolute string -- a naive ``Path(name).parent`` would render
     ``'.'`` (relative, breaks if the child ever runs elsewhere), and a
-    ``resolve()`` rewrite would swap in a symlink-resolved root (the deliberate
-    ``absolute()`` in runner keeps abspath semantics, so CPU_GOLDEN stays
-    stable even where /tmp is a symlink). The explicit-tokenizer-dir arm must
-    keep passing through untouched."""
+    ``resolve()`` rewrite would swap in a symlink-resolved root (runner's
+    ``os.path.abspath`` normalises lexically and never resolves symlinks, so
+    CPU_GOLDEN stays stable even where /tmp is a symlink). The
+    explicit-tokenizer-dir arm must keep passing through untouched."""
     monkeypatch.chdir(tmp_path)
     script = runner._cpu_embed_script("bare.onnx", None)
     tok_line = next(ln for ln in script.splitlines()
@@ -340,10 +340,10 @@ def test_cpu_script_bare_model_name_gets_the_cwd_as_tokenizer_dir(monkeypatch, t
 
 
 def test_cpu_script_tokenizer_dir_keeps_symlink_and_normpath_semantics(tmp_path):
-    """PTH100 pin for dirname(abspath(model)) in _cpu_embed_script (#96 review:
-    the pathlib pass had swapped in Path.absolute(), whose docstring-truth
-    'abspath semantics' is false -- abspath normpaths ``..`` away BEFORE
-    symlink handling). Both pathlib alternatives render differently and are
+    """Pin for dirname(abspath(model)) in _cpu_embed_script (#96 review round
+    1: the pathlib pass had swapped in Path.absolute(), which does NOT match
+    abspath -- abspath normalises lexically, consuming ``..`` and never
+    resolving symlinks). Both pathlib alternatives render differently and are
     pinned apart through one symlinked layout:
     - ``<link>/../model.onnx`` (link -> real/deep) renders ``<m3>``: abspath
       consumes ``..`` lexically. ``resolve()`` resolves the symlink FIRST

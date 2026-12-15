@@ -147,6 +147,27 @@ def test_uv_arm_pins_the_rendered_dir_when_uv_python_dir_is_relative(monkeypatch
     assert embed.find_python312() == "cpython-3.12.1/bin/python3.12"
 
 
+def test_uv_default_dir_survives_an_undeterminable_home(monkeypatch):
+    """The embed analogue of the XDNA_HOME hazard pin (#96 review round 2):
+    ruff's autofix offers Path.home() for the os.path.expanduser leaf below,
+    and Path.home() RAISES RuntimeError in arbitrary-uid containers (no
+    $HOME, uid absent from passwd) while every test stays green. Observable
+    property: uv is present, its own dir probe fails (the documented
+    degrade), and the fallback still reads the literal-~ search dir -- the
+    glob matches nothing and the lookup answers None. No exception."""
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+
+    def run(cmd, *a, **k):
+        raise FileNotFoundError("uv dir probe vanished")
+
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    assert embed.find_python312() is None
+
+
 def test_uv_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
     """Same arm, other side of the narrowing: uv raising anything outside
     (OSError, SubprocessError) is a bug and must surface, not degrade."""

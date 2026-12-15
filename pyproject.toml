@@ -101,4 +101,11 @@ packages = ["xdna_npu", "engine", "serve"]
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "S110", "S112", "SIM105", "S607"]  # widened one group per PR (#96)
+select = ["E4", "E7", "E9", "F", "PTH", "S110", "S112", "SIM105", "S607"]  # widened one group per PR (#96: PTH)
+
+[tool.ruff.lint.per-file-ignores]
+# tests/ pins the UNSAFE spellings on purpose (byte goldens, monkeypatched
+# glob/os.path seams, hazard probes that exec the old forms); the enforcement
+# target is production (xdna_npu/, engine/ -- every unsuitable site there is
+# an inline `# noqa: PTHxxx  -- <reason>` leaf). scripts/ has 0 PTH findings.
+"tests/*" = ["PTH"]

@@ -130,7 +130,7 @@ def _find_device_node_for(sysfs: str) -> str | None:
     # where it returned None and detection fell back to a generic node lookup
     # (correct node by luck of there being one, wrong node with two accelerators).
     sysfs_real = os.path.realpath(sysfs)
-    for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):
+    for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):  # noqa: PTH207  -- sysfs matcher stays on the patchable glob seam; Path.glob widens `*` to dotfiles and needs a parent/rest pattern split
         # Segment-boundary containment: a bare substring match would let an
         # address that merely PREFIXES another (0000:c8:00.1 vs 0000:c8:00.1x)
         # claim the wrong block's node. Both sysfs trees are directories, so

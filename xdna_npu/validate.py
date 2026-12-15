@@ -169,7 +169,7 @@ def _xrt_core_version(blob: str) -> str:
 def _xrt_plugin_version() -> str:
     """amdxdna plugin version from its versioned soname (…so.2.21.75)."""
     try:
-        for path in glob.glob(XRT_PLUGIN + ".*"):
+        for path in glob.glob(XRT_PLUGIN + ".*"):  # noqa: PTH207  -- pattern is runtime-concatenated from an env-overridable prefix; glob.glob takes that split for free, Path.glob needs a parent/rest rewrite
             # …/libxrt_driver_xdna.so.2.21.75 -> version is what follows ".so."
             tail = path.rsplit(".so.", 1)[-1]
             if tail[:1].isdigit():

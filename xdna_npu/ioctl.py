@@ -153,7 +153,7 @@ def find_device_node() -> str | None:
     glob is imported at module scope (it was imported inside this function) so
     the discovery seam is patchable in tests without a device (#86).
     """
-    for path in sorted(glob.glob(DEV_ACCEL_GLOB)):
+    for path in sorted(glob.glob(DEV_ACCEL_GLOB)):  # noqa: PTH207  -- the documented discovery seam (docstring above; tests patch ioctl.glob.glob); Path.glob widens `*` to dotfiles
         if os.access(path, os.R_OK | os.W_OK):
             return path
     return None

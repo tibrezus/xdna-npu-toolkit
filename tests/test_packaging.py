@@ -505,16 +505,22 @@ def test_frozen_seam_inserts_this_checkouts_serve_dir_as_a_str():
 
 
 def test_frozen_seam_keeps_the_given_file_path_without_resolving_it(tmp_path):
-    """Deterministic pin of absolute()-over-resolve() (FROZEN_SERVE_DIR, #96
-    review): a symlinked layout is SYNTHESIZED instead of inheriting the
-    machine's layout, which is symlink-free here and would keep a resolve()
-    rewrite green. The seam's real source is exec'd in a fresh namespace
-    whose ``__file__`` lives under a symlinked checkout path; FROZEN_SERVE_DIR
-    must keep THAT path verbatim (no symlink resolution, no normpath), not a
-    canonicalized one. (importlib.reload is unusable for this: it re-finds
-    the spec from disk, overriding any patched attribute -- measured. The
-    exec runs the module body, whose sys.path insert of the nonexistent
-    synthesized dir is undone in finally.)"""
+    """Deterministic pin of absolute()-over-resolve() AND over-abspath for
+    FROZEN_SERVE_DIR (#96 review rounds 1-2): a synthetic layout is built
+    instead of inheriting the machine's, which is symlink-free here and would
+    keep every rewrite green. The seam's real source is exec'd in a fresh
+    namespace whose ``__file__`` lives under a symlinked checkout path AND
+    carries a ``..`` segment -- the shape a RUNTIME ``sys.path.insert(0,
+    "<path>/../<path>")`` produces (PYTHONPATH entries are normalised at
+    interpreter startup, so it is not reachable that way -- measured).
+    FROZEN_SERVE_DIR must keep THAT string verbatim: no symlink resolution
+    AND no normpath -- absolute() preserves the ``..`` (<link>/x/../serve),
+    the old os.path dirname-of-dirname(abspath) form normpaths it away
+    (<link>/serve), and resolve() also resolves the symlink (<real>/serve):
+    three distinct strings, each mutation named. (importlib.reload is
+    unusable for this: it re-finds the spec from disk, overriding any patched
+    attribute -- measured. The exec runs the module body, whose sys.path
+    insert of the nonexistent synthesized dir is undone in finally.)"""
     import sys
     from engine import _frozen_seam
 
@@ -522,16 +528,16 @@ def test_frozen_seam_keeps_the_given_file_path_without_resolving_it(tmp_path):
     (real / "engine").mkdir(parents=True)
     link = tmp_path / "link"
     link.symlink_to(real, target_is_directory=True)
-    fake_file = str(link / "engine" / "_frozen_seam.py")
+    fake_file = str(link / "x" / ".." / "engine" / "_frozen_seam.py")
     source = Path(_frozen_seam.__file__).read_text(encoding="utf-8")
     namespace: dict = {"__name__": "engine._frozen_seam_probe", "__file__": fake_file}
     try:
         exec(compile(source, fake_file, "exec"), namespace)
-        assert namespace["FROZEN_SERVE_DIR"] == str(link / "serve"), \
-            f"seam resolved the symlinked checkout: {namespace['FROZEN_SERVE_DIR']}"
+        assert namespace["FROZEN_SERVE_DIR"] == str(link / "x" / ".." / "serve"), \
+            f"seam resolved/normpathed the synthetic layout: {namespace['FROZEN_SERVE_DIR']}"
     finally:
         # drop the synthesized (nonexistent) dir the module body inserted.
-        sys.path[:] = [p for p in sys.path if p != str(link / "serve")]
+        sys.path[:] = [p for p in sys.path if p != str(link / "x" / ".." / "serve")]
     # the real seam is untouched by the probe
     assert _frozen_seam.FROZEN_SERVE_DIR == str(Path(_frozen_seam.__file__).absolute().parents[1] / "serve")
     assert sys.path.count(_frozen_seam.FROZEN_SERVE_DIR) == 1

@@ -170,7 +170,7 @@ class EmbedResult:
 
 
 def _custom_op_lib(site: str) -> str:
-    return os.path.join(site, "voe", "lib", "libcustom_op_library.so")
+    return str(Path(site) / "voe" / "lib" / "libcustom_op_library.so")
 
 
 def _vaip_config(path: Path, device: str) -> str:
@@ -205,10 +205,10 @@ def cpu_python_with_transformers() -> str:
     if py312:
         candidates.append(py312)
     # 2. likely venvs that embed-setup or the user created (have transformers)
-    candidates += sorted(glob.glob(os.path.expanduser(
+    candidates += sorted(glob.glob(os.path.expanduser(  # noqa: PTH111,PTH207  -- expanduser (PTH111: Path.home() raises in arbitrary-uid containers, pinned in tests/test_embed.py) inside the monkeypatched candidate seam (PTH207: tests patch runner.glob.glob; Path.glob widens `*` to dotfiles)
         "~/.local/share/uv/venvs/*/bin/python*")))
-    candidates += sorted(glob.glob("/tmp/*/env312/bin/python"))
-    candidates += sorted(glob.glob(os.path.expanduser("~/.venv*/bin/python*")))
+    candidates += sorted(glob.glob("/tmp/*/env312/bin/python"))  # noqa: PTH207  -- the monkeypatched candidate seam (tests patch runner.glob.glob); Path.glob widens `*` to dotfiles
+    candidates += sorted(glob.glob(os.path.expanduser("~/.venv*/bin/python*")))  # noqa: PTH111,PTH207  -- same two reasons as the line above
     candidates.append(sys.executable)
     seen = set()
     for py in candidates:
@@ -338,12 +338,7 @@ def _embed_call_script() -> str:
 
 
 def _cpu_embed_script(model_onnx: str, tokenizer_dir: str | None) -> str:
-    # PTH100/PTH120 leaf: dirname(abspath(x)) has NO pathlib equivalent. abspath runs
-    # normpath BEFORE symlink handling (consumes `..`); absolute() preserves
-    # `..` and resolve() additionally resolves symlinks -- all three forms are
-    # pinned apart in tests/test_marker_protocol.py, and the CPU golden script
-    # pins this exact rendering.
-    td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))
+    td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))  # noqa: PTH100,PTH120  -- dirname(abspath(x)): abspath normalises lexically (consumes `..`) and never resolves symlinks; absolute() keeps `..`, resolve() also resolves them, and no pathlib form yields this string (all three pinned apart in tests/test_marker_protocol.py)
     return _CPU_EMBED_TEMPLATE.format(td=td, model_onnx=model_onnx,
                                       emb_marker=MARKER_EMBEDDING,
                                       ms_marker=MARKER_ELAPSED_MS)

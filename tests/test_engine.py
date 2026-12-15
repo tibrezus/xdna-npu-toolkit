@@ -111,6 +111,28 @@ def test_xdna_home_drives_weight_paths(monkeypatch, tmp_path):
         importlib.reload(models)
 
 
+def test_xdna_home_stays_the_literal_default_when_home_is_undeterminable(monkeypatch):
+    """Hazard pin for the os.path.expanduser leaf (#96 review round 2: the F1
+    revert had no behavioural guard -- re-breaking it left 443 tests green).
+    ruff's own autofix offers exactly this re-break (measured: `--select PTH
+    --fix --diff --preview --unsafe-fixes` rewrites this line to
+    `pathlib.Path(...).expanduser()`), and the pathlib form RAISES
+    RuntimeError('Could not determine home directory.') at import when $HOME
+    is unset and the uid is absent from passwd -- arbitrary-uid containers,
+    the fleet's normal deployment shape. Reload re-runs the env read at
+    import; the observable property: the LITERAL default survives and
+    nothing raises, so every derived path degrades the way the frozen
+    serve/ modules (os.path too) have always degraded."""
+    monkeypatch.delenv("XDNA_HOME", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
+    reloaded = importlib.reload(models)
+    try:
+        assert reloaded.XDNA_HOME == "~/source/NPU", reloaded.XDNA_HOME
+    finally:
+        importlib.reload(models)
+
+
 def test_weights_resolution_precedence(monkeypatch, tmp_path):
     adapter = backends._Bert384Adapter(ModelSpec(
         alias="minilm", hf_id="x", dim=384, max_seq=64,

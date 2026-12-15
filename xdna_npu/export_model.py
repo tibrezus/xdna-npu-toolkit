@@ -62,4 +62,4 @@ print('exported', os.path.getsize(out+'/model.onnx')//1024, 'KiB')
         # `embed-export` to print, not a device refusal (#101).
         raise StackNotReadyError(f"export failed: {proc.stderr[-800:]}")
     print(proc.stdout.strip())
-    return os.path.join(out_dir, "model.onnx")
+    return os.path.join(out_dir, "model.onnx")  # noqa: PTH118  -- string boundary: the value's only consumer is the CLI's printed message, not a Path operation

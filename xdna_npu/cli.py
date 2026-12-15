@@ -201,7 +201,7 @@ def cmd_embed_export(args: argparse.Namespace) -> int:
     _box("Export embedding model to ONNX")
     from .runner import cpu_python_with_transformers
     py = args.python or cpu_python_with_transformers()
-    out = args.out or os.path.join(".", args.model.split("/")[-1])
+    out = args.out or os.path.join(".", args.model.split("/")[-1])  # noqa: PTH118  -- os.path.join(".", name) is the only spelling producing the pinned ./<name> default; Path normalises the dot away (pinned in tests/test_cli.py)
     print(f"  model : {args.model}")
     print(f"  out   : {out}")
     print(f"  python: {py}")
