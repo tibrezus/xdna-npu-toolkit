@@ -483,6 +483,24 @@ def test_declared_python_floor_holds_for_the_shipped_packages():
 # ─── finding 4: frozen serve/ names must never shadow production ───────────
 
 
+def test_frozen_seam_inserts_this_checkouts_serve_dir_as_a_str():
+    """Observable pin for the #96 pathlib rewrite of FROZEN_SERVE_DIR. The old
+    os.path chain and the new ``Path(__file__).absolute().parents[1] / 'serve'``
+    must produce the SAME value in every checkout layout: THIS checkout's
+    serve/ directory, as a ``str`` (sys.path holds strings and ``in sys.path``
+    above is a string membership test), without symlink resolution -- so a
+    symlinked checkout keeps inserting ITS path, not a canonicalized one
+    (``resolve()`` would break that and is pinned away here on any layout
+    where the checkout path contains a symlink)."""
+    import sys
+    from engine import _frozen_seam
+
+    expected = str(Path(__file__).absolute().parents[1] / "serve")
+    assert _frozen_seam.FROZEN_SERVE_DIR == expected, _frozen_seam.FROZEN_SERVE_DIR
+    assert isinstance(_frozen_seam.FROZEN_SERVE_DIR, str)
+    assert expected in sys.path    # importing the module IS the insert
+
+
 def test_no_production_module_bare_imports_a_frozen_serve_name():
     """Bare imports of serve/ module names are confined to the documented seam.
 

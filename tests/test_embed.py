@@ -103,17 +103,18 @@ def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path
     SubprocessError) had ZERO coverage -- `base = ""` -> `raise` left the
     whole suite green, and term-missing showed those lines never executed.
     With uv resolved and its probe failing, the code must fall back to the
-    default uv search dir rather than raise or give up. Stubbing expanduser
-    keeps the assertion hermetic: the fallback path is what is pinned, not
-    whatever happens to sit in the developer's home directory."""
+    default uv search dir rather than raise or give up. Redirecting HOME keeps
+    the assertion hermetic (Path.home() -- the seam since the #96 pathlib pass,
+    before that os.path.expanduser -- honours it): the fallback path is what
+    is pinned, not whatever happens to sit in the developer's home directory."""
     default = tmp_path / "home" / ".local" / "share" / "uv" / "python"
     managed = default / "cpython-3.12.7" / "bin" / "python3.12"
     managed.parent.mkdir(parents=True, exist_ok=True)
     managed.write_text("")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(embed.sys, "version_info", _not_312())
     monkeypatch.setattr(embed.shutil, "which",
                         lambda n: None if n == "python3.12" else "/usr/bin/uv")
-    monkeypatch.setattr(embed.os.path, "expanduser", lambda p: str(default))
     for exc in (FileNotFoundError("uv"),
                 subprocess.TimeoutExpired(cmd=["/usr/bin/uv", "python", "dir"],
                                           timeout=PROBE_TIMEOUT)):
@@ -198,6 +199,29 @@ def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tm
     found = embed.find_python312()                  # REAL subprocesses
     assert found == str(managed)                    # the real uv's interpreter
     assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
+
+
+def test_find_python312_uv_arm_returns_the_lowest_sorted_managed_python(monkeypatch, tmp_path):
+    """PTH207/PTH118 conversion pin (#96 pathlib pass): the uv-managed lookup
+    used sorted(glob.glob(...)) over STRINGS; Path.glob yields Paths, so this
+    pins the observable end state -- the LOWEST-sorted managed interpreter
+    wins, and it is returned as a str (the value feeds subprocess argv, and
+    the sort must stay a string sort: Path-ordering happens to coincide for a
+    shared parent, and this test fails if either the sort or the str() is
+    dropped)."""
+    real_uv = _executable(tmp_path / "real-bin" / "uv",
+                          f'echo "{tmp_path / "uvroot"}"\n')
+    managed9 = tmp_path / "uvroot" / "cpython-3.12.9" / "bin" / "python3.12"
+    managed7 = tmp_path / "uvroot" / "cpython-3.12.7" / "bin" / "python3.12"
+    for managed in (managed9, managed7):
+        managed.parent.mkdir(parents=True)
+        managed.write_text("")                      # only its path is globbed
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: str(real_uv) if n == "uv" else None)
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    found = embed.find_python312()                  # REAL subprocesses
+    assert found == str(managed7), found            # 3.12.7 sorts before 3.12.9
+    assert isinstance(found, str), type(found)
 
 
 def test_ep_env_shape():

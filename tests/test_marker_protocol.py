@@ -321,6 +321,24 @@ def test_generated_scripts_are_byte_identical():
     assert embed._EP_PROBE_FRAGMENT == FRAG_GOLDEN
 
 
+def test_cpu_script_bare_model_name_gets_the_cwd_as_tokenizer_dir(monkeypatch, tmp_path):
+    """PTH120/PTH100 trap pin (#96 pathlib pass): for a bare, cwd-relative model
+    path, dirname(abspath(name)) is the CWD, and the generated script must
+    embed THAT absolute string -- a naive ``Path(name).parent`` would render
+    ``'.'`` (relative, breaks if the child ever runs elsewhere), and a
+    ``resolve()`` rewrite would swap in a symlink-resolved root (the deliberate
+    ``absolute()`` in runner keeps abspath semantics, so CPU_GOLDEN stays
+    stable even where /tmp is a symlink). The explicit-tokenizer-dir arm must
+    keep passing through untouched."""
+    monkeypatch.chdir(tmp_path)
+    script = runner._cpu_embed_script("bare.onnx", None)
+    tok_line = next(ln for ln in script.splitlines()
+                    if "from_pretrained" in ln)
+    assert tok_line == f"tok = AutoTokenizer.from_pretrained('{tmp_path}')", tok_line
+    assert "AutoTokenizer.from_pretrained('/tok')" in \
+        runner._cpu_embed_script("/m.onnx", "/tok")
+
+
 CPU_GOLDEN = (
     "\n"
     "import sys, time, json, numpy as np\n"

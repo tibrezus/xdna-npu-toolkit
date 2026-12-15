@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -53,7 +54,7 @@ def _read_inputs(args) -> list[str]:
     if args.input:
         if args.input == "-":
             return sys.stdin.read().splitlines()
-        with open(args.input, "r") as f:
+        with Path(args.input).open("r") as f:
             return [ln.rstrip("\n") for ln in f if ln.strip()]
     if not args.texts:
         # read from stdin if piped
@@ -193,7 +194,9 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
         env["XDNA_TORCH_COMPILE"] = "1"
     try:
         out = subprocess.run(cmd, env=env, capture_output=True, text=True,
-                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             # absolute(), not resolve(): keeps abspath's no-symlink-resolution
+                             # semantics (same decision as the _frozen_seam sys.path entry).
+                             cwd=Path(__file__).absolute().parent.parent,
                              timeout=MODEL_RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
         # Same shape as the unavailable rows below: a hung backend must cost a
@@ -297,7 +300,7 @@ def cmd_info(args):
     print(f"  present      : {_c('yes', GREEN) if present else _c('no', RED)}")
     if present:
         try:
-            st = os.stat(node)
+            st = Path(node).stat()
             print(f"  perms        : {oct(st.st_mode & 0o777)}")
         except OSError as exc:
             # A node can disappear between discovery and the stat (driver/udev

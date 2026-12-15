@@ -47,8 +47,8 @@ imports a frozen module. Nothing else in ``engine/`` may insert ``serve/`` into
 
 from __future__ import annotations
 
-import os
 import sys
+from pathlib import Path
 
 # The ONE allowlist of bare frozen-name imports the seam exists to serve
 # (ADR-0002); keys are repo-relative file paths, values the serve/ module
@@ -65,9 +65,12 @@ SEAM_IMPORTS: dict[str, frozenset[str]] = {
 
 # <repo>/serve, resolved relative to this file (engine/), not the caller's cwd,
 # so the seam works from any working directory.
-FROZEN_SERVE_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "serve"
-)
+#
+# absolute(), not resolve(): pathlib must preserve os.path.abspath's semantics
+# exactly here (no symlink resolution), so the string inserted below stays
+# byte-identical to the pre-pathlib seam on every checkout layout -- a
+# symlinked checkout keeps inserting ITS path, not a canonicalized one.
+FROZEN_SERVE_DIR = str(Path(__file__).absolute().parents[1] / "serve")
 
 # Importing this module IS the declaration of the coupling. One mechanism on purpose:
 # a separate enable() call beside the import would be a second way to do one thing.

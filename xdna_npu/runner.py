@@ -212,7 +212,7 @@ def cpu_python_with_transformers() -> str:
     candidates.append(sys.executable)
     seen = set()
     for py in candidates:
-        if py in seen or not shutil.which(py) and not os.path.exists(py):
+        if py in seen or not shutil.which(py) and not Path(py).exists():
             continue
         seen.add(py)
         try:
@@ -300,7 +300,7 @@ def run_on_cpu(text: str, model_onnx: str, *, tokenizer_dir: str | None = None,
     your system interpreter lacks it.
     """
     python = python or cpu_python_with_transformers()
-    if not os.path.exists(model_onnx):
+    if not Path(model_onnx).exists():
         return EmbedResult(text=text, device="CPU",
                            error=f"ONNX model not found: {model_onnx}")
     script = _cpu_embed_script(model_onnx, tokenizer_dir)
@@ -338,7 +338,9 @@ def _embed_call_script() -> str:
 
 
 def _cpu_embed_script(model_onnx: str, tokenizer_dir: str | None) -> str:
-    td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))
+    # absolute(), not resolve(): abspath semantics kept exactly (no symlink
+    # resolution) -- the CPU golden script pins the rendered tokenizer dir.
+    td = tokenizer_dir or str(Path(model_onnx).absolute().parent)
     return _CPU_EMBED_TEMPLATE.format(td=td, model_onnx=model_onnx,
                                       emb_marker=MARKER_EMBEDDING,
                                       ms_marker=MARKER_ELAPSED_MS)
@@ -502,8 +504,8 @@ def status() -> dict:
     """Report NPU-run readiness without actually running (for `embed status`)."""
     py = find_python312()
     site = site_packages_of(py) if py else None
-    has_dd = bool(site and os.path.isdir(os.path.join(site, "ryzenai_dynamic_dispatch")))
-    has_cop = bool(site and os.path.exists(_custom_op_lib(site)))
+    has_dd = bool(site and (Path(site) / "ryzenai_dynamic_dispatch").is_dir())
+    has_cop = bool(site and Path(_custom_op_lib(site)).exists())
     return {
         "python3.12": py,
         "vitisai_stack_installed": has_dd and has_cop,

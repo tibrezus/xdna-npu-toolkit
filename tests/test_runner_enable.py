@@ -203,7 +203,7 @@ def test_a_failing_candidate_does_not_end_the_search(tmp_path, monkeypatch):
     assert timeouts == [10, 10], timeouts
 
 
-def test_the_312_candidate_is_tried_first(monkeypatch):
+def test_the_312_candidate_is_tried_first(monkeypatch, tmp_path):
     """find_python312() is slot 1 and the AMD VitisAI stack is installed only
     under CPython 3.12, so a venv or the running interpreter must not shadow it.
     Dropping that candidate is otherwise invisible: the search still succeeds,
@@ -211,12 +211,17 @@ def test_the_312_candidate_is_tried_first(monkeypatch):
     wrong-interpreter error.
 
     `probed` is asserted as an exact ordered list, not set membership: trying a
-    later candidate first is the whole bug class here."""
-    monkeypatch.setattr(runner, "find_python312", lambda: "/py312")
-    monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/venv"])
+    later candidate first is the whole bug class here. The candidates are REAL
+    files (existence decides the skip since the #96 pathlib pass moved the
+    check from os.path.exists to Path.exists -- stubbing os.path.exists went
+    inert); shutil.which is stubbed to None so only existence ranks them."""
+    py312, venv, cur = (tmp_path / n for n in ("py312", "venv", "cur"))
+    for f in (py312, venv, cur):
+        f.write_text("")
+    monkeypatch.setattr(runner, "find_python312", lambda: str(py312))
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: [str(venv)])
     monkeypatch.setattr(runner.shutil, "which", lambda p: None)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
-    monkeypatch.setattr(runner.sys, "executable", "/cur")
+    monkeypatch.setattr(runner.sys, "executable", str(cur))
     probed = []
 
     def fake_run(cmd, *a, **k):
@@ -226,8 +231,8 @@ def test_the_312_candidate_is_tried_first(monkeypatch):
         return r
 
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
-    assert runner.cpu_python_with_transformers() == "/py312", probed
-    assert probed == ["/py312"], probed
+    assert runner.cpu_python_with_transformers() == str(py312), probed
+    assert probed == [str(py312)], probed
 
 
 def test_cpu_python_falls_back_to_the_current_interpreter(monkeypatch):

@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from .timeouts import PROBE_TIMEOUT
 
@@ -162,7 +163,6 @@ def find_python312() -> str | None:
             # worth seeing (#101).
             pass
     # uv-managed
-    import glob
     uv = shutil.which("uv")
     if uv:
         try:
@@ -175,8 +175,8 @@ def find_python312() -> str | None:
             # Missing uv (OSError) or a hung probe (SubprocessError) means
             # "no usable uv": fall through to the default search dir (#101).
             base = ""
-        base = base or os.path.expanduser("~/.local/share/uv/python")
-        for p in sorted(glob.glob(os.path.join(base, "cpython-3.12*/bin/python3.12"))):
+        base = base or str(Path.home() / ".local/share/uv/python")
+        for p in sorted(str(p) for p in Path(base).glob("cpython-3.12*/bin/python3.12")):
             return p
     return None
 
@@ -223,7 +223,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
         return EpProbe(False, False, [], False, msgs, False)
 
     site = site_packages_of(python)
-    not_installed = not site or not os.path.isdir(os.path.join(site, "voe"))
+    not_installed = not site or not (Path(site) / "voe").is_dir()
 
     if not_installed:
         if not site:
