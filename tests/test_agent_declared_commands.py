@@ -412,7 +412,8 @@ RATIONALE_FACTS = (
 
 def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     """The floor is ONE fact with FOUR homes: ci.yml's step (the check CI
-    runs), the CI_ONLY_TEST_STEPS pin (enforced above by ordered equality),
+    runs), the CI_ONLY_TEST_STEPS pin (pinned by exact string, asserted in
+    both directions against ci.yml's step),
     ci.yml's `TOTAL is now N % (covered of total stmts)` line, and AGENTS.md's
     rationale. The two prose homes are not enforced by CI, so they are CHECKED
     here rather than deleted: an unenforced restatement is declaration drift --
@@ -424,18 +425,36 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     `90.70` floor, a `90.65` total, `90.6499`) and its HISTORY numbers (65 %,
     109 of 229, 234 of 1706) -- those are rules and history, not the live
     value, and a gate that cries wolf on correct text gets ignored."""
-    step_pat = re.compile(r"--cov-fail-under=([0-9]{2}\.[0-9]{1,2})\b")
+    # argparse accepts `--cov-fail-under=V`, `--cov-fail-under V` and a quoted
+    # value, so a stale mention in any of those shapes is still a live floor
+    # somewhere: the pattern admits all three rather than only the one ci.yml
+    # happens to use today (the first version missed the quoted/space forms).
+    step_pat = re.compile(r"--cov-fail-under\s*=?\s*\"?([0-9]{2}\.[0-9]{1,2})\"?")
     meas_pat = re.compile(
         r"TOTAL is now ([0-9]{2}\.[0-9]{1,2})\s*% \((\d+) of (\d+) stmts\)"
     )
-    cfg_pat = re.compile(r"^\s*fail_under\s*=\s*([0-9]{2}\.[0-9]{1,2})\b")
+    # coverage reads `fail_under` from pyproject.toml, .coveragerc[.toml],
+    # setup.cfg and tox.ini; pytest-cov adopts it whenever the CLI flag is
+    # absent, and a quoted or 3-decimal value is equally live, so both shapes
+    # are scanned.
+    cfg_pat = re.compile(r"^\s*fail_under\s*=\s*\"?([0-9]{2}\.[0-9]+)\"?\s*$")
+    prec_pat = re.compile(r"^\s*precision\s*=\s*\"?([0-9]+)\"?\s*$")
 
-    ci_step = next(
+    steps = [
         s for s in ci_run_values(ci_job_lines(ci_workflow(), "test"))
-        if "--cov-fail-under=" in s
+        if "--cov-fail-under" in s
+    ]
+    assert steps, (
+        "ci.yml's test job has no --cov-fail-under step: the coverage ratchet "
+        "is gone (checks shift, never vanish) and this guard is vacuous"
     )
-    m = re.search(r"--cov-fail-under=([0-9.]+)\b", ci_step)
-    assert m, f"no parsable --cov-fail-under value in ci.yml's step: {ci_step}"
+    ci_step = steps[0]
+    m = re.search(r"--cov-fail-under\s*=?\s*\"?([0-9][0-9.]*)\"?", ci_step)
+    assert m, (
+        f"ci.yml's ratchet step has no parsable floor value: {ci_step!r}; "
+        "if the flag changed shape, update the step FIRST and this pattern with "
+        "it (the check moves its own value, it is never removed)"
+    )
     live = m.group(1)
     decimals = len(live.split(".")[1]) if "." in live else 0
     assert not live.endswith("0"), (
@@ -444,13 +463,19 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
         f"(\"90.70\") is 90.7 and the gate silently drops to ONE decimal (a 90.65 "
         f"total passes it). Write the highest value whose last digit is not 0."
     )
-
     homes, measurements, cfgs = [], [], []
+    precs = []
     scanned = sorted((REPO / ".github/workflows").rglob("*")) + [
-        REPO / "AGENTS.md", REPO / "pyproject.toml"
+        REPO / name for name in
+        ("AGENTS.md", "pyproject.toml", ".coveragerc", ".coveragerc.toml",
+         "setup.cfg", "tox.ini")
     ]
     for f in scanned:
-        if f.suffix not in (".yml", ".yaml", ".md", ".toml"):
+        if not f.is_file():
+            continue
+        if f.suffix not in (".yml", ".yaml", ".md", ".toml") and not (
+            f.name in (".coveragerc", "setup.cfg", "tox.ini")
+        ):
             continue
         for n, line in enumerate(f.read_text().splitlines(), 1):
             for mm in step_pat.finditer(line):
@@ -461,6 +486,8 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
                                      int(mm.group(3))))
             for mm in cfg_pat.finditer(line):
                 cfgs.append((str(f.relative_to(REPO)), n, mm.group(1)))
+            for mm in prec_pat.finditer(line):
+                precs.append((str(f.relative_to(REPO)), n, mm.group(1)))
 
     wrong = [h for h in homes if h[2] != live]
     assert not wrong, (
@@ -490,7 +517,9 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     assert stmts > covered > 0, (
         f"implausible counts ({covered} of {stmts}) at {path}:{lineno}"
     )
-    derived = round(covered / stmts * 100, decimals)
+    # coverage's own formula (results.py:340 is `(100.0 * n) / d`), so the
+    # derive cannot disagree with the tool at an exact .xx5 tie.
+    derived = round((100.0 * covered) / stmts, decimals)
     assert derived == float(live), (
         f"{path}:{lineno} counts ({covered} of {stmts}) derive to {derived}, "
         f"not the floor ci.yml runs ({live}); ci.yml's comment sends the next "
@@ -498,10 +527,16 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
         "leads them to the wrong number"
     )
     assert not cfgs, (
-        f"a SECOND enforcement home appeared: {cfgs}. pytest-cov adopts "
-        "`[tool.coverage.report] fail_under` whenever the CLI flag is absent, "
-        "so a pyproject floor competes invisibly with ci.yml's step; keep the "
-        "check in ci.yml."
+        f"a SECOND enforcement home appeared: {cfgs}. pytest-cov adopts a "
+        "config-file `fail_under` whenever the CLI flag is absent, so a config "
+        "floor competes invisibly with ci.yml's step; keep the check in ci.yml."
+    )
+    assert not precs, (
+        f"a coverage `precision` setting appeared: {precs}. pytest-cov feeds it "
+        "into _fail_under_precision as max(precision, literal decimals), so it "
+        "silently re-decides the comparison precision of the floor AND changes "
+        "what the TOTAL row prints (the ci.yml comment documents precision 0). "
+        "Keep the floor's semantics in the literal."
     )
 
 

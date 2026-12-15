@@ -77,31 +77,33 @@ jobs:
       # tests/test_cli.py (234 of 1706 stmts = 13.7 %) still passed while CI
       # paid to run pytest twice -- a ratchet with that much headroom ratchets
       # nothing; 79 later sat 2.4 pt under the measurement for the same reason
-      # (#119). Three mechanics of the gate, all read out of the toolchain
+      # (#119). Four mechanics of the gate, all read out of the toolchain
       # (the probe output lives on the PR, not here, so it cannot go stale):
-      # (a) coverage rounds the TOTAL to the fail-under LITERAL's own decimal
-      # places before comparing, so an integer floor tolerates a whole-percent
-      # band of slack -- write two decimals. (b) That precision comes from
-      # Decimal(str(literal)), and float("90.70") is 90.7, so a literal ending
-      # in 0 silently drops it: a `90.70` floor compares at ONE decimal and
-      # passes a 90.65 total. Never write a trailing zero. (c) The exit code
-      # and the banner use DIFFERENT comparators -- the exit gate uses coverage's
-      # rounded compare, the banner compares the UNROUNDED total -- so at
-      # equality the banner can print "not reached" while pytest exits 0.
-      # The exit status is the fact.
+      # (a) coverage rounds the TOTAL before comparing, at a precision that is
+      # the max of any configured `precision` and the fail-under LITERAL's own
+      # decimal places; no precision is configured, so the literal decides (a
+      # `[tool.coverage] precision` would silently retighten the gate -- the
+      # floor test forbids one). An integer floor therefore tolerates a whole-
+      # percent band of slack: write two decimals. (b) The per-literal term is
+      # Decimal(str(literal)): float("90.70") is 90.7, so a literal ending in
+      # 0 silently drops that decimal -- a `90.70` floor compares at ONE decimal
+      # and passes a 90.65 total. Never write a trailing zero. (c) The exit code
+      # and the banner use DIFFERENT comparators: the exit gate uses coverage's
+      # rounded compare, the banner compares the UNROUNDED total, so at equality
+      # the banner can print "not reached" while pytest exits 0. The exit
+      # status is the fact. (d) Both percentages the step PRINTS are lossy --
+      # the TOTAL row's percentage is precision 0 and the banner's is 2 -- so
+      # derive the floor from the row's two counts instead.
       #
       # The floor is RE-MEASURED on the tree that carries it after every merge;
       # it is not a value that only ever moves up. #127 deleted three COVERED
       # statements, which lowered the total with zero coverage lost, and its
       # own review round then added pins that raised it again -- one PR, both
       # directions. So a floor drafted on another tree can fail a change that
-      # lost no coverage. To move it, up or down, run this step locally on the
-      # new tree and derive the floor from the TOTAL row's two COUNTS (statements
-      # and missed; covered = statements - missed): the row's own percentage prints at precision 0 (it reads
-      # "91" here) and the banner's "Total coverage:" is that quotient rounded
-      # to 2 decimals -- derive it from the counts, not from either printed
-      # percentage; the two printed percentages are also what a stale comment
-      # would carry, so check the counts.
+      # lost no coverage. To move it, up or down: run this step locally on the
+      # new tree and read the TOTAL row's two counts (statements and missed;
+      # covered = statements - missed), per mechanic (d) above.
+      #
       # This step INSTRUMENTS the same suite. The pytest step above stays the
       # single home for "the suite passes"; do not fold pass/fail assertions here.
       - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-fail-under=90.74 tests
