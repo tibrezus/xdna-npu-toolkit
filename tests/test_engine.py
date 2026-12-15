@@ -17,7 +17,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -102,9 +101,10 @@ def test_xdna_home_drives_weight_paths(monkeypatch, tmp_path):
     monkeypatch.setenv("XDNA_HOME", str(tmp_path))
     reloaded = importlib.reload(models)
     try:
-        # XDNA_HOME is a Path since the #96 pathlib pass (its only consumer,
-        # _weights, derives with `/`); weights_dir stays the str the specs ship.
-        assert reloaded.XDNA_HOME == Path(tmp_path)
+        # XDNA_HOME is the os.path.expanduser str it always was (review round
+        # of #96: the Path() rewrite RAISED at import time in arbitrary-uid
+        # containers; _weights joins strings, nothing derives with `/`).
+        assert reloaded.XDNA_HOME == str(tmp_path)
         assert reloaded.REGISTRY["minilm"].weights_dir == str(tmp_path / "weights" / "minilm")
     finally:
         monkeypatch.delenv("XDNA_HOME", raising=False)

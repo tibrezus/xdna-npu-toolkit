@@ -66,10 +66,12 @@ SEAM_IMPORTS: dict[str, frozenset[str]] = {
 # <repo>/serve, resolved relative to this file (engine/), not the caller's cwd,
 # so the seam works from any working directory.
 #
-# absolute(), not resolve(): pathlib must preserve os.path.abspath's semantics
-# exactly here (no symlink resolution), so the string inserted below stays
-# byte-identical to the pre-pathlib seam on every checkout layout -- a
-# symlinked checkout keeps inserting ITS path, not a canonicalized one.
+# absolute(), not resolve(): no symlink resolution and no normpath -- a
+# symlinked checkout keeps inserting ITS path, and sys.path entries are matched
+# as strings (both facts pinned in tests/test_packaging.py). Under exotic
+# layouts (PYTHONPATH=<path>/../<path>, where __file__ carries `..`) absolute()
+# preserves the `..` where abspath would normpath it away; resolve() would
+# additionally canonicalize symlinks, which no layout wants here.
 FROZEN_SERVE_DIR = str(Path(__file__).absolute().parents[1] / "serve")
 
 # Importing this module IS the declaration of the coupling. One mechanism on purpose:

@@ -19,16 +19,23 @@ it needs per-model-shape compiled kernels.
 from __future__ import annotations
 import os
 from dataclasses import dataclass
-from pathlib import Path
 
 # Single source of truth for where compiled GEMMs + weights live. Override with
 # the XDNA_HOME env var; defaults to ~/source/NPU. All NPU paths derive from it.
-XDNA_HOME = Path(os.environ.get("XDNA_HOME", "~/source/NPU")).expanduser()
+# PTH111 leaf: os.path.expanduser, NOT Path(...).expanduser() -- the pathlib form
+# RAISES at import time when the home dir is undeterminable (no $HOME and a uid
+# absent from passwd: arbitrary-uid containers, the fleet's normal deployment
+# shape), while os.path.expanduser keeps the literal `~/source/NPU` and every
+# derived path degrades exactly the way the frozen serve/ modules (os.path too)
+# have always degraded.
+XDNA_HOME = os.path.expanduser(os.environ.get("XDNA_HOME", "~/source/NPU"))
 
 
 def _weights(alias: str) -> str:
     """Local weights dir for a model alias under XDNA_HOME."""
-    return str(XDNA_HOME / "weights" / alias)
+    # PTH118 leaf: XDNA_HOME is a str by the leaf above; the string join keeps
+    # it one (the frozen serve/ modules derive the same tree this way).
+    return os.path.join(XDNA_HOME, "weights", alias)
 
 
 @dataclass(frozen=True)

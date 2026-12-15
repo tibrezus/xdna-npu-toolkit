@@ -194,9 +194,10 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
         env["XDNA_TORCH_COMPILE"] = "1"
     try:
         out = subprocess.run(cmd, env=env, capture_output=True, text=True,
-                             # absolute(), not resolve(): keeps abspath's no-symlink-resolution
-                             # semantics (same decision as the _frozen_seam sys.path entry).
-                             cwd=Path(__file__).absolute().parent.parent,
+                             # parents[1], neither resolve() nor absolute(): no
+                             # symlink resolution, no normpath -- same decision
+                             # as the _frozen_seam sys.path entry.
+                             cwd=Path(__file__).parents[1],
                              timeout=MODEL_RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
         # Same shape as the unavailable rows below: a hung backend must cost a

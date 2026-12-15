@@ -106,7 +106,7 @@ class EmbedConfig:
     By default we look under the standard ryzen-ai model layout
     (``<dir>/<model>/`` containing the compiled ONNX + ``cache/``). Override
     the directory with an explicit value (--models-dir) or the env var named
-    by MODELS_DIR_ENV (same expanduser semantics as engine's XDNA_HOME);
+    by MODELS_DIR_ENV (its value is `~`-expanded, as engine's XDNA_HOME is);
     resolution happens at construction, not import, so an override set after
     import still counts.
     """
@@ -338,9 +338,12 @@ def _embed_call_script() -> str:
 
 
 def _cpu_embed_script(model_onnx: str, tokenizer_dir: str | None) -> str:
-    # absolute(), not resolve(): abspath semantics kept exactly (no symlink
-    # resolution) -- the CPU golden script pins the rendered tokenizer dir.
-    td = tokenizer_dir or str(Path(model_onnx).absolute().parent)
+    # PTH100/PTH120 leaf: dirname(abspath(x)) has NO pathlib equivalent. abspath runs
+    # normpath BEFORE symlink handling (consumes `..`); absolute() preserves
+    # `..` and resolve() additionally resolves symlinks -- all three forms are
+    # pinned apart in tests/test_marker_protocol.py, and the CPU golden script
+    # pins this exact rendering.
+    td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))
     return _CPU_EMBED_TEMPLATE.format(td=td, model_onnx=model_onnx,
                                       emb_marker=MARKER_EMBEDDING,
                                       ms_marker=MARKER_ELAPSED_MS)

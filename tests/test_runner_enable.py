@@ -242,8 +242,10 @@ def test_cpu_python_falls_back_to_the_current_interpreter(monkeypatch):
     monkeypatch.setattr(runner, "find_python312", lambda: None)
     monkeypatch.setattr(runner.glob, "glob", lambda pat: [])
     monkeypatch.setattr(runner.shutil, "which", lambda p: None)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: False)
     monkeypatch.setattr(runner.sys, "executable", "/current")
+    # (no os.path.exists stub: the #96 pathlib pass moved the check to
+    # Path(py).exists() -- the REAL filesystem is the seam, and /current does
+    # not exist, so the loop skips it and the fallback answers)
     assert runner.cpu_python_with_transformers() == "/current"
 
 
@@ -253,8 +255,9 @@ def test_a_failing_probe_does_not_abort_the_search(monkeypatch):
     monkeypatch.setattr(runner, "find_python312", lambda: None)
     monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/broken"])
     monkeypatch.setattr(runner.shutil, "which", lambda p: p)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
     monkeypatch.setattr(runner.sys, "executable", "/current")
+    # (no os.path.exists stub: which() answers for /broken, so the existence
+    # arm never fires here -- the stub was inert after the pathlib pass)
 
     def fake_run(cmd, *a, **k):
         if cmd[0] == "/broken":
@@ -269,13 +272,47 @@ def test_a_failing_probe_does_not_abort_the_search(monkeypatch):
     assert runner.cpu_python_with_transformers() == "/current"
 
 
-def test_duplicate_candidates_are_probed_once(monkeypatch):
+def test_off_path_candidates_are_skipped_only_when_they_do_not_exist(monkeypatch, tmp_path):
+    """The existence arm of the candidate loop, pinned on the REAL seam
+    (#96 review: after the pathlib pass the two os.path.exists stubs were
+    inert, and mutating the arm to ``not True`` left all 440 tests green).
+    A candidate that is neither on PATH nor on disk must be SKIPPED without a
+    probe (no doomed subprocess spawn), while a REAL file that is merely off
+    PATH must still be probed and can still win. Two mutations, both caught:
+    ``not True`` (existence never skips) leaves the fallback return intact
+    but probes the ghost -- named below; dropping the arm skips the real
+    file -- the returned interpreter names it."""
+    ghost = tmp_path / "ghost" / "bin" / "python3.12"   # deliberately NOT created
+    real = tmp_path / "venv" / "bin" / "python3.12"
+    real.parent.mkdir(parents=True)
+    real.write_text("")
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: [str(ghost), str(real)])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: None)
+    monkeypatch.setattr(runner.sys, "executable", str(tmp_path / "current"))
+    probed: list[str] = []
+
+    def fake_run(cmd, *a, **k):
+        probed.append(cmd[0])
+        if cmd[0] == str(ghost):
+            raise FileNotFoundError(f"no such binary: {cmd[0]}")
+        r = subprocess.CompletedProcess(cmd, 0, "", "")
+        r.returncode = 0
+        return r
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    found = runner.cpu_python_with_transformers()
+    assert found == str(real), \
+        f"the real off-PATH candidate must still be probed and win, got {found!r}"
+    assert probed == [str(real)], \
+        f"off-PATH + nonexistent {ghost} must be skipped without a probe; probed: {probed}"
     """sys.executable is both an explicit last candidate and a possible venv
     member; probing twice doubles the startup cost of every CPU run."""
     monkeypatch.setattr(runner, "find_python312", lambda: "/same")
     monkeypatch.setattr(runner.glob, "glob", lambda pat: ["/same"])
     monkeypatch.setattr(runner.shutil, "which", lambda p: p)
-    monkeypatch.setattr(runner.os.path, "exists", lambda p: True)
+    # (no os.path.exists stub: which() answers for /same, so the existence
+    # arm never fires here -- the stub was inert after the pathlib pass)
     monkeypatch.setattr(runner.sys, "executable", "/same")
     probed = []
 

@@ -175,7 +175,11 @@ def find_python312() -> str | None:
             # Missing uv (OSError) or a hung probe (SubprocessError) means
             # "no usable uv": fall through to the default search dir (#101).
             base = ""
-        base = base or str(Path.home() / ".local/share/uv/python")
+        # PTH111 leaf: os.path.expanduser, NOT Path.home() -- the pathlib form
+        # RAISES when home is undeterminable (arbitrary-uid containers); this
+        # keeps the literal `~` and the glob below finds nothing, the same
+        # degrade as before the #96 pathlib pass.
+        base = base or os.path.expanduser("~/.local/share/uv/python")
         for p in sorted(str(p) for p in Path(base).glob("cpython-3.12*/bin/python3.12")):
             return p
     return None
