@@ -301,12 +301,15 @@ def test_declared_lint_respects_the_frozen_boundary():
 # longer runs is a stale excuse, and a CI check absent from both the
 # declaration and this set is a silent mirror gap.
 CI_ONLY_TEST_STEPS = {
-    # coverage ratchet (#104, raised to the new measurement by #119):
-    # instruments the SAME suite; --cov-fail-under needs pytest-cov, a CI-side
-    # dependency, and the floor only ever moves up. Not a second pass/fail
-    # gate, so it is not duplicated locally.
+    # coverage ratchet (#104, raised to each tree's measurement by #119 and
+    # #124): instruments the SAME suite; --cov-fail-under needs pytest-cov, a
+    # CI-side dependency, and the floor is RE-MEASURED on the tree that
+    # carries it after every merge -- the measured total moves both ways
+    # (deleting covered statements lowers it), so this pin tracks the step,
+    # not a direction. Not a second pass/fail gate, so it is not duplicated
+    # locally.
     "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
-    "--cov-fail-under=90.06 tests",
+    "--cov-fail-under=90.74 tests",
     # entry-point smokes need the console scripts installed; locally the same
     # surface is exercised by tests/test_cli.py (xdna-npu) and
     # tests/test_engine_cli.py (xdna-embed).
@@ -406,6 +409,100 @@ RATIONALE_FACTS = (
     "#106",      # dynamic version facts (CI's pip install . provides them)
     "#97",       # py.typed packaging facts (same)
 )
+
+def test_the_floor_has_one_value_and_one_measurement_across_every_home():
+    """The floor is ONE fact with FOUR homes: ci.yml's step (the check CI
+    runs), the CI_ONLY_TEST_STEPS pin (enforced above by ordered equality),
+    ci.yml's `TOTAL is now N % (covered of total stmts)` line, and AGENTS.md's
+    rationale. The two prose homes are not enforced by CI, so they are CHECKED
+    here rather than deleted: an unenforced restatement is declaration drift --
+    a PR that bumps the step and forgets the prose leaves a comment that
+    misdescribes the gate it documents, the failure this repo keeps catching
+    in its guards. ci.yml's own comment tells the next person to DERIVE the
+    floor from the counts, so the counts on that line are checked against the
+    literal too. Deliberately NOT scanned: the block's rule EXAMPLES (a
+    `90.70` floor, a `90.65` total, `90.6499`) and its HISTORY numbers (65 %,
+    109 of 229, 234 of 1706) -- those are rules and history, not the live
+    value, and a gate that cries wolf on correct text gets ignored."""
+    step_pat = re.compile(r"--cov-fail-under=([0-9]{2}\.[0-9]{1,2})\b")
+    meas_pat = re.compile(
+        r"TOTAL is now ([0-9]{2}\.[0-9]{1,2})\s*% \((\d+) of (\d+) stmts\)"
+    )
+    cfg_pat = re.compile(r"^\s*fail_under\s*=\s*([0-9]{2}\.[0-9]{1,2})\b")
+
+    ci_step = next(
+        s for s in ci_run_values(ci_job_lines(ci_workflow(), "test"))
+        if "--cov-fail-under=" in s
+    )
+    m = re.search(r"--cov-fail-under=([0-9.]+)\b", ci_step)
+    assert m, f"no parsable --cov-fail-under value in ci.yml's step: {ci_step}"
+    live = m.group(1)
+    decimals = len(live.split(".")[1]) if "." in live else 0
+    assert not live.endswith("0"), (
+        f"ci.yml's floor `{live}` ends in a trailing zero: coverage derives the "
+        f"comparison precision from the literal's own decimal places, so float "
+        f"(\"90.70\") is 90.7 and the gate silently drops to ONE decimal (a 90.65 "
+        f"total passes it). Write the highest value whose last digit is not 0."
+    )
+
+    homes, measurements, cfgs = [], [], []
+    scanned = sorted((REPO / ".github/workflows").rglob("*")) + [
+        REPO / "AGENTS.md", REPO / "pyproject.toml"
+    ]
+    for f in scanned:
+        if f.suffix not in (".yml", ".yaml", ".md", ".toml"):
+            continue
+        for n, line in enumerate(f.read_text().splitlines(), 1):
+            for mm in step_pat.finditer(line):
+                homes.append((str(f.relative_to(REPO)), n, mm.group(1)))
+            for mm in meas_pat.finditer(line):
+                measurements.append((str(f.relative_to(REPO)), n,
+                                     mm.group(1), int(mm.group(2)),
+                                     int(mm.group(3))))
+            for mm in cfg_pat.finditer(line):
+                cfgs.append((str(f.relative_to(REPO)), n, mm.group(1)))
+
+    wrong = [h for h in homes if h[2] != live]
+    assert not wrong, (
+        f"stale coverage-floor prose: {wrong} disagree with ci.yml's step "
+        f"value {live}; update the sentence or delete the number"
+    )
+    # Presence is pinned PER FILE, not by a match count: an extra mention inside
+    # ci.yml must never stand in for AGENTS.md's home (the first version of
+    # this test counted matches and passed on exactly that swap).
+    for required in ("AGENTS.md", ".github/workflows/ci.yml"):
+        assert any(h[0] == required for h in homes), (
+            f"no `--cov-fail-under=<value>` home found in {required}: either "
+            "its shape drifted out of the pattern or the prose home disappeared "
+            "and this guard went vacuous -- mutation-probe it if you removed one"
+        )
+    assert len(measurements) == 1, (
+        f"expected exactly one 'TOTAL is now N % (A of B stmts)' line, found "
+        f"{measurements}: either the measurement home is gone (the guard is "
+        "now vacuous) or two places claim the live number (two homes for one "
+        "fact)"
+    )
+    (path, lineno, meas_value, covered, stmts) = measurements[0]
+    assert meas_value == live, (
+        f"measurement line {path}:{lineno} says {meas_value} but ci.yml runs "
+        f"{live}"
+    )
+    assert stmts > covered > 0, (
+        f"implausible counts ({covered} of {stmts}) at {path}:{lineno}"
+    )
+    derived = round(covered / stmts * 100, decimals)
+    assert derived == float(live), (
+        f"{path}:{lineno} counts ({covered} of {stmts}) derive to {derived}, "
+        f"not the floor ci.yml runs ({live}); ci.yml's comment sends the next "
+        "person to compute the floor FROM these counts, so a stale count pair "
+        "leads them to the wrong number"
+    )
+    assert not cfgs, (
+        f"a SECOND enforcement home appeared: {cfgs}. pytest-cov adopts "
+        "`[tool.coverage.report] fail_under` whenever the CLI flag is absent, "
+        "so a pyproject floor competes invisibly with ci.yml's step; keep the "
+        "check in ci.yml."
+    )
 
 
 def test_project_rationale_lives_outside_the_managed_block():
