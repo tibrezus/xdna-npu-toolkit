@@ -62,7 +62,7 @@ jobs:
       # `engine/cli.py` (the shipped `xdna-embed` layer, at 52 % on this tree --
       # 109 of 229 statements unexecuted, measured with the same command before
       # this change; it read 48 % on the older tree #119 was filed against).
-      # TOTAL is now 90.06 % (1686 of 1872 stmts), re-measured with this exact
+      # TOTAL is now 90.71 % (1708 of 1883 stmts), re-measured with this exact
       # command ON the rebased tree that carries it: the denominator moves with
       # every PR that adds production code, so a floor drafted on an older tree
       # is already stale when it lands (that is how 79 drifted 2.4 pt).
@@ -74,11 +74,13 @@ jobs:
       # nothing; 79 later sat 2.4 pt under the measurement for the same reason
       # (#119). Two decimals, not an integer: coverage rounds the total to the
       # fail-under's decimal places before comparing, so an integer floor
-      # tolerates a rounding band of slack (90.06 would read as "90") while
-      # 90.06 fails on a single missed statement. `--cov-fail-under` only ever
-      # moves UP; to raise it, run the step locally and read the reported
-      # TOTAL.
+      # tolerates a rounding band of slack (an integer 91 passes: the 90.71 %
+      # total rounds to 91) while 90.71 fails on a single missed statement
+      # (1707/1883 is 90.6522 %, rounding to 90.65). Measured on this tree:
+      # 91 passes, 90.72 fails, 90.71 passes at equality (#124).
+      # `--cov-fail-under` only ever moves UP; to raise it, run the step
+      # locally and read the reported TOTAL.
       #
       # This step INSTRUMENTS the same suite. The pytest step above stays the
       # single home for "the suite passes"; do not fold pass/fail assertions here.
-      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-fail-under=90.06 tests
+      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-fail-under=90.71 tests
