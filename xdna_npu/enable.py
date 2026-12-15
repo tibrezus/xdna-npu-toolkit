@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from .errors import DeviceOperationError, StackNotReadyError, XdnaToolkitError
 from .timeouts import PROBE_TIMEOUT
@@ -80,18 +81,16 @@ def _ensure_root(action: str) -> None:
 
 def install_memlock_limits() -> tuple[str, str]:
     _ensure_root("installing memlock limits drop-in")
-    os.makedirs(LIMITS_DIR, exist_ok=True)
-    with open(LIMITS_DROPIN, "w") as f:
-        f.write(LIMITS_CONTENT)
-    os.chmod(LIMITS_DROPIN, 0o644)
+    Path(LIMITS_DIR).mkdir(parents=True, exist_ok=True)
+    dropin = Path(LIMITS_DROPIN)
+    dropin.write_text(LIMITS_CONTENT)
+    dropin.chmod(0o644)
     # Make sure `sudo` itself honours limits.d on this Arch setup.
     pam_sudo = PAM_SUDO
     note = ""
     try:
-        with open(pam_sudo) as f:
-            content = f.read()
-        if "pam_limits.so" not in content:
-            with open(pam_sudo, "a") as f:
+        if "pam_limits.so" not in Path(pam_sudo).read_text():
+            with Path(pam_sudo).open("a") as f:
                 f.write("session    required   pam_limits.so\n")
             note = f"(also added pam_limits.so to {pam_sudo})"
     except OSError:

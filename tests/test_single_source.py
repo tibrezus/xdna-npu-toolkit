@@ -170,7 +170,7 @@ def test_xrt_plugin_path_has_exactly_one_home():
     # The prefix scan alone is NOT enough (measured): restating just the BASENAME
     # -- validate.py's FAIL text "libxrt_driver_xdna.so.2 missing" -- carries no
     # "/usr/lib/" and passed it. The soname itself must appear as a literal NOWHERE
-    # in production code: derive it with os.path.basename(XRT_PLUGIN).
+    # in production code: derive it (Path(XRT_PLUGIN).name).
     basename = XRT_PLUGIN_PATH.rsplit("/", 1)[-1]
     assert modules_with_literal_prefix(basename) == [], (
         f"the plugin soname {basename!r} must not be spelled as a literal anywhere; "

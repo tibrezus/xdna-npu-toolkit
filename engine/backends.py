@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -55,7 +56,7 @@ from xdna_npu.errors import StackNotReadyError
 # below the torch import — do not hoist it.
 _PY = f"{sys.version_info.major}.{sys.version_info.minor}"
 for _sp in (os.environ.get("XDNA_SYSTEM_SITE"), f"/usr/lib/python{_PY}/site-packages"):
-    if _sp and os.path.isdir(_sp) and _sp not in sys.path:
+    if _sp and Path(_sp).is_dir() and _sp not in sys.path:
         sys.path.append(_sp)
 
 # Process-wide singleton NPU bf16 GEMM backend shared across all bert384 models
@@ -425,7 +426,7 @@ class _Bert384Adapter:
         """spec.weights_dir -> env XDNA_WEIGHTS_<ALIAS> -> HF cache download."""
         env_key = "XDNA_WEIGHTS_" + spec.alias.upper().replace("-", "_")
         for cand in (spec.weights_dir, os.environ.get(env_key)):
-            if cand and os.path.exists(os.path.join(cand, "model.safetensors")):
+            if cand and (Path(cand) / "model.safetensors").exists():
                 return cand
         # fall back to HF cache (download if needed)
         from huggingface_hub import snapshot_download

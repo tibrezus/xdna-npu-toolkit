@@ -11,6 +11,7 @@ import os
 import glob
 import shutil
 import subprocess
+from pathlib import Path
 from dataclasses import dataclass
 from enum import Enum
 
@@ -79,7 +80,7 @@ NPU_STACK_SH = "containers/npu-stack/run.sh"
 
 
 def _xrt_plugin_present() -> bool:
-    return os.path.exists(XRT_PLUGIN)
+    return Path(XRT_PLUGIN).exists()
 
 
 def _xrt_plugin_loadable(xrt_smi: str | None = None,
@@ -168,7 +169,7 @@ def _xrt_core_version(blob: str) -> str:
 def _xrt_plugin_version() -> str:
     """amdxdna plugin version from its versioned soname (…so.2.21.75)."""
     try:
-        for path in glob.glob(XRT_PLUGIN + ".*"):
+        for path in glob.glob(XRT_PLUGIN + ".*"):  # noqa: PTH207  -- pattern is runtime-concatenated from an env-overridable prefix; glob.glob takes that split for free, Path.glob needs a parent/rest rewrite
             # …/libxrt_driver_xdna.so.2.21.75 -> version is what follows ".so."
             tail = path.rsplit(".so.", 1)[-1]
             if tail[:1].isdigit():
@@ -196,7 +197,7 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
                             "This host does not expose an AMD XDNA NPU."))
 
     # 2. device node + permissions
-    if dev.device_node and os.path.exists(dev.device_node):
+    if dev.device_node and Path(dev.device_node).exists():
         if os.access(dev.device_node, os.R_OK | os.W_OK):
             checks.append(Check("device node accessible", Status.PASS,
                                 f"{dev.device_node} (current user has r/w)"))
@@ -259,7 +260,7 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
                             # Derived, not restated (#94): this was a second home
                             # for the plugin soname, so it kept saying ".so.2" even
                             # after an ABI bump changed the constant above.
-                            f"{os.path.basename(XRT_PLUGIN)} missing",
+                            f"{Path(XRT_PLUGIN).name} missing",
                             "Arch: `sudo pacman -S xrt-plugin-amdxdna`."))
 
     # 6. memlock limit -- the single most common NPU runtime blocker.

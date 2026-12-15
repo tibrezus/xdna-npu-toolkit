@@ -321,6 +321,56 @@ def test_generated_scripts_are_byte_identical():
     assert embed._EP_PROBE_FRAGMENT == FRAG_GOLDEN
 
 
+def test_cpu_script_bare_model_name_gets_the_cwd_as_tokenizer_dir(monkeypatch, tmp_path):
+    """PTH120/PTH100 trap pin (#96 pathlib pass): for a bare, cwd-relative model
+    path, dirname(abspath(name)) is the CWD, and the generated script must
+    embed THAT absolute string -- a naive ``Path(name).parent`` would render
+    ``'.'`` (relative, breaks if the child ever runs elsewhere), and a
+    ``resolve()`` rewrite would swap in a symlink-resolved root (runner's
+    ``os.path.abspath`` normalises lexically and never resolves symlinks, so
+    CPU_GOLDEN stays stable even where /tmp is a symlink). The
+    explicit-tokenizer-dir arm must keep passing through untouched."""
+    monkeypatch.chdir(tmp_path)
+    script = runner._cpu_embed_script("bare.onnx", None)
+    tok_line = next(ln for ln in script.splitlines()
+                    if "from_pretrained" in ln)
+    assert tok_line == f"tok = AutoTokenizer.from_pretrained('{tmp_path}')", tok_line
+    assert "AutoTokenizer.from_pretrained('/tok')" in \
+        runner._cpu_embed_script("/m.onnx", "/tok")
+
+
+def test_cpu_script_tokenizer_dir_keeps_symlink_and_normpath_semantics(tmp_path):
+    """Pin for dirname(abspath(model)) in _cpu_embed_script (#96 review round
+    1: the pathlib pass had swapped in Path.absolute(), which does NOT match
+    abspath -- abspath normalises lexically, consuming ``..`` and never
+    resolving symlinks). Both pathlib alternatives render differently and are
+    pinned apart through one symlinked layout:
+    - ``<link>/../model.onnx`` (link -> real/deep) renders ``<m3>``: abspath
+      consumes ``..`` lexically. ``resolve()`` resolves the symlink FIRST
+      (``..`` then climbs out of real/ -> ``<m3>/real``) and ``absolute()``
+      keeps ``..`` verbatim (``<m3>/link/..``) -- three distinct strings, so
+      each mutation fails the first assert with the wrong dir named.
+    - ``<link>/model.onnx`` renders ``<link>``, never the target -- the
+      resolve() arm, bitten separately from the ``..`` arm above.
+    (chdir into a symlink could never bite: os.getcwd/Path.absolute()
+    canonicalize -- the hazard is built into the input instead.)"""
+    def tok_line(script: str) -> str:
+        return next(ln for ln in script.splitlines() if "from_pretrained" in ln)
+
+    m3 = tmp_path / "m3"
+    deep = m3 / "real" / "deep"
+    deep.mkdir(parents=True)
+    link = m3 / "link"
+    link.symlink_to(deep, target_is_directory=True)
+
+    script = runner._cpu_embed_script(str(link / ".." / "model.onnx"), None)
+    assert tok_line(script) == f"tok = AutoTokenizer.from_pretrained('{m3}')", \
+        tok_line(script)
+    script = runner._cpu_embed_script(str(link / "model.onnx"), None)
+    assert tok_line(script) == f"tok = AutoTokenizer.from_pretrained('{link}')", \
+        tok_line(script)
+
+
 CPU_GOLDEN = (
     "\n"
     "import sys, time, json, numpy as np\n"

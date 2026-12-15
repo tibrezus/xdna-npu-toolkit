@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import os
+from pathlib import Path
 from dataclasses import dataclass, field
 
 from .ioctl import (
@@ -73,8 +74,7 @@ class NpuDevice:
 
 def _read_sys(p: str) -> str | None:
     try:
-        with open(p) as f:
-            return f.read().strip()
+        return Path(p).read_text().strip()
     except OSError:
         return None
 
@@ -83,7 +83,7 @@ def _scan_amd_accel() -> list[tuple[str, dict]]:
     """All AMD processing-accelerators (class 0x118000) on the PCI bus."""
     base = _PCI_BASE
     out = []
-    for addr in sorted(os.listdir(base)):
+    for addr in sorted(p.name for p in Path(base).iterdir()):
         cls = _read_sys(f"{base}/{addr}/class")
         if cls is None or int(cls, 16) != ACCEL_PCI_CLASS:
             continue
@@ -91,9 +91,9 @@ def _scan_amd_accel() -> list[tuple[str, dict]]:
         if ven is None or int(ven, 16) != AMD_VENDOR_ID:
             continue
         drv = None
-        drv_link = f"{base}/{addr}/driver"
-        if os.path.islink(drv_link):
-            drv = os.path.basename(os.readlink(drv_link))
+        drv_link = Path(f"{base}/{addr}/driver")
+        if drv_link.is_symlink():
+            drv = drv_link.readlink().name
         out.append((addr, {
             "vendor_id": int(ven, 16),
             "device_id": int(_read_sys(f"{base}/{addr}/device") or "0", 16),
@@ -130,16 +130,16 @@ def _find_device_node_for(sysfs: str) -> str | None:
     # where it returned None and detection fell back to a generic node lookup
     # (correct node by luck of there being one, wrong node with two accelerators).
     sysfs_real = os.path.realpath(sysfs)
-    for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):
+    for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):  # noqa: PTH207  -- sysfs matcher stays on the patchable glob seam; Path.glob widens `*` to dotfiles and needs a parent/rest pattern split
         # Segment-boundary containment: a bare substring match would let an
         # address that merely PREFIXES another (0000:c8:00.1 vs 0000:c8:00.1x)
         # claim the wrong block's node. Both sysfs trees are directories, so
         # equality or a separator-terminated prefix is the exact relation.
         real = os.path.realpath(link)
         if real == sysfs_real or real.startswith(sysfs_real + os.sep):
-            minor = os.path.basename(link)
+            minor = Path(link).name
             devpath = f"{DEV_ACCEL_BASE}/{minor}"
-            if os.path.exists(devpath):
+            if Path(devpath).exists():
                 return devpath
     return None
 
@@ -148,15 +148,12 @@ def _firmware_files(device_id: int | None) -> list[str]:
     if device_id is None:
         return []
     devid = f"{device_id:04x}"
-    d = f"{_FIRMWARE_BASE}/{devid}_00"
-    if not os.path.isdir(d):
+    d = Path(f"{_FIRMWARE_BASE}/{devid}_00")
+    if not d.is_dir():
         return []
-    files = []
-    for name in sorted(os.listdir(d)):
-        p = os.path.join(d, name)
-        if os.path.isfile(p) or os.path.islink(p):
-            files.append(p)
-    return files
+    # sorted(iterdir()) sorts by full-path string: one shared parent, so the
+    # order is exactly the old sorted(listdir)-then-join order.
+    return [str(p) for p in sorted(d.iterdir()) if p.is_file() or p.is_symlink()]
 
 
 def detect() -> NpuDevice:

@@ -106,7 +106,7 @@ class EmbedConfig:
     By default we look under the standard ryzen-ai model layout
     (``<dir>/<model>/`` containing the compiled ONNX + ``cache/``). Override
     the directory with an explicit value (--models-dir) or the env var named
-    by MODELS_DIR_ENV (same expanduser semantics as engine's XDNA_HOME);
+    by MODELS_DIR_ENV (its value is `~`-expanded, as engine's XDNA_HOME is);
     resolution happens at construction, not import, so an override set after
     import still counts.
     """
@@ -170,7 +170,7 @@ class EmbedResult:
 
 
 def _custom_op_lib(site: str) -> str:
-    return os.path.join(site, "voe", "lib", "libcustom_op_library.so")
+    return str(Path(site) / "voe" / "lib" / "libcustom_op_library.so")
 
 
 def _vaip_config(path: Path, device: str) -> str:
@@ -205,14 +205,14 @@ def cpu_python_with_transformers() -> str:
     if py312:
         candidates.append(py312)
     # 2. likely venvs that embed-setup or the user created (have transformers)
-    candidates += sorted(glob.glob(os.path.expanduser(
+    candidates += sorted(glob.glob(os.path.expanduser(  # noqa: PTH111,PTH207  -- expanduser (PTH111: Path.home() raises in arbitrary-uid containers, pinned in tests/test_embed.py) inside the monkeypatched candidate seam (PTH207: tests patch runner.glob.glob; Path.glob widens `*` to dotfiles)
         "~/.local/share/uv/venvs/*/bin/python*")))
-    candidates += sorted(glob.glob("/tmp/*/env312/bin/python"))
-    candidates += sorted(glob.glob(os.path.expanduser("~/.venv*/bin/python*")))
+    candidates += sorted(glob.glob("/tmp/*/env312/bin/python"))  # noqa: PTH207  -- the monkeypatched candidate seam (tests patch runner.glob.glob); Path.glob widens `*` to dotfiles
+    candidates += sorted(glob.glob(os.path.expanduser("~/.venv*/bin/python*")))  # noqa: PTH111,PTH207  -- same two reasons as the line above
     candidates.append(sys.executable)
     seen = set()
     for py in candidates:
-        if py in seen or not shutil.which(py) and not os.path.exists(py):
+        if py in seen or not shutil.which(py) and not Path(py).exists():
             continue
         seen.add(py)
         try:
@@ -300,7 +300,7 @@ def run_on_cpu(text: str, model_onnx: str, *, tokenizer_dir: str | None = None,
     your system interpreter lacks it.
     """
     python = python or cpu_python_with_transformers()
-    if not os.path.exists(model_onnx):
+    if not Path(model_onnx).exists():
         return EmbedResult(text=text, device="CPU",
                            error=f"ONNX model not found: {model_onnx}")
     script = _cpu_embed_script(model_onnx, tokenizer_dir)
@@ -338,7 +338,7 @@ def _embed_call_script() -> str:
 
 
 def _cpu_embed_script(model_onnx: str, tokenizer_dir: str | None) -> str:
-    td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))
+    td = tokenizer_dir or os.path.dirname(os.path.abspath(model_onnx))  # noqa: PTH100,PTH120  -- dirname(abspath(x)): abspath normalises lexically (consumes `..`) and never resolves symlinks; absolute() keeps `..`, resolve() also resolves them, and no pathlib form yields this string (all three pinned apart in tests/test_marker_protocol.py)
     return _CPU_EMBED_TEMPLATE.format(td=td, model_onnx=model_onnx,
                                       emb_marker=MARKER_EMBEDDING,
                                       ms_marker=MARKER_ELAPSED_MS)
@@ -502,8 +502,8 @@ def status() -> dict:
     """Report NPU-run readiness without actually running (for `embed status`)."""
     py = find_python312()
     site = site_packages_of(py) if py else None
-    has_dd = bool(site and os.path.isdir(os.path.join(site, "ryzenai_dynamic_dispatch")))
-    has_cop = bool(site and os.path.exists(_custom_op_lib(site)))
+    has_dd = bool(site and (Path(site) / "ryzenai_dynamic_dispatch").is_dir())
+    has_cop = bool(site and Path(_custom_op_lib(site)).exists())
     return {
         "python3.12": py,
         "vitisai_stack_installed": has_dd and has_cop,

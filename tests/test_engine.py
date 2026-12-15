@@ -101,10 +101,35 @@ def test_xdna_home_drives_weight_paths(monkeypatch, tmp_path):
     monkeypatch.setenv("XDNA_HOME", str(tmp_path))
     reloaded = importlib.reload(models)
     try:
+        # XDNA_HOME is the os.path.expanduser str it always was (review round
+        # of #96: the Path() rewrite RAISED at import time in arbitrary-uid
+        # containers; _weights joins strings, nothing derives with `/`).
         assert reloaded.XDNA_HOME == str(tmp_path)
         assert reloaded.REGISTRY["minilm"].weights_dir == str(tmp_path / "weights" / "minilm")
     finally:
         monkeypatch.delenv("XDNA_HOME", raising=False)
+        importlib.reload(models)
+
+
+def test_xdna_home_stays_the_literal_default_when_home_is_undeterminable(monkeypatch):
+    """Hazard pin for the os.path.expanduser leaf (#96 review round 2: the F1
+    revert had no behavioural guard -- re-breaking it left 443 tests green).
+    ruff's own autofix offers exactly this re-break (measured: `--select PTH
+    --fix --diff --preview --unsafe-fixes` rewrites this line to
+    `pathlib.Path(...).expanduser()`), and the pathlib form RAISES
+    RuntimeError('Could not determine home directory.') at import when $HOME
+    is unset and the uid is absent from passwd -- arbitrary-uid containers,
+    the fleet's normal deployment shape. Reload re-runs the env read at
+    import; the observable property: the LITERAL default survives and
+    nothing raises, so every derived path degrades the way the frozen
+    serve/ modules (os.path too) have always degraded."""
+    monkeypatch.delenv("XDNA_HOME", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
+    reloaded = importlib.reload(models)
+    try:
+        assert reloaded.XDNA_HOME == "~/source/NPU", reloaded.XDNA_HOME
+    finally:
         importlib.reload(models)
 
 

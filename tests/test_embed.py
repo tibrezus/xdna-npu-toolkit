@@ -103,17 +103,19 @@ def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path
     SubprocessError) had ZERO coverage -- `base = ""` -> `raise` left the
     whole suite green, and term-missing showed those lines never executed.
     With uv resolved and its probe failing, the code must fall back to the
-    default uv search dir rather than raise or give up. Stubbing expanduser
-    keeps the assertion hermetic: the fallback path is what is pinned, not
+    default uv search dir rather than raise or give up. Redirecting HOME keeps
+    the assertion hermetic (os.path.expanduser -- the leaf the review round of
+    #96 kept instead of Path.home(), which RAISES where expanduser keeps the
+    literal `~` -- honours it): the fallback path is what is pinned, not
     whatever happens to sit in the developer's home directory."""
     default = tmp_path / "home" / ".local" / "share" / "uv" / "python"
     managed = default / "cpython-3.12.7" / "bin" / "python3.12"
     managed.parent.mkdir(parents=True, exist_ok=True)
     managed.write_text("")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(embed.sys, "version_info", _not_312())
     monkeypatch.setattr(embed.shutil, "which",
                         lambda n: None if n == "python3.12" else "/usr/bin/uv")
-    monkeypatch.setattr(embed.os.path, "expanduser", lambda p: str(default))
     for exc in (FileNotFoundError("uv"),
                 subprocess.TimeoutExpired(cmd=["/usr/bin/uv", "python", "dir"],
                                           timeout=PROBE_TIMEOUT)):
@@ -121,6 +123,49 @@ def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path
             raise _exc
         monkeypatch.setattr(embed.subprocess, "run", run)
         assert embed.find_python312() == str(managed), exc
+
+
+def test_uv_arm_pins_the_rendered_dir_when_uv_python_dir_is_relative(monkeypatch, tmp_path):
+    """`uv python dir` can print a RELATIVE dir (UV_PYTHON_INSTALL_DIR=. makes
+    it print `.`; #96 review F9). After the pathlib pass the globbed candidate
+    renders relative to the CWD WITHOUT the old `./` prefix (pathlib drops it;
+    os.path.join kept it) -- safe either way because the old form's consumer
+    resolved it against the same CWD, but the exact rendered string is what
+    later feeds subprocess argv, so pin it verbatim."""
+    managed = tmp_path / "cpython-3.12.1" / "bin" / "python3.12"
+    managed.parent.mkdir(parents=True)
+    managed.write_text("")                          # only its path is globbed
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+
+    def run(cmd, *a, **k):
+        return subprocess.CompletedProcess(cmd, 0, stdout=".", stderr="")
+
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    assert embed.find_python312() == "cpython-3.12.1/bin/python3.12"
+
+
+def test_uv_default_dir_survives_an_undeterminable_home(monkeypatch):
+    """The embed analogue of the XDNA_HOME hazard pin (#96 review round 2):
+    ruff's autofix offers Path.home() for the os.path.expanduser leaf below,
+    and Path.home() RAISES RuntimeError in arbitrary-uid containers (no
+    $HOME, uid absent from passwd) while every test stays green. Observable
+    property: uv is present, its own dir probe fails (the documented
+    degrade), and the fallback still reads the literal-~ search dir -- the
+    glob matches nothing and the lookup answers None. No exception."""
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: None if n == "python3.12" else "/usr/bin/uv")
+
+    def run(cmd, *a, **k):
+        raise FileNotFoundError("uv dir probe vanished")
+
+    monkeypatch.setattr(embed.subprocess, "run", run)
+    assert embed.find_python312() is None
 
 
 def test_uv_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
@@ -198,6 +243,34 @@ def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tm
     found = embed.find_python312()                  # REAL subprocesses
     assert found == str(managed)                    # the real uv's interpreter
     assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
+
+
+def test_find_python312_uv_arm_returns_the_lowest_sorted_managed_python(monkeypatch, tmp_path):
+    """PTH207/PTH118 conversion pin (#96 pathlib pass): the uv-managed lookup
+    used sorted(glob.glob(...)) over STRINGS; Path.glob yields Paths in raw
+    readdir order, so this pins the observable end state -- the LOWEST-sorted
+    managed interpreter wins, returned as a str (the value feeds subprocess
+    argv, and the sort must stay a string sort). THREE candidates, created in
+    the order 3.12.9, 3.12.7, 3.12.8 (#96 review: two made the test cry wolf
+    -- tmpfs readdir is newest-first, so the unsorted first hit was already
+    the wanted 3.12.7 and dropping sorted() stayed green). No monotone
+    readdir order returns 3.12.7 first: creation order starts at 3.12.9,
+    newest-first starts at 3.12.8 -- dropping sorted() now fails with the
+    wrong interpreter named."""
+    real_uv = _executable(tmp_path / "real-bin" / "uv",
+                          f'echo "{tmp_path / "uvroot"}"\n')
+    managed9 = tmp_path / "uvroot" / "cpython-3.12.9" / "bin" / "python3.12"
+    managed7 = tmp_path / "uvroot" / "cpython-3.12.7" / "bin" / "python3.12"
+    managed8 = tmp_path / "uvroot" / "cpython-3.12.8" / "bin" / "python3.12"
+    for managed in (managed9, managed7, managed8):
+        managed.parent.mkdir(parents=True)
+        managed.write_text("")                      # only its path is globbed
+    monkeypatch.setattr(embed.shutil, "which",
+                        lambda n: str(real_uv) if n == "uv" else None)
+    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    found = embed.find_python312()                  # REAL subprocesses
+    assert found == str(managed7), found            # 3.12.7 sorts before 3.12.8/9
+    assert isinstance(found, str), type(found)
 
 
 def test_ep_env_shape():

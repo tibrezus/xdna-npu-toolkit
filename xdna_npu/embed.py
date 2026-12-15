@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from .timeouts import PROBE_TIMEOUT
 
@@ -162,7 +163,6 @@ def find_python312() -> str | None:
             # worth seeing (#101).
             pass
     # uv-managed
-    import glob
     uv = shutil.which("uv")
     if uv:
         try:
@@ -175,8 +175,8 @@ def find_python312() -> str | None:
             # Missing uv (OSError) or a hung probe (SubprocessError) means
             # "no usable uv": fall through to the default search dir (#101).
             base = ""
-        base = base or os.path.expanduser("~/.local/share/uv/python")
-        for p in sorted(glob.glob(os.path.join(base, "cpython-3.12*/bin/python3.12"))):
+        base = base or os.path.expanduser("~/.local/share/uv/python")  # noqa: PTH111  -- Path.home() raises in arbitrary-uid containers (no $HOME, uid absent from passwd); os.path keeps the literal `~` and the glob below finds nothing, the pre-#96 degrade (pinned in tests/test_embed.py)
+        for p in sorted(str(p) for p in Path(base).glob("cpython-3.12*/bin/python3.12")):
             return p
     return None
 
@@ -193,9 +193,9 @@ def site_packages_of(python: str) -> str | None:
 def lib_dirs(site: str) -> list[str]:
     """The directories that must be on LD_LIBRARY_PATH for the EP to load."""
     return [
-        os.path.join(site, "voe", "lib"),
-        os.path.join(site, "onnxruntime", "capi"),
-        os.path.join(site, "ryzenai_dynamic_dispatch", "lib"),
+        str(Path(site) / "voe" / "lib"),
+        str(Path(site) / "onnxruntime" / "capi"),
+        str(Path(site) / "ryzenai_dynamic_dispatch" / "lib"),
     ]
 
 
@@ -204,7 +204,7 @@ def ep_env(python: str) -> dict[str, str]:
     site = site_packages_of(python) or ""
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = ":".join(lib_dirs(site) + [env.get("LD_LIBRARY_PATH", "")])
-    env["DD_ROOT"] = os.path.join(site, "ryzenai_dynamic_dispatch")
+    env["DD_ROOT"] = str(Path(site) / "ryzenai_dynamic_dispatch")
     return env
 
 
@@ -223,7 +223,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
         return EpProbe(False, False, [], False, msgs, False)
 
     site = site_packages_of(python)
-    not_installed = not site or not os.path.isdir(os.path.join(site, "voe"))
+    not_installed = not site or not (Path(site) / "voe").is_dir()
 
     if not_installed:
         if not site:
@@ -248,8 +248,8 @@ def probe_ep(python: str | None = None) -> EpProbe:
         "m=helper.make_model(g,opset_imports=[helper.make_opsetid('',13)]); m.ir_version=9\n"
         "onnx.save(m,'MODEL')\n"
     )
-    script = (setup + probe).replace("'MODEL'", repr(os.path.join(tmp, "tiny.onnx"))) \
-                            .replace("'CACHE'", repr(os.path.join(tmp, "ep-cache")))
+    script = (setup + probe).replace("'MODEL'", repr(str(Path(tmp) / "tiny.onnx"))) \
+                            .replace("'CACHE'", repr(str(Path(tmp) / "ep-cache")))
     try:
         try:
             proc = subprocess.run([python, "-c", script],
