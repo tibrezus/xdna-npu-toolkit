@@ -252,6 +252,32 @@ def test_cpu_python_falls_back_to_the_current_interpreter(monkeypatch):
     assert runner.cpu_python_with_transformers() == "/current"
 
 
+def test_cpu_python_survives_an_undeterminable_home(monkeypatch):
+    """Hazard pin for the two os.path.expanduser leaves in the candidate
+    build (#130): ruff's autofix offers Path(...).expanduser() for exactly
+    these lines, and the pathlib form RAISES RuntimeError('Could not
+    determine home directory.') when $HOME is unset and the uid is absent
+    from passwd -- arbitrary-uid containers, the fleet's normal deployment
+    shape. Until this pin existed the same re-break left all 447 tests green
+    (measured), which is why runner's leaves could not honestly cite
+    test_embed's pin: that one covers embed.py's uv-default leaf only.
+    Both expanduser leaves execute inside one call -- the candidate list is
+    built before any interpreter is probed -- so this single pin re-breaks
+    whichever leaf gets rewritten. Observable property, mirroring the
+    XDNA_HOME and uv-dir pins: os.path keeps the literal `~`, the globs
+    match nothing, and the finder degrades to sys.executable. No
+    exception."""
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
+    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    monkeypatch.setattr(runner.glob, "glob", lambda pat: [])
+    monkeypatch.setattr(runner.shutil, "which", lambda p: None)
+    monkeypatch.setattr(runner.sys, "executable", "/current")
+    # (no os.path.exists stub: /current does not exist, so the loop skips
+    # the only candidate and the fallback answers)
+    assert runner.cpu_python_with_transformers() == "/current"
+
+
 def test_a_failing_probe_does_not_abort_the_search(monkeypatch):
     """One candidate raising (missing binary, timeout) must not end the search:
     a later working interpreter is still returned."""
