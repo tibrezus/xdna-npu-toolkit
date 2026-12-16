@@ -1177,7 +1177,7 @@ def test_frozen_modules_resolve_through_the_seam():
     find_spec hit inside the frozen dir) -- not importable here: bf16_backend and
     qwen_backend import pyxrt, which the CI/host python lacks. find_spec does not
     execute the module, so this stays device-free and XRT-free."""
-    from engine import _frozen_seam  # noqa: F401  (performs the coupling)
+    from engine import _frozen_seam
     for name in ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward"):
         spec = importlib.util.find_spec(name)
         assert spec is not None, f"{name} not resolvable through the seam"

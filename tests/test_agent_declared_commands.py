@@ -31,6 +31,7 @@ Two structural facts this file pins (both measured, not assumed):
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -586,3 +587,26 @@ def test_project_rationale_lives_outside_the_managed_block():
             "neither in the block (wiped by re-adopt) nor anywhere else. "
             "One fact, one home."
         )
+
+
+# ── ruff lint config ─────────────────────────────────────────────────────
+
+
+def test_ruff_select_keeps_ruf100():
+    """#129: RUF100 stays in [tool.ruff.lint] select. PR #127 made inline
+    `# noqa: PTHxxx -- <reason>` the single enforced home for the PTH leaves;
+    without RUF100 a suppression whose rule stopped firing rots silently (the
+    stale `# noqa: F401` RUF100 flagged on the day it was enabled is the
+    worked example). The fact is config, so it is read the way ruff reads it
+    -- tomllib on pyproject.toml, not a substring scan -- and the assert text
+    names the removal options so the next person knows deletion is a
+    deliberate decision (probe: drop the token from a /tmp copy and this
+    goes RED)."""
+    config = tomllib.loads((REPO / "pyproject.toml").read_text())
+    select = config["tool"]["ruff"]["lint"]["select"]
+    assert "RUF100" in select, (
+        "pyproject.toml [tool.ruff.lint] select no longer carries RUF100: "
+        "obsolete `# noqa` directives then rot silently. Either put RUF100 "
+        "back, or remove the now-dead directives it guards AND this guard -- "
+        "deliberately, never as a side effect of a config cleanup."
+    )
