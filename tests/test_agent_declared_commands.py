@@ -30,6 +30,8 @@ Two structural facts this file pins (both measured, not assumed):
   completeness is itself tested.
 """
 
+from __future__ import annotations
+
 import re
 
 import pytest
@@ -597,7 +599,7 @@ def test_project_rationale_lives_outside_the_managed_block():
 # and every code it strings-prefixes, so `PTH` covers `PTH118` while `S110`
 # covers only `S110`. Derived from the tests, not copied from the config: a
 # duplicated list here would be a second home that drifts on the next PR.
-_RULE_CODE = re.compile(r"\b(S\d{3}|SIM\d{3}|PTH\d{2,3}|RUF\d{3}|B\d{3})\b")
+_RULE_CODE = re.compile(r"\b(S\d{3}|SIM\d{3}|BLE\d{3}|PTH\d{2,3}|RUF\d{3}|B\d{3})\b")
 
 
 def test_every_rule_code_named_by_a_test_is_selected_by_ruff():
@@ -629,8 +631,14 @@ def test_every_rule_code_named_by_a_test_is_selected_by_ruff():
     )["tool"]["ruff"]["lint"]["select"]
     assert select, "empty ruff select: every lint lock in tests/ is inert"
 
+    # This guard's own file is EXCLUDED: its docstring cites the very codes
+    # it scans for, so including it made `assert cited` unable to ever fire
+    # -- measured: stripping every citation from all OTHER test files left
+    # the guard GREEN (the twelfth instance of "a guard that passes on the
+    # drift it exists to catch"). A guard cannot be its own evidence.
     cited = {}
-    for f in sorted((REPO / "tests").glob("*.py")):
+    own = Path(__file__).name
+    for f in sorted(p for p in (REPO / "tests").glob("*.py") if p.name != own):
         for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             for m in _RULE_CODE.finditer(line):
                 cited.setdefault(m.group(1), f"{f.name}:{n}")
