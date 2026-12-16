@@ -744,7 +744,7 @@ def test_qwen_weights_resolver_precedence(tmp_path, monkeypatch):
     # so this test resolves only because this module imports engine.backends at
     # line 20, which pulls the seam. Importing the seam here makes the need
     # visible at the use site instead of relying on module import order.
-    from engine import _frozen_seam  # noqa: F401
+    from engine import _frozen_seam  # noqa: F401 -- side-effect import (performs the coupling)
     import qwen_forward as qf
 
     def touch(rel):
