@@ -626,9 +626,10 @@ def test_every_rule_code_named_by_a_test_is_selected_by_ruff():
         "guards, so a 3.9/3.10 interpreter skips with the reason stated "
         "instead of erroring at import",
     )
-    select = tomllib.loads(
+    lint_cfg = tomllib.loads(
         (REPO / "pyproject.toml").read_text(encoding="utf-8")
-    )["tool"]["ruff"]["lint"]["select"]
+    )["tool"]["ruff"]["lint"]
+    select = lint_cfg["select"]
     assert select, "empty ruff select: every lint lock in tests/ is inert"
 
     # This guard's own file is EXCLUDED: its docstring cites the very codes
@@ -658,6 +659,20 @@ def test_every_rule_code_named_by_a_test_is_selected_by_ruff():
         + "; ".join(f"{c} at {uncovered[c]}" for c in sorted(uncovered))
         + " -- put the code (or its category) back in select, or delete those "
         "locks AND this guard, deliberately."
+    )
+    # A bare CATEGORY in per-file-ignores switches off every code under it,
+    # including the trap codes tests/ itself pins (PTH100/119/120/207), so an
+    # ignore that names codes is the enforceable shape. Measured drift:
+    # `"tests/*" = ["PTH"]` silences 4 enforced codes with no finding anywhere.
+    ignores = lint_cfg.get("per-file-ignores", {})
+    bare = {k: v for k, v in ignores.items()
+            if any(len(code) <= 3 for code in v)}
+    assert not bare, (
+        f"per-file-ignores {bare} suppresses whole rule CATEGORIES: every code "
+        f"under them goes unenforced in those files, including codes tests/ "
+        f"itself pins. Name the specific codes that are fixture shapes and "
+        f"leave the rest enforced -- deliberate act, never a config cleanup. "
+        f"Current entries: {sorted(ignores.items())}"
     )
     assert "RUF100" in select, (
         "RUF100 is not selected: an obsolete `# noqa` directive then rots "
