@@ -30,7 +30,11 @@ Two structural facts this file pins (both measured, not assumed):
   completeness is itself tested.
 """
 
+from __future__ import annotations
+
 import re
+
+import pytest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -586,3 +590,93 @@ def test_project_rationale_lives_outside_the_managed_block():
             "neither in the block (wiped by re-adopt) nor anywhere else. "
             "One fact, one home."
         )
+
+
+# ── ruff lint config ─────────────────────────────────────────────────────
+
+# Every rule CODE a test in tests/ cites must be covered by pyproject's
+# `[tool.ruff.lint] select`, using ruff's own semantics: an entry covers itself
+# and every code it strings-prefixes, so `PTH` covers `PTH118` while `S110`
+# covers only `S110`. Derived from the tests, not copied from the config: a
+# duplicated list here would be a second home that drifts on the next PR.
+_RULE_CODE = re.compile(r"\b(S\d{3}|SIM\d{3}|BLE\d{3}|PTH\d{2,3}|RUF\d{3}|B\d{3})\b")
+
+
+def test_every_rule_code_named_by_a_test_is_selected_by_ruff():
+    """#129's guard, generalised. Each of #96's lint stages left a regression
+    lock in tests/ that names the rule it locks (S110/S112/SIM105 in
+    test_detect.py, S607 across test_embed / test_runner_enable /
+    test_subprocess_timeouts, PTH in test_marker_protocol). The lock is only
+    worth having while CI actually runs the rule it names, and nothing said
+    so: measured, deleting `S110` from select left the suite at 448 passed
+    -- #121's lock silently became prose about a rule nothing enforces.
+
+    RUF100 is asserted separately because it is the one selected code no test
+    names in its body: its guard is the `# noqa` directives themselves, and
+    inline `# noqa: PTHxxx -- <reason>` leaves are the single enforced home
+    for the unsuitable PTH sites (#127), so 12+ directives depend on it
+    staying on -- the stale `# noqa: F401` it flagged on the day it was
+    enabled is the worked example (#129). tomllib is stdlib 3.11+, so this
+    skips BELOW the declared 3.9 floor with a stated reason, matching
+    test_packaging's metadata guards."""
+    tomllib = pytest.importorskip(
+        "tomllib",
+        reason="pyproject is TOML; tomllib is stdlib 3.11+ and the declared "
+        "floor (3.9) is below that -- same skip as test_packaging's metadata "
+        "guards, so a 3.9/3.10 interpreter skips with the reason stated "
+        "instead of erroring at import",
+    )
+    lint_cfg = tomllib.loads(
+        (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    )["tool"]["ruff"]["lint"]
+    select = lint_cfg["select"]
+    assert select, "empty ruff select: every lint lock in tests/ is inert"
+
+    # This guard's own file is EXCLUDED: its docstring cites the very codes
+    # it scans for, so including it made `assert cited` unable to ever fire
+    # -- measured: stripping every citation from all OTHER test files left
+    # the guard GREEN (the twelfth instance of "a guard that passes on the
+    # drift it exists to catch"). A guard cannot be its own evidence.
+    cited = {}
+    own = Path(__file__).name
+    for f in sorted(p for p in (REPO / "tests").glob("*.py") if p.name != own):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            for m in _RULE_CODE.finditer(line):
+                cited.setdefault(m.group(1), f"{f.name}:{n}")
+    assert cited, (
+        "no rule code is cited anywhere in tests/: this guard went vacuous -- "
+        "if #96's regression locks were deleted, this guard must go with them"
+    )
+
+    def covered(code: str) -> bool:
+        return any(code == sel or code.startswith(sel) for sel in select)
+
+    uncovered = {c: where for c, where in cited.items() if not covered(c)}
+    assert not uncovered, (
+        f"tests/ cite rule codes {sorted(uncovered)} that ruff does not select "
+        f"(select={sorted(select)}); their regression locks describe rules CI "
+        "never runs. First citation per code: "
+        + "; ".join(f"{c} at {uncovered[c]}" for c in sorted(uncovered))
+        + " -- put the code (or its category) back in select, or delete those "
+        "locks AND this guard, deliberately."
+    )
+    # A bare CATEGORY in per-file-ignores switches off every code under it,
+    # including the trap codes tests/ itself pins (PTH100/119/120/207), so an
+    # ignore that names codes is the enforceable shape. Measured drift:
+    # `"tests/*" = ["PTH"]` silences 4 enforced codes with no finding anywhere.
+    ignores = lint_cfg.get("per-file-ignores", {})
+    bare = {k: v for k, v in ignores.items()
+            if any(len(code) <= 3 for code in v)}
+    assert not bare, (
+        f"per-file-ignores {bare} suppresses whole rule CATEGORIES: every code "
+        f"under them goes unenforced in those files, including codes tests/ "
+        f"itself pins. Name the specific codes that are fixture shapes and "
+        f"leave the rest enforced -- deliberate act, never a config cleanup. "
+        f"Current entries: {sorted(ignores.items())}"
+    )
+    assert "RUF100" in select, (
+        "RUF100 is not selected: an obsolete `# noqa` directive then rots "
+        "silently, and inline `# noqa: PTHxxx -- <reason>` leaves are the "
+        "single enforced home for the unsuitable PTH sites (#127), so 12+ "
+        "directives depend on this rule staying on."
+    )

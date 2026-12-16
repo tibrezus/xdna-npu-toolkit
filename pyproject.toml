@@ -101,11 +101,21 @@ packages = ["xdna_npu", "engine", "serve"]
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "PTH", "S110", "S112", "SIM105", "S607"]  # widened one group per PR (#96: PTH)
+select = ["E4", "E7", "E9", "F", "PTH", "RUF100", "S110", "S112", "SIM105", "S607"]  # widened one group per PR (#96: PTH, #129: RUF100)
 
 [tool.ruff.lint.per-file-ignores]
-# tests/ pins the UNSAFE spellings on purpose (byte goldens, monkeypatched
-# glob/os.path seams, hazard probes that exec the old forms); the enforcement
-# target is production (xdna_npu/, engine/ -- every unsuitable site there is
-# an inline `# noqa: PTHxxx  -- <reason>` leaf). scripts/ has 0 PTH findings.
-"tests/*" = ["PTH"]
+# Scope, not an exemption. PTH's enforcement target is production code
+# (xdna_npu/, engine/ -- every unsuitable site there is an inline
+# `# noqa: PTHxxx  -- <reason>` leaf). In tests/ the codes listed are the
+# fixture-shape codes: deleting this entry entirely makes ruff report 17
+# findings and they are ALL fixture setup I/O (join, open, listdir, makedirs,
+# stat, exists, isdir -- no hazard probe and no os.path seam patch), so those
+# codes are scoped out. The scope is per-CODE on purpose: the whole `PTH`
+# category would also switch OFF PTH100/PTH119/PTH120/PTH207, the codes
+# whose traps tests/ actually pins (test_marker_protocol.py, test_embed.py),
+# and those stay enforced -- measured, `--select PTH100,PTH119,PTH120,PTH207
+# tests` reports nothing today, so the narrower list costs no churn now and
+# keeps the traps guarded later. Adding a code here is a deliberate act.
+# serve/ and iron/ are frozen measurement records (ADR-0001) checked only
+# with `--select F`, so PTH never reaches them at all.
+"tests/*" = ["PTH103", "PTH110", "PTH112", "PTH116", "PTH118", "PTH123", "PTH208"]

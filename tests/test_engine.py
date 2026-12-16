@@ -744,7 +744,7 @@ def test_qwen_weights_resolver_precedence(tmp_path, monkeypatch):
     # so this test resolves only because this module imports engine.backends at
     # line 20, which pulls the seam. Importing the seam here makes the need
     # visible at the use site instead of relying on module import order.
-    from engine import _frozen_seam  # noqa: F401
+    from engine import _frozen_seam  # noqa: F401 -- side-effect import (performs the coupling)
     import qwen_forward as qf
 
     def touch(rel):
@@ -1177,7 +1177,7 @@ def test_frozen_modules_resolve_through_the_seam():
     find_spec hit inside the frozen dir) -- not importable here: bf16_backend and
     qwen_backend import pyxrt, which the CI/host python lacks. find_spec does not
     execute the module, so this stays device-free and XRT-free."""
-    from engine import _frozen_seam  # noqa: F401  (performs the coupling)
+    from engine import _frozen_seam
     for name in ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward"):
         spec = importlib.util.find_spec(name)
         assert spec is not None, f"{name} not resolvable through the seam"
