@@ -696,3 +696,56 @@ def test_uv_lock_resolves_what_pyproject_declares():
         "`uv lock --check` failed: the committed lock does not resolve "
         "pyproject's requirements:\n" + proc.stdout + "\n" + proc.stderr
     )
+
+
+def test_no_stray_file_sits_at_the_repo_root():
+    """#133: a tracked file literally named ``=2.6`` sat at the repo root since
+    PR #115 -- created by an unquoted ``pip install ...>=2.6`` shell slip, which
+    the shell read as ``> =2.6`` and turned into a redirect. Nothing noticed for
+    four PRs: nothing lists the root, and the file is empty, so no test, no lint
+    and no packaging check could see it.
+
+    The SET of tracked root-level files is pinned exactly, so a future redirect
+    slip (``>=``, ``>>``, a misquoted ``--index-url=``) cannot land unnoticed
+    again. Pinned via ``git ls-files`` rather than a filesystem scan: a
+    filesystem scan would fire on the residue every preflight makes
+    (``build/``, ``dist/``, ``*.egg-info``, and ``.coverage`` -- which a
+    coverage run CREATES while it runs), so the guard would cry wolf on correct
+    code and get ignored. ``git ls-files`` reports tracked files only.
+
+    Sets, not prose counts: the repo's rule is that a comment enumerating
+    coupling goes stale on the next PR, so an allowlist here is checked against
+    the tree, and adding a legitimate root file means editing this list as a
+    visible, deliberate act.
+    """
+    git = shutil.which("git")
+    if git is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip(
+            "no git metadata for this checkout (a git-less interpreter, or an "
+            "installed/sdist copy): the tracked-file set is unreadable. Not a "
+            "silent skip on the suite's own path -- CI checks the repo out with "
+            "actions/checkout@v4, so git and .git/ are both present there and "
+            "this runs on every push."
+        )
+    proc = subprocess.run(
+        [git, "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"`git ls-files` failed in {REPO_ROOT}: {proc.stderr}"
+    )
+    root_files = {p for p in proc.stdout.split("\0") if p and "/" not in p}
+    # Deliberately an exact allowlist: adding a legitimate root file (e.g.
+    # `.ci-conformance`, which the dev-workflow skill designates for switching
+    # CI conformance to strict, or a Makefile) means editing this set as a
+    # visible act, on the PR that adds it. The guard's job is the residue
+    # shape -- a name that is a shell operator -- which no other check can see.
+    expected = {".gitignore", "AGENTS.md", "CONTEXT.md", "LICENSE",
+                "README.md", "install.sh", "pyproject.toml", "uv.lock"}
+    assert root_files == expected, (
+        f"repo-root tracked files drifted to {sorted(root_files)}: expected "
+        f"{sorted(expected)}. Extra entries are usually shell redirect residue "
+        f"(an unquoted `pip install pkg>=2.6` writes a file named `=2.6`) -- "
+        f"delete them; if a root file is genuinely intended, add it here on "
+        f"purpose and say why."
+    )
