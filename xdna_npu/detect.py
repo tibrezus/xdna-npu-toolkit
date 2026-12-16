@@ -129,13 +129,21 @@ def _find_device_node_for(sysfs: str) -> str | None:
     # the symlink path, so a raw substring test never matches -- measured here,
     # where it returned None and detection fell back to a generic node lookup
     # (correct node by luck of there being one, wrong node with two accelerators).
-    sysfs_real = os.path.realpath(sysfs)
+    # #132: these two canonicalisers were os.path.realpath while the calls
+    # below are pathlib; PTH has NO realpath rule (measured -- the family has
+    # PTH100 abspath and PTH121 samefile), so nothing asked for the change and
+    # nothing would stop the old form drifting back. Converted to Path(...).
+    # resolve() for one spelling per function, after measuring equivalence on
+    # 3.9 AND 3.12 (existing, symlinked, MISSING, `..`) and end-to-end on
+    # THIS machine's live tree: 50/50 bus entries and /sys/class/accel/accel0
+    # resolve identically and detect() still yields node=/dev/accel/accel0.
+    sysfs_real = str(Path(sysfs).resolve())
     for link in sorted(glob.glob(_ACCEL_SYSFS_GLOB)):  # noqa: PTH207  -- tests patch the _ACCEL_SYSFS_GLOB constant (tests/test_detect.py), not glob.glob -- a Path.glob rewrite orphans that seam; the pattern is literal-led so the glob/pathlib dotfile difference is not in play (measured), and Path.glob needs a parent/rest split
         # Segment-boundary containment: a bare substring match would let an
         # address that merely PREFIXES another (0000:c8:00.1 vs 0000:c8:00.1x)
         # claim the wrong block's node. Both sysfs trees are directories, so
         # equality or a separator-terminated prefix is the exact relation.
-        real = os.path.realpath(link)
+        real = str(Path(link).resolve())
         if real == sysfs_real or real.startswith(sysfs_real + os.sep):
             minor = Path(link).name
             devpath = f"{DEV_ACCEL_BASE}/{minor}"

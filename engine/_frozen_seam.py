@@ -66,15 +66,21 @@ SEAM_IMPORTS: dict[str, frozenset[str]] = {
 # <repo>/serve, resolved relative to this file (engine/), not the caller's cwd,
 # so the seam works from any working directory.
 #
-# absolute(), not resolve(): no symlink resolution and no normpath -- a
-# symlinked checkout keeps inserting ITS path, and sys.path entries are matched
-# as strings (both facts pinned in tests/test_packaging.py, on a synthesized
-# layout -- the machine's own layout cannot distinguish these). If a `..`
-# segment reaches __file__ (only via a RUNTIME sys.path manipulation:
-# PYTHONPATH entries are normalised at interpreter startup -- measured),
-# absolute() preserves it where the old abspath chain normpathed it away;
-# resolve() would additionally resolve symlinks, which no layout wants here.
-FROZEN_SERVE_DIR = str(Path(__file__).absolute().parents[1] / "serve")
+# NOT resolve(): no symlink resolution and no normpath -- a symlinked
+# checkout keeps inserting ITS path, and sys.path entries are matched as strings
+# (both facts pinned in tests/test_packaging.py on a SYNTHETIZED layout carrying
+# a `..` segment AND a symlink -- the machine's own layout cannot distinguish
+# them). resolve() would also resolve symlinks and normpath the `..`, both
+# wrong; the synthesized-layout pin names each rewrite. (PYTHONPATH entries are
+# normalised at interpreter startup -- measured -- so a `..` in __file__ is only
+# reachable via a RUNTIME sys.path.insert, which the pin exercises directly.)
+#
+# No absolute(): __file__ is ALWAYS absolute at the declared floor, so it is
+# dead weight -- measured on 3.9 and 3.12, a RELATIVE sys.path entry still yields
+# an absolute __file__ (importlib absolutises it). Pinned in tests/test_packaging.py
+# so the claim, not a comment, is what keeps this honest if the floor ever moves
+# below the version that started absolutising.
+FROZEN_SERVE_DIR = str(Path(__file__).parents[1] / "serve")
 
 # Importing this module IS the declaration of the coupling. One mechanism on purpose:
 # a separate enable() call beside the import would be a second way to do one thing.

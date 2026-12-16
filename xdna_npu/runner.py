@@ -300,7 +300,16 @@ def run_on_cpu(text: str, model_onnx: str, *, tokenizer_dir: str | None = None,
     your system interpreter lacks it.
     """
     python = python or cpu_python_with_transformers()
-    if not Path(model_onnx).exists():
+    # `model_onnx` is a path; an EMPTY value means "no model given", NOT the
+    # cwd. Path("") == Path(".") and Path(".").exists() is True, so a bare
+    # `Path(model_onnx).exists()` guard treats "" as a PRESENT model and the
+    # call SPAWNS the CPU script (which then fails with the confusing
+    # "no __EMB__ marker" protocol-mismatch text, not "model not found"). The
+    # CLI guards this at cli.py's `--cpu` branch (cli.py#if not args.model);
+    # run_on_cpu is a library API callable DIRECTLY, so the guard belongs here
+    # too -- the CLI guard is not the single home for an API-level input. Same
+    # empty-means-absent contract the NPU path settled on in #118.
+    if not model_onnx or not Path(model_onnx).exists():
         return EmbedResult(text=text, device="CPU",
                            error=f"ONNX model not found: {model_onnx}")
     script = _cpu_embed_script(model_onnx, tokenizer_dir)

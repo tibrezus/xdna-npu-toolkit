@@ -845,3 +845,33 @@ def test_ensure_root_keeps_execvp_missing_binary_outcome(monkeypatch):
     monkeypatch.setattr(enable.shutil, "which", lambda n: None)
     enable._ensure_root("probe")
     assert seen["argv"][0] == "sudo"
+
+
+# ─── #132: an EMPTY model path means "absent", not the cwd ──────────────────
+
+
+def test_run_on_cpu_empty_model_is_not_found_and_spawns_nothing(monkeypatch):
+    """#132: Path("") == Path(".") and Path(".").exists() is True, so after
+    #127's pathlib pass `run_on_cpu(text, "")` treated an EMPTY model path as
+    a PRESENT model: it skipped the "ONNX model not found" branch, SPAWNED
+    the CPU script against "" and returned the confusing
+    "no __EMB__ marker ... protocol mismatch" text (measured on main with
+    python=/bin/true) instead of the clean not-found error. The CLI guards
+    `--model` for the --cpu branch, but run_on_cpu is the LIBRARY API: a
+    direct caller got the regression, so the guard lives here (the CLI guard
+    is not the single home for an API-level input -- one fact, the API's
+    own contract).
+
+    The spawn assertion is part of the pin: a rewrite that only fixes the
+    ERROR STRING while still running the subprocess would pass a text-only
+    assert."""
+    def _boom(*a, **k):
+        raise AssertionError("run_on_cpu must NOT spawn a subprocess for an "
+                             "empty model path")
+    monkeypatch.setattr(runner.subprocess, "run", _boom)
+    for empty in ("", None):
+        res = runner.run_on_cpu("hi", empty, python="/bin/true")
+        assert res.error.startswith("ONNX model not found:"), (
+            f"empty model path {empty!r} returned {res.error!r}: the empty\n"
+            " value must mean ABSENT (Path('') == Path('.')), and nothing\n"
+            " may be spawned for it")
