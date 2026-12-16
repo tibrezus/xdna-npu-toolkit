@@ -735,6 +735,11 @@ def test_no_stray_file_sits_at_the_repo_root():
         f"`git ls-files` failed in {REPO_ROOT}: {proc.stderr}"
     )
     root_files = {p for p in proc.stdout.split("\0") if p and "/" not in p}
+    # Deliberately an exact allowlist: adding a legitimate root file (e.g.
+    # `.ci-conformance`, which the dev-workflow skill designates for switching
+    # CI conformance to strict, or a Makefile) means editing this set as a
+    # visible act, on the PR that adds it. The guard's job is the residue
+    # shape -- a name that is a shell operator -- which no other check can see.
     expected = {".gitignore", "AGENTS.md", "CONTEXT.md", "LICENSE",
                 "README.md", "install.sh", "pyproject.toml", "uv.lock"}
     assert root_files == expected, (
