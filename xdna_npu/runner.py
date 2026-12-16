@@ -205,10 +205,10 @@ def cpu_python_with_transformers() -> str:
     if py312:
         candidates.append(py312)
     # 2. likely venvs that embed-setup or the user created (have transformers)
-    candidates += sorted(glob.glob(os.path.expanduser(  # noqa: PTH111,PTH207  -- expanduser (PTH111: Path.home() raises in arbitrary-uid containers, pinned in tests/test_embed.py) inside the monkeypatched candidate seam (PTH207: tests patch runner.glob.glob; Path.glob widens `*` to dotfiles)
+    candidates += sorted(glob.glob(os.path.expanduser(  # noqa: PTH111,PTH207  -- expanduser (PTH111: Path(...).expanduser() raises RuntimeError in arbitrary-uid containers, pinned in tests/test_runner_enable.py) inside the monkeypatched candidate seam (PTH207: tests patch runner.glob.glob; Path.glob widens a wildcard-led component like venvs/* to dotfiles -- measured)
         "~/.local/share/uv/venvs/*/bin/python*")))
     candidates += sorted(glob.glob("/tmp/*/env312/bin/python"))  # noqa: PTH207  -- the monkeypatched candidate seam (tests patch runner.glob.glob); Path.glob widens `*` to dotfiles
-    candidates += sorted(glob.glob(os.path.expanduser("~/.venv*/bin/python*")))  # noqa: PTH111,PTH207  -- same two reasons as the line above
+    candidates += sorted(glob.glob(os.path.expanduser("~/.venv*/bin/python*")))  # noqa: PTH111,PTH207  -- expanduser (PTH111: Path(...).expanduser() raises RuntimeError in arbitrary-uid containers, pinned in tests/test_runner_enable.py) inside the monkeypatched candidate seam (PTH207: tests patch runner.glob.glob; the dot-led .venv* shows no glob/pathlib dotfile widening -- measured)
     candidates.append(sys.executable)
     seen = set()
     for py in candidates:
