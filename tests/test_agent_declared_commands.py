@@ -425,10 +425,14 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     `90.70` floor, a `90.65` total, `90.6499`) and its HISTORY numbers (65 %,
     109 of 229, 234 of 1706) -- those are rules and history, not the live
     value, and a gate that cries wolf on correct text gets ignored."""
-    # argparse accepts `--cov-fail-under=V`, `--cov-fail-under V` and a quoted
-    # value, so a stale mention in any of those shapes is still a live floor
-    # somewhere: the pattern admits all three rather than only the one ci.yml
-    # happens to use today (the first version missed the quoted/space forms).
+    # The step runs through a shell, so the flag reaches argparse in three
+    # shapes: `--cov-fail-under=V`, `--cov-fail-under V`, and a quoted value
+    # (the shell strips the quotes -- pytest-cov's own validate_fail_under
+    # would REJECT a literal `"90.06"`, so the quoting is shell-level, not
+    # argparse's). A stale mention written in any of those shapes is still a
+    # live floor somewhere, so the pattern admits all three rather than only
+    # the one ci.yml happens to use today (the first version missed the
+    # quoted/space forms).
     step_pat = re.compile(r"--cov-fail-under\s*=?\s*\"?([0-9]{2}\.[0-9]{1,2})\"?")
     meas_pat = re.compile(
         r"TOTAL is now ([0-9]{2}\.[0-9]{1,2})\s*% \((\d+) of (\d+) stmts\)"
@@ -437,7 +441,24 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     # setup.cfg and tox.ini; pytest-cov adopts it whenever the CLI flag is
     # absent, and a quoted or 3-decimal value is equally live, so both shapes
     # are scanned.
+    # Two shapes are deliberately NOT scanned:
+    #   `fail_under = 90` (an integer) cannot be compared to this test's
+    # two-decimal literal without re-deriving coverage's rounding, and coverage
+    # parses it as 90.0 -- a floor far below any live value, so it cannot be a
+    # stale-duplicate home; it is a loosened gate, which #134's slack detector
+    # owns.
+    #   a trailing inline comment (`fail_under = 90.06  # sync`) is missed by
+    #   the `\s*$` anchor. Catching it needs a parser that knows which section
+    #   the key sits in -- an unanchored scan would fire on the prose examples
+    #   this test deliberately tolerates (AGENTS.md quotes the flag shape on
+    #   purpose). Filed on #134, whose slack detector is the other half of
+    #   keeping the floor fresh.
     cfg_pat = re.compile(r"^\s*fail_under\s*=\s*\"?([0-9]{2}\.[0-9]+)\"?\s*$")
+    # precision <= the floor's own decimal count is DISPLAY-ONLY: _fail_under_
+    # precision is max(precision, literal decimals), so it cannot change the
+    # comparison and is allowed. Anything HIGHER re-decides the gate's precision
+    # and changes what the TOTAL row prints (the ci.yml comment documents the
+    # default), so it is rejected. Anchored to a bare key line, like the others.
     prec_pat = re.compile(r"^\s*precision\s*=\s*\"?([0-9]+)\"?\s*$")
 
     steps = [
@@ -473,9 +494,10 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     for f in scanned:
         if not f.is_file():
             continue
-        if f.suffix not in (".yml", ".yaml", ".md", ".toml") and not (
-            f.name in (".coveragerc", "setup.cfg", "tox.ini")
-        ):
+        # suffix-gated so the scan cannot sweep unrelated text files in
+        # .github/workflows; the dot/INI config names carry no usable suffix.
+        if (f.suffix not in (".yml", ".yaml", ".md", ".toml")
+                and f.name not in (".coveragerc", "setup.cfg", "tox.ini")):
             continue
         for n, line in enumerate(f.read_text().splitlines(), 1):
             for mm in step_pat.finditer(line):
@@ -531,13 +553,15 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
         "config-file `fail_under` whenever the CLI flag is absent, so a config "
         "floor competes invisibly with ci.yml's step; keep the check in ci.yml."
     )
-    assert not precs, (
-        f"a coverage `precision` setting appeared: {precs}. pytest-cov feeds it "
-        "into _fail_under_precision as max(precision, literal decimals), so it "
-        "silently re-decides the comparison precision of the floor AND changes "
-        "what the TOTAL row prints (the ci.yml comment documents precision 0). "
-        "Keep the floor's semantics in the literal."
-    )
+    for p in precs:
+        assert int(p[2]) <= decimals, (
+            f"coverage `precision` at {p[0]}:{p[1]} is {p[2]}, above the floor "
+            f"literal's {decimals} decimal places: pytest-cov feeds it into "
+            "_fail_under_precision as max(precision, literal decimals), so it "
+            "re-decides the comparison precision of the floor AND changes what "
+            "the TOTAL row prints (the ci.yml comment documents the default). "
+            "Keep the floor's semantics in the literal."
+        )
 
 
 def test_project_rationale_lives_outside_the_managed_block():
