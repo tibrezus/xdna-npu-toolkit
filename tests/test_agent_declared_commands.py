@@ -301,12 +301,15 @@ def test_declared_lint_respects_the_frozen_boundary():
 # longer runs is a stale excuse, and a CI check absent from both the
 # declaration and this set is a silent mirror gap.
 CI_ONLY_TEST_STEPS = {
-    # coverage ratchet (#104, raised to the new measurement by #119):
-    # instruments the SAME suite; --cov-fail-under needs pytest-cov, a CI-side
-    # dependency, and the floor only ever moves up. Not a second pass/fail
-    # gate, so it is not duplicated locally.
+    # coverage ratchet (#104, raised to each tree's measurement by #119 and
+    # #124): instruments the SAME suite; --cov-fail-under needs pytest-cov, a
+    # CI-side dependency, and the floor is RE-MEASURED on the tree that
+    # carries it after every merge -- the measured total moves both ways
+    # (deleting covered statements lowers it), so this pin tracks the step,
+    # not a direction. Not a second pass/fail gate, so it is not duplicated
+    # locally.
     "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
-    "--cov-fail-under=90.06 tests",
+    "--cov-fail-under=90.74 tests",
     # entry-point smokes need the console scripts installed; locally the same
     # surface is exercised by tests/test_cli.py (xdna-npu) and
     # tests/test_engine_cli.py (xdna-embed).
@@ -406,6 +409,159 @@ RATIONALE_FACTS = (
     "#106",      # dynamic version facts (CI's pip install . provides them)
     "#97",       # py.typed packaging facts (same)
 )
+
+def test_the_floor_has_one_value_and_one_measurement_across_every_home():
+    """The floor is ONE fact with FOUR homes: ci.yml's step (the check CI
+    runs), the CI_ONLY_TEST_STEPS pin (pinned by exact string, asserted in
+    both directions against ci.yml's step),
+    ci.yml's `TOTAL is now N % (covered of total stmts)` line, and AGENTS.md's
+    rationale. The two prose homes are not enforced by CI, so they are CHECKED
+    here rather than deleted: an unenforced restatement is declaration drift --
+    a PR that bumps the step and forgets the prose leaves a comment that
+    misdescribes the gate it documents, the failure this repo keeps catching
+    in its guards. ci.yml's own comment tells the next person to DERIVE the
+    floor from the counts, so the counts on that line are checked against the
+    literal too. Deliberately NOT scanned: the block's rule EXAMPLES (a
+    `90.70` floor, a `90.65` total, `90.6499`) and its HISTORY numbers (65 %,
+    109 of 229, 234 of 1706) -- those are rules and history, not the live
+    value, and a gate that cries wolf on correct text gets ignored."""
+    # The step runs through a shell, so the flag reaches argparse in three
+    # shapes: `--cov-fail-under=V`, `--cov-fail-under V`, and a quoted value
+    # (the shell strips the quotes -- pytest-cov's own validate_fail_under
+    # would REJECT a literal `"90.06"`, so the quoting is shell-level, not
+    # argparse's). A stale mention written in any of those shapes is still a
+    # live floor somewhere, so the pattern admits all three rather than only
+    # the one ci.yml happens to use today (the first version missed the
+    # quoted/space forms).
+    step_pat = re.compile(r"--cov-fail-under\s*=?\s*\"?([0-9]{2}\.[0-9]{1,2})\"?")
+    meas_pat = re.compile(
+        r"TOTAL is now ([0-9]{2}\.[0-9]{1,2})\s*% \((\d+) of (\d+) stmts\)"
+    )
+    # coverage reads `fail_under` from pyproject.toml, .coveragerc[.toml],
+    # setup.cfg and tox.ini; pytest-cov adopts it whenever the CLI flag is
+    # absent, and a quoted or 3-decimal value is equally live, so both shapes
+    # are scanned.
+    # Two shapes are deliberately NOT scanned:
+    #   `fail_under = 90` (an integer) cannot be compared to this test's
+    # two-decimal literal without re-deriving coverage's rounding, and coverage
+    # parses it as 90.0 -- a floor far below any live value, so it cannot be a
+    # stale-duplicate home; it is a loosened gate, which #134's slack detector
+    # owns.
+    #   a trailing inline comment (`fail_under = 90.06  # sync`) is missed by
+    #   the `\s*$` anchor. Catching it needs a parser that knows which section
+    #   the key sits in -- an unanchored scan would fire on the prose examples
+    #   this test deliberately tolerates (AGENTS.md quotes the flag shape on
+    #   purpose). Filed on #134, whose slack detector is the other half of
+    #   keeping the floor fresh.
+    cfg_pat = re.compile(r"^\s*fail_under\s*=\s*\"?([0-9]{2}\.[0-9]+)\"?\s*$")
+    # precision <= the floor's own decimal count is DISPLAY-ONLY: _fail_under_
+    # precision is max(precision, literal decimals), so it cannot change the
+    # comparison and is allowed. Anything HIGHER re-decides the gate's precision
+    # and changes what the TOTAL row prints (the ci.yml comment documents the
+    # default), so it is rejected. Anchored to a bare key line, like the others.
+    prec_pat = re.compile(r"^\s*precision\s*=\s*\"?([0-9]+)\"?\s*$")
+
+    steps = [
+        s for s in ci_run_values(ci_job_lines(ci_workflow(), "test"))
+        if "--cov-fail-under" in s
+    ]
+    assert steps, (
+        "ci.yml's test job has no --cov-fail-under step: the coverage ratchet "
+        "is gone (checks shift, never vanish) and this guard is vacuous"
+    )
+    ci_step = steps[0]
+    m = re.search(r"--cov-fail-under\s*=?\s*\"?([0-9][0-9.]*)\"?", ci_step)
+    assert m, (
+        f"ci.yml's ratchet step has no parsable floor value: {ci_step!r}; "
+        "if the flag changed shape, update the step FIRST and this pattern with "
+        "it (the check moves its own value, it is never removed)"
+    )
+    live = m.group(1)
+    decimals = len(live.split(".")[1]) if "." in live else 0
+    assert not live.endswith("0"), (
+        f"ci.yml's floor `{live}` ends in a trailing zero: coverage derives the "
+        f"comparison precision from the literal's own decimal places, so float "
+        f"(\"90.70\") is 90.7 and the gate silently drops to ONE decimal (a 90.65 "
+        f"total passes it). Write the highest value whose last digit is not 0."
+    )
+    homes, measurements, cfgs = [], [], []
+    precs = []
+    scanned = sorted((REPO / ".github/workflows").rglob("*")) + [
+        REPO / name for name in
+        ("AGENTS.md", "pyproject.toml", ".coveragerc", ".coveragerc.toml",
+         "setup.cfg", "tox.ini")
+    ]
+    for f in scanned:
+        if not f.is_file():
+            continue
+        # suffix-gated so the scan cannot sweep unrelated text files in
+        # .github/workflows; the dot/INI config names carry no usable suffix.
+        if (f.suffix not in (".yml", ".yaml", ".md", ".toml")
+                and f.name not in (".coveragerc", "setup.cfg", "tox.ini")):
+            continue
+        for n, line in enumerate(f.read_text().splitlines(), 1):
+            for mm in step_pat.finditer(line):
+                homes.append((str(f.relative_to(REPO)), n, mm.group(1)))
+            for mm in meas_pat.finditer(line):
+                measurements.append((str(f.relative_to(REPO)), n,
+                                     mm.group(1), int(mm.group(2)),
+                                     int(mm.group(3))))
+            for mm in cfg_pat.finditer(line):
+                cfgs.append((str(f.relative_to(REPO)), n, mm.group(1)))
+            for mm in prec_pat.finditer(line):
+                precs.append((str(f.relative_to(REPO)), n, mm.group(1)))
+
+    wrong = [h for h in homes if h[2] != live]
+    assert not wrong, (
+        f"stale coverage-floor prose: {wrong} disagree with ci.yml's step "
+        f"value {live}; update the sentence or delete the number"
+    )
+    # Presence is pinned PER FILE, not by a match count: an extra mention inside
+    # ci.yml must never stand in for AGENTS.md's home (the first version of
+    # this test counted matches and passed on exactly that swap).
+    for required in ("AGENTS.md", ".github/workflows/ci.yml"):
+        assert any(h[0] == required for h in homes), (
+            f"no `--cov-fail-under=<value>` home found in {required}: either "
+            "its shape drifted out of the pattern or the prose home disappeared "
+            "and this guard went vacuous -- mutation-probe it if you removed one"
+        )
+    assert len(measurements) == 1, (
+        f"expected exactly one 'TOTAL is now N % (A of B stmts)' line, found "
+        f"{measurements}: either the measurement home is gone (the guard is "
+        "now vacuous) or two places claim the live number (two homes for one "
+        "fact)"
+    )
+    (path, lineno, meas_value, covered, stmts) = measurements[0]
+    assert meas_value == live, (
+        f"measurement line {path}:{lineno} says {meas_value} but ci.yml runs "
+        f"{live}"
+    )
+    assert stmts > covered > 0, (
+        f"implausible counts ({covered} of {stmts}) at {path}:{lineno}"
+    )
+    # coverage's own formula (results.py:340 is `(100.0 * n) / d`), so the
+    # derive cannot disagree with the tool at an exact .xx5 tie.
+    derived = round((100.0 * covered) / stmts, decimals)
+    assert derived == float(live), (
+        f"{path}:{lineno} counts ({covered} of {stmts}) derive to {derived}, "
+        f"not the floor ci.yml runs ({live}); ci.yml's comment sends the next "
+        "person to compute the floor FROM these counts, so a stale count pair "
+        "leads them to the wrong number"
+    )
+    assert not cfgs, (
+        f"a SECOND enforcement home appeared: {cfgs}. pytest-cov adopts a "
+        "config-file `fail_under` whenever the CLI flag is absent, so a config "
+        "floor competes invisibly with ci.yml's step; keep the check in ci.yml."
+    )
+    for p in precs:
+        assert int(p[2]) <= decimals, (
+            f"coverage `precision` at {p[0]}:{p[1]} is {p[2]}, above the floor "
+            f"literal's {decimals} decimal places: pytest-cov feeds it into "
+            "_fail_under_precision as max(precision, literal decimals), so it "
+            "re-decides the comparison precision of the floor AND changes what "
+            "the TOTAL row prints (the ci.yml comment documents the default). "
+            "Keep the floor's semantics in the literal."
+        )
 
 
 def test_project_rationale_lives_outside_the_managed_block():
