@@ -749,3 +749,49 @@ def test_no_stray_file_sits_at_the_repo_root():
         f"delete them; if a root file is genuinely intended, add it here on "
         f"purpose and say why."
     )
+
+
+def test_frozen_seam_needs_no_absolute_because_file_is_absolute():
+    """#132: ``engine/_frozen_seam.py`` spells ``str(Path(__file__).parents[1]
+    / "serve")`` with NO ``.absolute()``. The old comment justified
+    ``absolute()`` with a branch where "a ``..`` segment reaches __file__";
+    measured, the ``..`` IS reachable (a RUNTIME ``sys.path.insert`` --
+    pinned by the neighbouring test) but the ``__file__`` reaching it is
+    STILL ABSOLUTE: importlib absolutises ``__file__`` (measured on 3.12 AND
+    on the declared 3.9 floor: a RELATIVE ``sys.path`` entry yields an
+    absolute ``__file__``), so ``absolute()`` was dead weight and the
+    essay's premise was wrong.
+
+    Pin the PREMISE, not the spelling: run a fresh interpreter (module
+    unimported) with a RELATIVE sys.path entry and assert the imported
+    module's ``__file__`` is absolute. This is floor-sensitive in the right
+    direction: on an interpreter that predates the absolutising, this goes
+    RED and says restore ``.absolute()``. Measured: 3.8, 3.9 and 3.12 all
+    absolutise, so no interpreter inside (or near) the declared range makes
+    this fire today -- it pins the PREMISE so the claim stays checkable rather
+    than prose, and the day it does fire the fix it names is the answer."""
+    code = (
+        "import sys; sys.path.insert(0, '.')\n"
+        "import engine._frozen_seam as m\n"
+        "print(m.__file__)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(REPO_ROOT),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"fresh-interpreter import of engine._frozen_seam failed "
+        f"(rc={proc.returncode}):\n{proc.stderr}"
+    )
+    raw = proc.stdout.strip()
+    assert raw and Path(raw).is_absolute(), (
+        f"__file__ came back RELATIVE ({raw!r}) from a RELATIVE sys.path entry: "
+        f"this interpreter does NOT absolutise __file__, so "
+        f"engine/_frozen_seam.py MUST keep .absolute() -- restore it and "
+        f"keep the no-symlink-resolution reasoning"
+    )
+    import engine._frozen_seam as _fs
+    assert raw == str(Path(_fs.__file__)), (
+        f"fresh interpreter disagrees with this process: {raw!r} vs "
+        f"{str(Path(_fs.__file__))!r}"
+    )
