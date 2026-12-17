@@ -295,18 +295,41 @@ def test_probe_timeout_handled(tmp_path):
 
 
 def test_probe_parses_stub_and_cleans_tmp(tmp_path):
+    """#143: the cleanup claim is pinned against the directories probe_ep ACTUALLY
+    made, NOT against "did the whole shared /tmp stay unchanged?". The old form
+    read `set(listdir(gettempdir())) - before`, which any concurrent process
+    (a sibling pytest, an editor, this very test running twice in parallel) could
+    make non-empty -- a flake with NO relation to the code under test -- and its
+    `"xdna_tiny.onnx" not in listdir` half was vacuous: production NEVER creates
+    that name, so it could not fail whatever the code did. Instrumenting
+    tempfile.mkdtemp turns "nothing left behind" into an EXACT set comparison over
+    paths this call owns."""
     site = _fake_site(tmp_path)
     stub = tmp_path / "stub.sh"
-    stub.write_text("#!/bin/sh\n"
+    stub.write_text("#!" + "/bin/sh\n"
                     "echo '__AVPS__ VitisAIExecutionProvider,CPUExecutionProvider'\n"
                     "echo '__SESS__ VitisAIExecutionProvider'\n")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-    before = set(os.listdir(tempfile.gettempdir()))
-    with mock.patch.object(embed, "site_packages_of", return_value=site):
+
+    made: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def _mkdtemp(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        made.append(path)
+        return path
+
+    with mock.patch.object(embed, "site_packages_of", return_value=site), \
+            mock.patch.object(tempfile, "mkdtemp", _mkdtemp):
         p = embed.probe_ep(python=str(stub))
     assert p.vitisai_available and p.session_initialized
-    assert "xdna_tiny.onnx" not in os.listdir(tempfile.gettempdir())
-    assert not (set(os.listdir(tempfile.gettempdir())) - before)
+    assert made, (
+        "probe_ep made no tempfile.mkdtemp directory: this test would assert over "
+        "an EMPTY set and pass whatever the cleanup does (vacuous)"
+    )
+    assert all(not os.path.isdir(d) for d in made), (
+        f"probe_ep left its temp dirs behind: {[d for d in made if os.path.isdir(d)]}"
+    )
 
 
 def test_no_dead_helpers_in_embed():
