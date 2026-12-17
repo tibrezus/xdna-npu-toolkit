@@ -153,8 +153,13 @@ fact here and forbids it inside the block.
 - **Test** `python -m pytest -q tests` — CI's pass step, verbatim, so the
   local mirror cannot disagree with CI about what running the suite means.
   CI-side checks are pinned, not silently dropped: the coverage ratchet
-  `--cov-fail-under=90.74` (#104; #119 and #124 raised it to the
-  measurement on their trees; #127's tree move is why #124 re-measured)
+  `--cov-fail-under=91.32` (#104; #119, #124 and #134 raised it to the
+  measurement on their trees; #127's tree move is why #124 re-measured; #134
+  ends that same step with `scripts/check_coverage_slack.py`, which fails when
+  the floor sits more than one statement under the measurement, and #141
+  made that measurement machine-independent — validate_stack used to probe
+  the host, so the dev box and CI covered 7 different statements on the
+  same tree)
   instruments the same suite under pytest-cov
   (a CI-side dependency), and the `xdna-npu --help` / `xdna-embed --help`
   smokes need installed console scripts — locally those two entry points are
