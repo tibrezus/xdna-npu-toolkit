@@ -33,6 +33,7 @@ Two structural facts this file pins (both measured, not assumed):
 from __future__ import annotations
 
 import re
+import sys
 
 import pytest
 from pathlib import Path
@@ -305,15 +306,18 @@ def test_declared_lint_respects_the_frozen_boundary():
 # longer runs is a stale excuse, and a CI check absent from both the
 # declaration and this set is a silent mirror gap.
 CI_ONLY_TEST_STEPS = {
-    # coverage ratchet (#104, raised to each tree's measurement by #119 and
-    # #124): instruments the SAME suite; --cov-fail-under needs pytest-cov, a
-    # CI-side dependency, and the floor is RE-MEASURED on the tree that
-    # carries it after every merge -- the measured total moves both ways
-    # (deleting covered statements lowers it), so this pin tracks the step,
-    # not a direction. Not a second pass/fail gate, so it is not duplicated
-    # locally.
+    # coverage ratchet (#104, raised to each tree's measurement by #119, #124
+    # and #134): instruments the SAME suite; --cov-fail-under needs pytest-cov,
+    # a CI-side dependency, and the floor is RE-MEASURED on the tree that
+    # carries it -- the measured total moves both ways (deleting covered
+    # statements lowers it), so this pin tracks the step, not a direction.
+    # Since #134 the step ENDS by chaining the floor's FRESHNESS half
+    # (scripts/check_coverage_slack.py): pinned below as its own CI check so
+    # deleting it from the step goes RED rather than silently loosening
+    # the ratchet.
     "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
-    "--cov-fail-under=90.74 tests",
+    "--cov-report=json:cov.json --cov-fail-under=90.89 tests",
+    "python scripts/check_coverage_slack.py --json cov.json",
     # entry-point smokes need the console scripts installed; locally the same
     # surface is exercised by tests/test_cli.py (xdna-npu) and
     # tests/test_engine_cli.py (xdna-embed).
@@ -400,6 +404,22 @@ def test_ci_run_parser_sees_every_step_shape():
     ]
     real = ci_run_values(ci_workflow())
     assert len(real) == 7, real  # 3 lint + 4 test-job run steps, in order
+
+
+# ── the coverage floor: value, measurement, freshness wiring ───────────────
+
+# The slack unit (#134) has ONE home: scripts/check_coverage_slack.py. The
+# tests import it rather than restating a number, because a tolerance written
+# twice is the first thing to drift -- the floor test below uses it to decide
+# how far the measurement line may sit from the floor literal, and a re-typed
+# 0.05 there would eventually disagree with the CI step it mirrors.
+sys.path.insert(0, str(REPO / "scripts"))
+import check_coverage_slack as checker  # noqa: E402 -- needs the path insert
+
+def one_statement_pt(stmts: int) -> float:
+    """The script's unit, re-derived for a given denominator (same formula
+    the script uses: 100 / num_statements)."""
+    return 100.0 / stmts
 
 
 # ── the rationale's home: below the managed block ───────────────────────────
@@ -536,21 +556,52 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
         "fact)"
     )
     (path, lineno, meas_value, covered, stmts) = measurements[0]
-    assert meas_value == live, (
-        f"measurement line {path}:{lineno} says {meas_value} but ci.yml runs "
-        f"{live}"
-    )
     assert stmts > covered > 0, (
         f"implausible counts ({covered} of {stmts}) at {path}:{lineno}"
     )
-    # coverage's own formula (results.py:340 is `(100.0 * n) / d`), so the
-    # derive cannot disagree with the tool at an exact .xx5 tie.
-    derived = round((100.0 * covered) / stmts, decimals)
-    assert derived == float(live), (
+    # The counts must derive to the value the line STATES (line self-consistency;
+    # coverage's own formula, results.py:340 is `(100.0 * n) / d`, so the
+    # derive cannot disagree with the tool at an exact .xx5 tie).
+    meas_decimals = len(meas_value.split(".")[1]) if "." in meas_value else 0
+    derived = round((100.0 * covered) / stmts, meas_decimals)
+    assert derived == float(meas_value), (
         f"{path}:{lineno} counts ({covered} of {stmts}) derive to {derived}, "
-        f"not the floor ci.yml runs ({live}); ci.yml's comment sends the next "
-        "person to compute the floor FROM these counts, so a stale count pair "
-        "leads them to the wrong number"
+        f"not the measurement the line states ({meas_value}); ci.yml's comment "
+        "sends the next person to compute the floor FROM these counts, so a "
+        "stale count pair leads them to the wrong number"
+    )
+    # Floor vs measurement: the FRESHNESS half (#134), run through the SCRIPT's
+    # own comparison rather than re-derived here -- the slack unit has one home
+    # in scripts/check_coverage_slack.py, and a tolerance typed twice is the
+    # first thing to drift. Before #134 this test asserted `meas_value == live`
+    # exactly, which made the prose and the gate agree on a number that was
+    # itself 0.16 pt under the measurement -- agreement is not freshness. Now:
+    # the floor may sit AT or one statement under the measurement, and NOT
+    # above it (that direction the step's own gate already enforces).
+    ok, msg = checker.check(
+        ci_workflow(),
+        {
+            "num_statements": stmts,
+            "missing_lines": stmts - covered,
+            "percent_covered": (100.0 * covered) / stmts,
+        },
+    )
+    assert ok, (
+        f"ci.yml's floor literal and its own measurement line fail #134's "
+        f"slack check: {msg}"
+    )
+    # The step must actually RUN the slack check, not just carry the floor:
+    # the whole point of #134 is that the freshness half lives in CI, and a
+    # step that quietly drops the chained call loosens the ratchet invisibly
+    # (checks shift, never vanish).
+    slack_calls = [
+        s for s in ci_run_values(ci_job_lines(ci_workflow(), "test"))
+        if "check_coverage_slack" in s
+    ]
+    assert slack_calls, (
+        "ci.yml's test job no longer runs scripts/check_coverage_slack.py: the "
+        "floor's freshness half is gone, and every stale-low floor this repo "
+        "has ever shipped (65 / 79 / 90.06) would pass CI green again"
     )
     assert not cfgs, (
         f"a SECOND enforcement home appeared: {cfgs}. pytest-cov adopts a "

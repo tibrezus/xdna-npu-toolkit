@@ -13,3 +13,4 @@ original-*-signature.txt
 .coverage
 .coverage.*
 htmlcov/
+cov.json
