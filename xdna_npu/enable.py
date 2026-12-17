@@ -106,7 +106,7 @@ def set_power_mode(mode: str = "performance") -> str:
     _ensure_root(f"setting NPU power mode to {mode}")
     # Find the device BDF (one home: _parse_bdf/_BDF_RE above).
     try:
-        r = subprocess.run([xrt_smi, "examine"], capture_output=True, text=True,
+        r = subprocess.run([xrt_smi, "examine"], capture_output=True, text=True,  # noqa: S603 -- argv[0]=shutil.which('xrt-smi') absolute (S607 pass) + fixed `examine`
                            timeout=PROBE_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
         # DeviceOperationError, not plain RuntimeError: a wedged amdxdna is the
@@ -122,7 +122,7 @@ def set_power_mode(mode: str = "performance") -> str:
     if bdf:
         cmd += ["-d", bdf]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True,
+        res = subprocess.run(cmd, capture_output=True, text=True,  # noqa: S603 -- same absolute xrt_smi; args = fixed `configure --pmode` + the mode argument THIS function takes (caller-supplied power mode string, not a path/binary) + a BDF parsed from the probe's own stdout
                              timeout=XRT_SMI_CONFIGURE_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
         # Same category: a wedged SET_STATE is the device refusing/failing the

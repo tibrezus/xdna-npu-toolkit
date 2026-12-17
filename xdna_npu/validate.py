@@ -64,7 +64,7 @@ def _pacman_installed(pkg: str) -> bool | None:
     pacman = shutil.which("pacman")
     if pacman:
         try:
-            return subprocess.run(
+            return subprocess.run(  # noqa: S603 -- argv[0]=shutil.which('pacman') absolute (S607 decoy guard) + `-Q <pkg>` where pkg is a module constant
                 [pacman, "-Q", pkg], capture_output=True, text=True,
                 timeout=PROBE_TIMEOUT).returncode == 0
         except subprocess.TimeoutExpired:
@@ -118,7 +118,7 @@ def _xrt_plugin_loadable(xrt_smi: str | None = None,
         ldd = shutil.which("ldd")
         probe = [ldd or "ldd", "-r", XRT_PLUGIN]
     try:
-        r = subprocess.run(probe, capture_output=True,
+        r = subprocess.run(probe, capture_output=True,  # noqa: S603 -- argv[0]=shutil.which('ldd') or the literal fallback (which()->None arm), args = fixed `-r` + the pinned XRT_PLUGIN path constant
                            text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
         # "could not conclude" must stay distinguishable from "concluded ok":

@@ -216,7 +216,7 @@ def cpu_python_with_transformers() -> str:
             continue
         seen.add(py)
         try:
-            r = subprocess.run([py, "-c", "import transformers, onnxruntime"],
+            r = subprocess.run([py, "-c", "import transformers, onnxruntime"],  # noqa: S603 -- argv[0]=py candidate from the pinned candidate globs (absolute interpreter paths), fixed `-c` import probe
                                capture_output=True, timeout=IMPORT_PROBE_TIMEOUT)
             if r.returncode == 0:
                 return py
@@ -282,7 +282,7 @@ def run_on_npu(text: str, cfg: EmbedConfig, python: str | None = None) -> EmbedR
     # the text through; the model dir is expected to bundle the tokenizer too.
     tokenizer_script = _tokenizer_run_script(cfg)
     full = tokenizer_script + "\n" + script + "\n" + _embed_call_script()
-    proc = subprocess.run([python, "-c", full, text], capture_output=True,
+    proc = subprocess.run([python, "-c", full, text], capture_output=True,  # noqa: S603 -- argv[0]=validated python; `-c` literal + the text to embed as a separate argv element (data, never a path/binary)
                           text=True, env=env, timeout=MODEL_RUN_TIMEOUT)
     return _parse_embed_run(proc, text, device="NPU")
 
@@ -313,7 +313,7 @@ def run_on_cpu(text: str, model_onnx: str, *, tokenizer_dir: str | None = None,
         return EmbedResult(text=text, device="CPU",
                            error=f"ONNX model not found: {model_onnx}")
     script = _cpu_embed_script(model_onnx, tokenizer_dir)
-    proc = subprocess.run([python, "-c", script, text], capture_output=True,
+    proc = subprocess.run([python, "-c", script, text], capture_output=True,  # noqa: S603 -- same shape as :285 -- text passed as argv data
                           text=True, timeout=MODEL_RUN_TIMEOUT)
     return _parse_embed_run(proc, text, device="CPU")
 

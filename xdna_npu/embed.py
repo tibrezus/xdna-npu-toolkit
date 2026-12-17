@@ -151,7 +151,7 @@ def find_python312() -> str | None:
     system_py = shutil.which("python3.12")
     if system_py:
         try:
-            out = subprocess.run([system_py, "--version"], capture_output=True,
+            out = subprocess.run([system_py, "--version"], capture_output=True,  # noqa: S603 -- argv[0]=shutil.which('python3.12') absolute (S607 pass) + a fixed --version probe
                                  text=True, timeout=PROBE_TIMEOUT)
             version = (out.stdout + out.stderr).strip().split(" ")[-1]
             if version.startswith("3.12"):
@@ -169,7 +169,7 @@ def find_python312() -> str | None:
             # S607 (#96): `uv` was already resolved to an absolute path above
             # -- invoke THAT, not the bare name (which would re-race $PATH
             # and let a decoy `uv` answer for the real one).
-            base = subprocess.run([uv, "python", "dir"],
+            base = subprocess.run([uv, "python", "dir"],  # noqa: S603 -- argv[0]=shutil.which('uv') absolute (S607 pass) + fixed `python dir` subcommand
                                   capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             # Missing uv (OSError) or a hung probe (SubprocessError) means
@@ -183,7 +183,7 @@ def find_python312() -> str | None:
 
 def site_packages_of(python: str) -> str | None:
     try:
-        out = subprocess.run([python, "-c", "import site;print(site.getsitepackages()[0])"],
+        out = subprocess.run([python, "-c", "import site;print(site.getsitepackages()[0])"],  # noqa: S603 -- argv[0]=the validated interpreter path (find_python312 output), fixed `-c` site-probe script
                              capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
         return out or None
     except (OSError, subprocess.SubprocessError):
@@ -252,7 +252,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
                             .replace("'CACHE'", repr(str(Path(tmp) / "ep-cache")))
     try:
         try:
-            proc = subprocess.run([python, "-c", script],
+            proc = subprocess.run([python, "-c", script],  # noqa: S603 -- argv[0]=validated interpreter, `-c` script is an in-process literal (EP probe fragment), args are local tmp paths
                                   capture_output=True, text=True, env=env, timeout=240)
         except subprocess.TimeoutExpired:
             msgs.append(f"EP probe timed out after 240 s (VitisAI EP hung under {python}?).")
