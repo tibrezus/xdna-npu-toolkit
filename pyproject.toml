@@ -101,7 +101,7 @@ packages = ["xdna_npu", "engine", "serve"]
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "PTH", "RUF100", "S110", "S112", "SIM105", "S607"]  # widened one group per PR (#96: PTH, #129: RUF100)
+select = ["E4", "E7", "E9", "F", "PTH", "RUF100", "S110", "S112", "SIM105", "S607", "BLE001"]  # widened one group per PR (#96: PTH, #129: RUF100, #146: BLE001)
 
 [tool.ruff.lint.per-file-ignores]
 # Scope, not an exemption. PTH's enforcement target is production code

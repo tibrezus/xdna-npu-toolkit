@@ -156,7 +156,7 @@ class BatchWorker:
             # blind: one poisoned batch must not kill the worker thread;
             # the exception is TRANSPORTED to each awaiting caller via
             # fut.set_exception, not swallowed
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                 self.metrics.observe(len(all_texts), 0.0, ok=False)
                 for _, fut in items:
                     if fut is not None:
@@ -264,7 +264,7 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                 # blind: a deep health probe runs arbitrary backend code;
                 # any failure IS the "degraded" answer, with the reason
                 # preserved in the 503 body
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                     return _send(self, 503, {"status": "degraded", "error": str(e)})
             if path == "/metrics":
                 snap = pool.metrics.snapshot()
@@ -337,7 +337,7 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                 worker, spec = pool.get(alias, backend)
             # blind: model/backend load runs arbitrary HF/torch code; any
             # failure is a 503 whose body carries the reason verbatim
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                 return _err(self, 503,
                             f"cannot load model/backend '{alias}/{backend}': {e}",
                             "service_unavailable")
@@ -347,7 +347,7 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
             # blind: inference runs arbitrary backend code; the 500 body
             # carries the reason verbatim (also the future transport from
             # the batch worker)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                 return _err(self, 500, f"inference failed: {e}", "inference_error")
 
             fmt = body.get("encoding_format", "float")

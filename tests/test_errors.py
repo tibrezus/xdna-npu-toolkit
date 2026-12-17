@@ -172,7 +172,7 @@ def _is_exc_base(name: str, imports: dict[str, str] | None = None,
     mod, _, attr = name.rpartition(".")
     try:
         obj = getattr(importlib.import_module(mod), attr)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- the catch IS the lookup's failure mode (any import/attr error means "cannot resolve, seed conservatively"); dev-tree AST helper, not product surface, so no record is owed -- the guard tests in THIS file pin the seeding behaviour
         return True       # unresolvable -> seed conservatively
     return isinstance(obj, type) and issubclass(obj, BaseException)
 
