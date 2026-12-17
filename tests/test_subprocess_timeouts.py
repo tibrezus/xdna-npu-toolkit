@@ -1071,7 +1071,12 @@ def test_partial_path_guard_catches_the_variable_form_ruff_misses(tmp_path):
          '    def inner():\n        x = ["rocminfo"]\n'
          '        subprocess.run(x)\n', True),
     ]
-    for rel, src, bad in cases:
+    # `_bad`: the tuple slot is the case table's DATA SHAPE (rel, src,
+    # expected-flagged); the loop body writes the fixture files and the
+    # expectations are consumed by the comprehensions BELOW, so this loop
+    # control really is unused (ruff's B007, #150). The underscore is the
+    # convention, NOT a deletion: the arity is load-bearing.
+    for rel, src, _bad in cases:
         f = tmp_path / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(src)
