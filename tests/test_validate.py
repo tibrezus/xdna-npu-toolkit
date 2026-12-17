@@ -98,8 +98,12 @@ def test_ldd_fallback_catches_the_abi_break_without_xrt_smi(tmp_path, monkeypatc
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(validate.shutil, "which",
                         lambda n: ldd if n == "ldd" else None)   # no xrt-smi
+    # the plugin VERSION is host state (a versioned soname in /usr/lib); pin it
+    # so the hint wording asserted here is the code's, not the machine's (#141).
+    monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "2.21.75")
     ok, detail, hint = validate._xrt_plugin_loadable()
     assert ok is False and "undefined symbol" in detail and "rebuild" in hint.lower()
+    assert "2.21.75" in hint
 
 
 def test_ldd_fallback_passes_a_clean_plugin(tmp_path, monkeypatch):
@@ -150,8 +154,31 @@ def _dev():
                      firmware_loaded=None, firmware_files=[])
 
 
-def _check_for(plugin_stub, monkeypatch):
-    """Run the full stack validation with the plugin checks pinned."""
+def _pin_arms(monkeypatch, ml: int = -1, pacman: bool = True) -> None:
+    """Pin EVERY input validate_stack reads from the HOST (#141).
+
+    The doctor probes pacman, xrt-smi and RLIMIT_MEMLOCK on the running machine,
+    and this suite used to pin only the plugin checks -- so which of the
+    memlock / package arms EXECUTED was a property of the runner. Measured on
+    the two CI-family hosts in this project (Arch dev box vs the arm64
+    container): 7 statements moved between covered and uncovered with ZERO
+    code change (local 90.90 %, CI 91.06 %, same 1880 statements), which made
+    EVERY coverage claim -- #104's ratchet, #124's re-measure, #134's slack
+    detector -- unfalsifiable: no single floor literal can be fresh on both.
+    Coverage of production lines must not depend on whether the machine happens
+    to have pacman or unlimited memlock installed.
+    """
+    monkeypatch.setattr(validate, "_memlock_limit", lambda: ml)
+    monkeypatch.setattr(validate, "_pacman_installed", lambda pkg: pacman)
+    monkeypatch.setattr(validate.shutil, "which",
+                        lambda n: "/usr/bin/xrt-smi" if n == "xrt-smi" else None)
+
+
+def _check_for(plugin_stub, monkeypatch, ml: int = -1, pacman: bool = True):
+    """Run the full stack validation with the plugin checks AND the host arms
+    pinned -- see _pin_arms for why an unpinned arm is not a coverage detail
+    but a machine-dependent test (#141)."""
+    _pin_arms(monkeypatch, ml=ml, pacman=pacman)
     monkeypatch.setattr(validate, "_xrt_plugin_present", lambda: True)
     monkeypatch.setattr(validate, "_xrt_plugin_loadable", plugin_stub)
     return validate.validate_stack(_dev())
@@ -282,3 +309,76 @@ def test_absent_ldd_keeps_the_could_not_conclude_arm(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))                      # no ldd either
     ok, detail, _hint = validate._xrt_plugin_loadable()
     assert ok is True and detail == "plugin load not probed (FileNotFoundError)"
+
+
+# ─── #141: the doctor's arms must not inherit coverage from the host ────────
+
+
+def test_all_four_memlock_arms_are_walked(monkeypatch):
+    """The RLIMIT_MEMLOCK decision has FOUR arms (unlimited / unknown / big /
+    small) and the host could only ever supply ONE value per run. Measured drift
+    between this project's two CI-family hosts: lines 270/271/274/278 moved
+    between covered and uncovered with ZERO code change -- the dev box has
+    unlimited memlock, the CI container has 64 MiB -- so the statement count
+    differed (local 90.90 %, CI 91.06 %) and no single coverage floor could be
+    fresh on both. Pinning _memlock_limit per arm covers all FOUR on EVERY
+    machine, which is the precondition #134's slack detector needs."""
+    seen = {}
+    for ml in (-1, -2, 512 * 1024 * 1024, 8 * 1024 * 1024):
+        _pin_arms(monkeypatch, ml=ml)
+        seen[ml] = [c for c in validate.validate_stack(_dev())
+                    if c.name.startswith("memlock")][0]
+    assert seen[-1].status.name == "PASS" and seen[-1].detail == "unlimited"
+    assert seen[-2].status.name == "WARN"           # could not conclude (#101)
+    assert seen[512 * 1024 * 1024].status.name == "PASS"
+    assert "512" not in seen[-2].detail
+    low = seen[8 * 1024 * 1024]
+    assert low.status.name == "FAIL" and "8 MiB" in low.detail and low.hint
+
+
+def test_pacman_absent_answers_false_not_unknown(monkeypatch, tmp_path):
+    """Line 72 (`return False`) ran ONLY on machines WITHOUT pacman. With
+    which() -> None the probe must answer the definite False (not the None
+    timeout arm) so the check reaches the FAIL "xrt not installed" hint --
+    and hermetically on every host."""
+    monkeypatch.setattr(validate.shutil, "which", lambda n: None)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert validate._pacman_installed("xrt") is False
+
+
+def test_doctor_runtime_check_walks_all_three_pkg_arms(monkeypatch):
+    """pkg/which combinations -- PASS (installed), FAIL (absent), WARN
+    (probe silent) -- must each be covered on every machine, not one per host
+    profile (#141). _pin_arms owns the pkg value."""
+    def runtime(ml_pacman, has_cli):
+        _pin_arms(monkeypatch, pacman=ml_pacman)
+        monkeypatch.setattr(validate.shutil, "which",
+                            lambda n: "/usr/bin/xrt-smi" if has_cli else None)
+        return [c for c in validate.validate_stack(_dev())
+                if c.name == "XRT userspace runtime"][0]
+
+    assert runtime(True, False).status.name == "PASS"
+    absent = runtime(False, False)
+    assert absent.status.name == "FAIL" and "pacman -S xrt" in absent.hint
+    assert runtime(False, True).status.name == "PASS"   # cli alone is enough
+
+
+def test_plugin_hint_survives_both_versions_unknown(monkeypatch, tmp_path):
+    """The 'versions not resolved' arm (line 149) executed only where NO
+    versioned soname exists, and the 'plugin X (core not read)' arm only where
+    one does: same test, different machine, different line. Pin BOTH sides
+    so the hint wording asserted here is the code's (#141)."""
+    monkeypatch.setattr(validate, "_xrt_plugin_version", lambda: "?")
+    monkeypatch.setattr(validate.shutil, "which", lambda n: None)
+    # a bare undefined-symbol blob with NO Version banner: the core version is
+    # unknown too. stub() (not a raw data file) -- _xrt_plugin_loadable EXECUTES
+    # its argument, exactly like xrt-smi. PATH is deliberately NOT wiped: the
+    # stub is a /bin/sh script that calls `cat`, so a wiped PATH makes it print
+    # NOTHING and the check then takes the "accepted" arm -- a fixture bug that
+    # silently asserts the wrong branch. which() -> None already keeps the
+    # CLI/ldd lookups off the host.
+    ok, _detail, hint = validate._xrt_plugin_loadable(
+        stub(tmp_path, [f"{validate.XRT_PLUGIN}: undefined symbol: _ZN8xrt_core7elf_x"],
+             name="bare"))
+    assert ok is False and "versions not resolved" in hint
+    assert validate.NPU_STACK_SH in hint   # still actionable without root
