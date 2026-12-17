@@ -250,7 +250,7 @@ def _bench_one_inproc(b, spec, sizes, sample, compiled: bool = False):
         eng.warmup()
     # blind: benching a backend runs arbitrary model/init code; "unavailable"
     # is the row, the reason goes into the printed row itself
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
         return [f"{b:<14} {'-':>6} {'-':>9} {'-':>9}  (unavailable: {str(e)[:30]})"]
     for n in sizes:
         texts = [sample] * n

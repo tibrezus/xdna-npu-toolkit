@@ -617,7 +617,7 @@ class AutoBackend:
                 # blind: third-party backend init fails in ANY way (torch
                 # asserts, HF downloads, device refusals); "unavailable" is
                 # the verdict and the reason+error go to stderr
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                     sys.stderr.write(f"[auto] {name} unavailable ({e}); skipping\n")
                     continue
             try:
@@ -633,7 +633,7 @@ class AutoBackend:
                 measured.append((name, statistics.median(ts), eng))
             # blind: measuring a candidate runs arbitrary model code; any
             # failure means "candidate unusable", the reason+error go to stderr
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                 sys.stderr.write(f"[auto] {name} probe failed ({e}); skipping\n")
         if not measured:
             return "cpu"
@@ -662,7 +662,7 @@ class AutoBackend:
             # blind: degrade-don't-raise contract -- a device/adapter
             # failure must fall back to a correct CPU answer, not kill the
             # request; reason+error go to stderr and _last_choice flips
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
                 sys.stderr.write(f"[auto] {name} failed ({e}); falling back\n")
                 self._pool.pop(name, None)
                 self._choice = "cpu"
