@@ -33,6 +33,8 @@ Two structural facts this file pins (both measured, not assumed):
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -402,8 +404,24 @@ def test_ci_run_parser_sees_every_step_shape():
         "echo inline",
         "echo folded",
     ]
-    real = ci_run_values(ci_workflow())
-    assert len(real) == 7, real  # 3 lint + 4 test-job run steps, in order
+    # Counted BY job, not hard-coded: a literal total step count goes stale on
+    # the PR that adds a step (this file's history: 4 -> 5 at #134 -> 7) and the
+    # equality then stops being the guard it looks like. Every job in the
+    # workflow is listed, so a job whose steps go unasserted is itself a failure
+    # -- that is what "no step is invisible" means in practice. Jobs are read
+    # from under the `jobs:` key (a bare `^  name:$` scan also catches `on:`'
+    # children like `push:`).
+    jobs_block = ci_workflow().split("\njobs:\n", 1)[1]
+    jobs = [m.group(1) for m in
+            re.finditer(r"^  ([a-z][a-z-]*):$", jobs_block, re.MULTILINE)]
+    assert jobs == ["lint", "test", "floor-band"], jobs
+    per_job = {job: len(ci_run_values(ci_job_lines(ci_workflow(), job)))
+               for job in jobs}
+    assert per_job == {"lint": 3, "test": 4, "floor-band": 2}, per_job
+    assert len(ci_run_values(ci_workflow())) == sum(per_job.values()), (
+        "a run step lives outside the listed jobs: the per-job counts above "
+        "silently under-read the workflow"
+    )
 
 
 # ── the coverage floor: value, measurement, freshness wiring ───────────────
@@ -753,4 +771,67 @@ def test_every_rule_code_named_by_a_test_is_selected_by_ruff():
         "silently, and inline `# noqa: PTHxxx -- <reason>` leaves are the "
         "single enforced home for the unsuitable PTH sites (#127), so 12+ "
         "directives depend on this rule staying on."
+    )
+
+
+def test_the_floor_band_job_runs_PYPROJECTS_FLOOR_NOT_A_GUESSED_ONE():
+    """#138: the runtime half of the floor claim lives in ci.yml's `floor-band`
+    job -- the test job runs 3.12, so "the suite COLLECTS at the declared floor"
+    is only verifiable where a floor interpreter actually starts. The job must
+    not hardcode `3.9`: #94's rule is one home per fact, and the floor's home is
+    pyproject's `requires-python`, so the step READS it. This test proves the
+    READ works -- it RUNS the step's own grep against the real pyproject.toml
+    and compares with the parsed floor -- because a grep that silently matches
+    NOTHING yields an EMPTY version, and `uv venv --python ""` is the kind of
+    failure that reads like an environment glitch, not a broken pin (#138's
+    own root cause was prose+config agreeing on a floor that was never RUN)."""
+    job = ci_job_lines(ci_workflow(), "floor-band")
+    steps = ci_run_values(job)
+    assert len(steps) == 2, steps  # uv provisioning + the floor run step
+    run = "\n".join(steps)
+    literals = re.findall(r"--python\s+['\"]?3\.\d+", run)
+    assert not literals, (
+        f"floor-band hardcodes an interpreter ({literals}): the floor's home is "
+        f"pyproject requires-python; re-read this pin if the floor moves"
+    )
+
+    m = re.search(
+        r"grep -oP '(?P<pat>\^[^\n]*requires-python[^\n]*)' pyproject\.toml", run
+    )
+    assert m, (
+        "no grep extracting `requires-python` from pyproject.toml in the "
+        f"floor-band step: the interpreter is no longer tied to the declared "
+        f"floor:\n{run}"
+    )
+    # RUN the step's grep against the real file -- a grep matching nothing is
+    # how this whole class of pin dies silently (empty version, odd error).
+    grep = shutil.which("grep")
+    assert grep, "no grep on PATH: this guard cannot run the step's read"
+    proc = subprocess.run(
+        [grep, "-oP", m.group("pat"), "pyproject.toml"],
+        cwd=str(REPO), capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"the floor-band step's grep finds nothing in pyproject.toml "
+        f"(rc={proc.returncode}): floor=$(empty) -- fix the grep, "
+        "not the pyproject"
+    )
+    from test_packaging import _declared_floor_str  # one home for the read
+
+    assert proc.stdout.strip() == _declared_floor_str().lstrip(">="), (
+        f"floor-band grep yields {proc.stdout.strip()!r} but pyproject's "
+        f"requires-python is {_declared_floor_str()!r} -- the job runs a "
+        "different interpreter than the declared floor"
+    )
+    # the job must RUN the suite, not only collect it: collection catches
+    # import-time PEP 604 breakage, but #115/#138's class of defect is a
+    # CLAIM that is never executed at all -- `--collect-only` is that half.
+    # The floor venv's interpreter, invoked as `-m pytest tests` (NOT the bare
+    # console script, NOT --collect-only): #111's mechanism -- the -m form from
+    # the checkout root is what puts the working tree ahead of the installed
+    # copy, so the floor run exercises THIS tree the same way the 3.12 job does.
+    assert re.search(r"python\"?\s+-m pytest -q tests\b(?!\s*--collect-only)", run), (
+        "floor-band does not run the full suite with `python -m pytest -q tests` "
+        "on the floor interpreter (a bare `pytest`, or --collect-only, is not the "
+        "suite and not the #111 invocation shape)"
     )

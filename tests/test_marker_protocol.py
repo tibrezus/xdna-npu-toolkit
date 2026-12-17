@@ -21,6 +21,9 @@ Method:
     a desync.
 """
 
+from __future__ import annotations  # PEP 604 unions at lines 40/104 are EVALUATED
+# at def time on 3.9, the declared floor (#138): the suite must COLLECT on the floor,
+# not just the shipped packages.
 import ast
 import inspect
 import io

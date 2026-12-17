@@ -31,6 +31,8 @@ Usage:  scripts/check_doc_citations.py [DOC ...]   (default CONTEXT.md + docs/ad
 Exit 0 when every citation resolves; exit 1 printing one line per failure.
 """
 
+from __future__ import annotations  # PEP 604 union at line 134: CI runs this script on
+# the interpreter that runs the suite, whose floor band is 3.9 (#138)
 import argparse
 import ast
 import re

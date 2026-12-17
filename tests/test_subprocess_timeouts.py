@@ -19,6 +19,7 @@ are frozen measurement records, ADR-0001; tests may stay unbounded).
 
 No device, no root, no real subprocess: every test stubs the launch.
 """
+from __future__ import annotations  # PEP 604 union at line 726 breaks 3.9 collection (#138)
 import ast
 import os
 import pathlib
