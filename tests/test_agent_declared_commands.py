@@ -316,7 +316,7 @@ CI_ONLY_TEST_STEPS = {
     # deleting it from the step goes RED rather than silently loosening
     # the ratchet.
     "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
-    "--cov-report=json:cov.json --cov-fail-under=90.89 tests",
+    "--cov-report=json:cov.json --cov-fail-under=91.32 tests",
     "python scripts/check_coverage_slack.py --json cov.json",
     # entry-point smokes need the console scripts installed; locally the same
     # surface is exercised by tests/test_cli.py (xdna-npu) and
@@ -589,6 +589,29 @@ def test_the_floor_has_one_value_and_one_measurement_across_every_home():
     assert ok, (
         f"ci.yml's floor literal and its own measurement line fail #134's "
         f"slack check: {msg}"
+    )
+    # The DERIVATION, not just the band: the literal must be the raw quotient
+    # TRUNCATED to two decimals (never rounded -- a rounded-up literal exits 0
+    # because `should_fail_under` compares the ROUNDED total, yet prints
+    # `not reached` in the same step, mechanic (c)), stepped down 0.01 once when
+    # the truncated value ends in a trailing zero (mechanic (b): float("90.90")
+    # is 90.9 and silently gates at ONE decimal). Measured on this repo's 1717-
+    # of-1880 total: 91.32978 truncates to 91.32 (no trailing zero, kept); a
+    # `91.33` literal exits 0 AND prints FAIL. Enforcing the formula here is
+    # what stops the floor from creeping into the rounding band on a re-measure
+    # PR that only re-types a number.
+    raw = (100.0 * covered) / stmts
+    truncated = int(raw * 100) / 100.0
+    expected = truncated - 0.01 if f"{truncated:.2f}".endswith("0") else truncated
+    assert abs(float(live) - round(expected, 2)) < 1e-9, (
+        f"ci.yml's floor {live} is not the measurement's truncation: {covered} "
+        f"of {stmts} stmts = {raw:.5f} truncates to {truncated:.2f}"
+        + (" and steps down to "
+           f"{truncated - 0.01:.2f} (trailing zero)" if f"{truncated:.2f}".endswith("0")
+           else "")
+        + f", i.e. {expected:.2f}. Rounding up instead puts the literal ABOVE "
+        "the raw total, where the gate passes on the rounded compare while the "
+        "banner prints `not reached` -- a FAIL line in a GREEN job."
     )
     # The step must actually RUN the slack check, not just carry the floor:
     # the whole point of #134 is that the freshness half lives in CI, and a

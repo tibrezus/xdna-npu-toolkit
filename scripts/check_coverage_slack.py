@@ -30,9 +30,14 @@ data (the chain below shows how CI does it):
     python -m coverage json -o cov.json -q && python scripts/check_coverage_slack.py
 
 Exit 1 means: raise the floor literal in ci.yml (and its prose home, and
-AGENTS.md's) to the highest value at most the measurement that does NOT end in a
-trailing zero -- `float("90.90")` is `90.9`, which silently gates at ONE decimal
-(see ci.yml's mechanic (b)).
+AGENTS.md's). Derive it by TRUNCATING the measurement to the literal's decimal
+count -- NEVER rounding it up: a rounded-up literal sits above the raw total, so
+coverage's exit gate still passes (it compares the ROUNDED total, mechanic (c))
+while the banner prints a FAIL inside a green step. Measured: a `91.33` literal
+against a 91.32978 total exits 0 and prints "not reached"; the truncated `91.32`
+agrees with both comparators. Then apply mechanic (b): if the truncated value
+ends in a trailing zero -- `float("90.90")` is `90.9`, silently gating at ONE
+decimal -- step down one more 0.01.
 """
 
 from __future__ import annotations
@@ -86,6 +91,26 @@ def check(workflow_text: str, totals: dict) -> tuple[bool, str]:
     one_statement = 100.0 / stmts
     slack = measured - floor
     counts = f"({covered} of {stmts} stmts)"
+    if floor > measured:
+        # STRICT, not comparator-matched. `should_fail_under` is
+        # `round(total, p) < fail_under`, so a literal just ABOVE the raw total
+        # still EXITS 0 (round(91.32978, 2) == 91.33) while the same step's
+        # banner prints "not reached" -- a FAIL line inside a GREEN job. Tolerating
+        # that would be a gate that cries wolf on correct-looking logs, and this
+        # repo's rule is that such gates get ignored. So the literal must sit AT
+        # or BELOW the raw quotient, which makes the derivation TRUNCATION --
+        # never rounding up (measured on this repo's own 1717-of-1880 total: a
+        # `91.33` literal exits 0 and prints FAIL; `91.32` exits 0 and prints
+        # "reached").
+        return False, (
+            f"floor {floor} sits ABOVE the raw measurement {measured:.5f}% "
+            f"{counts}: the exit gate compares coverage's ROUNDED total so it "
+            f"passes ({round(measured, len(found[0].split('.')[-1]) or 0)} >= "
+            f"{floor}) while the SAME step prints `not reached` -- a FAIL line "
+            "in a GREEN job. Derive the literal by TRUNCATION of the raw quotient "
+            "(100 * covered / statements), never rounding up, then step down 0.01 "
+            "once if it ends in a trailing zero (mechanic (b))."
+        )
     if slack > one_statement:
         return False, (
             f"coverage floor is STALE: measured {measured:.2f}% {counts} but "
@@ -93,21 +118,15 @@ def check(workflow_text: str, totals: dict) -> tuple[bool, str]:
             f"headroom, more than one statement ({one_statement:.4f} pt). "
             "A ratchet with this much headroom bites nothing: at floor 65 "
             "deleting a 13.7% test file still passed (#104 review finding 4). "
-            "Raise the floor literal to the highest value at most the "
-            "measurement that does NOT end in a trailing zero "
-            "(float('90.90') is 90.9, which silently gates at ONE decimal -- "
-            "ci.yml's mechanic (b)) and re-run the local mirror."
-        )
-    if slack < 0:
-        return False, (
-            f"measurement {measured:.2f}% is BELOW the floor {floor}: the "
-            f"--cov-fail-under gate should have failed the run first -- the "
-            f"two comparators disagree, check `precision` (ci.yml's mechanic "
-            f"(a)/(c))"
+            "Raise the floor literal to the raw measurement TRUNCATED to two "
+            "decimals (stepping down 0.01 once if that ends in a trailing zero: "
+            "float('90.90') is 90.9, which silently gates at ONE decimal -- "
+            "mechanic (b)) and re-run the local mirror."
         )
     return True, (
-        f"floor {floor} is within one statement ({one_statement:.4f} pt) of "
-        f"the measurement {measured:.2f}% {counts}"
+        f"floor {floor} is fresh: at or within one statement "
+        f"({one_statement:.4f} pt) below the measurement {measured:.2f}% "
+        f"{counts}"
     )
 
 

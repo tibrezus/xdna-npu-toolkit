@@ -62,17 +62,21 @@ jobs:
       # `engine/cli.py` (the shipped `xdna-embed` layer, at 52 % on this tree --
       # 109 of 229 statements unexecuted, measured with the same command before
       # this change; it read 48 % on the older tree #119 was filed against).
-      # TOTAL is now 90.90 % (1709 of 1880 stmts), re-measured with this exact
+      # TOTAL is now 91.33 % (1717 of 1880 stmts), re-measured with this exact
       # command ON the rebased tree that carries it: the denominator moves with
       # every PR that adds production code, so a floor drafted on an older tree
       # is already stale when it lands (that is how 79 drifted 2.4 pt). That
       # line is the ONLY place besides the step below stating the live measurement
       # and its counts; every other sentence here is a rule or a history note.
-      # It states the MEASUREMENT, not the floor: the floor literal is the highest
-      # value at most the measurement that survives mechanic (b), so this tree
-      # measures 90.90 (float("90.90") is 90.9, which would silently gate at ONE
-      # decimal) and the step runs 90.89. The agreement between the two, and
-      # between all the prose homes, is ENFORCED, not aspirational -- see
+      # It states the MEASUREMENT, not the floor. The floor literal is the
+      # measurement TRUNCATED to two decimals and then stepped down 0.01 if that
+      # value ends in a trailing zero -- never rounded up: a literal ABOVE the
+      # raw total exits 0 (the exit gate compares coverage's ROUNDED total) while
+      # the banner prints "not reached" in the same green step, so a literal must
+      # agree with BOTH comparators (mechanics (c) and (b), measured below). This
+      # tree's raw quotient is 91.32978, hence the literal 91.32. The agreement
+      # between the measurement line, the literal and the prose homes is ENFORCED,
+      # not aspirational -- see
       # tests/test_agent_declared_commands.py::
       #   test_the_floor_has_one_value_and_one_measurement_across_every_home
       #
@@ -95,9 +99,16 @@ jobs:
       # and the banner use DIFFERENT comparators: the exit gate uses coverage's
       # rounded compare, the banner compares the UNROUNDED total, so at equality
       # the banner can print "not reached" while pytest exits 0. The exit
-      # status is the fact. (d) Both percentages the step PRINTS are lossy --
-      # the TOTAL row's percentage is precision 0 and the banner's is 2 -- so
-      # derive the floor from the row's two counts instead.
+      # status is the fact -- and that is why the floor is DERIVED by TRUNCATION
+      # of the raw quotient, never by rounding it up: measured on THIS repo's own
+      # total (91.32978 = 1717 of 1880), a `91.33` literal exits 0 AND prints
+      # "Required test coverage of 91.33% not reached. Total coverage: 91.33%"
+      # -- a FAIL line inside a GREEN step; `91.32` exits 0 and prints "reached".
+      # (d) Both percentages the step PRINTS are lossy -- the TOTAL row's
+      # percentage is precision 0 and the banner's is 2 -- so derive the floor
+      # from the row's two counts instead: covered = statements - missed,
+      # raw = 100 * covered / statements, TRUNCATE raw to 2 decimals, and if
+      # that ends in a trailing zero step down another 0.01 (never up: (c)).
       #
       # The floor is RE-MEASURED on the tree that carries it after every merge;
       # it is not a value that only ever moves up. #127 deleted three COVERED
@@ -126,4 +137,4 @@ jobs:
       # floor test imports it rather than re-deriving it, so the two cannot
       # disagree about what "fresh" means. A PR that adds well-covered
       # statements now goes RED here instead of silently loosening the ratchet.
-      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=90.89 tests && python scripts/check_coverage_slack.py --json cov.json
+      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=91.32 tests && python scripts/check_coverage_slack.py --json cov.json

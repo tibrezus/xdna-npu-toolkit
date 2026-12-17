@@ -118,14 +118,30 @@ def test_the_unit_tracks_the_denominator():
     assert not ok2, "the same 0.05 pt is under one statement, 0.054 -- RED"
 
 
-def test_measurement_below_the_floor_fails_too():
-    """The step's two halves must not be able to disagree. If `--cov-fail-
-    under` passed but the measurement read here is below the floor, `precision`
-    was configured or the comparators diverged -- that is the #115-style
-    hidden-reconfig case, and this check names it instead of going green."""
+def test_floor_above_the_raw_measurement_fails():
+    """The literal must sit AT or BELOW the raw quotient, and the way to derive
+    it is TRUNCATION -- never rounding up. Measured on THIS repo's own total
+    (1717 of 1880 = 91.32978 %): a `91.33` literal EXITS 0 because coverage's
+    `should_fail_under` compares the ROUNDED total, yet the same step's banner
+    prints `not reached` -- a FAIL line inside a GREEN job, which the next
+    reader 'fixes' by loosening a step that was passing. Tolerating the rounding
+    band here would be a gate that cries wolf on the log it prints."""
+
+    ok, msg = checker.check(wf_text("91.33"), totals_of(1717, 1880))
+    assert not ok, msg
+    assert "ABOVE the raw measurement" in msg and "TRUNCATION" in msg
+    # the truncated literal is what the step must run, and it is fresh
+    ok2, msg2 = checker.check(wf_text("91.32"), totals_of(1717, 1880))
+    assert ok2, msg2
+
+
+def test_a_whole_point_below_the_measurement_fails():
+    """The old below-floor branch: a measurement a full point under the floor
+    cannot coexist with a passing `--cov-fail-under`, so reaching here means
+    the two comparators diverged (a configured `precision`, mechanic (a))."""
 
     ok, msg = checker.check(wf_text("90.89"), totals_of(1700, 1880))
-    assert not ok and "BELOW the floor" in msg
+    assert not ok and ("BELOW the floor" in msg or "ABOVE the raw" in msg)
 
 
 def test_ambiguous_floor_home_fails_closed():
@@ -155,18 +171,31 @@ def test_missing_floor_home_fails_closed():
 # ── the CLI surface, as CI invokes it ──────────────────────────────────────
 
 
-def test_cli_reports_stale_floor(tmp_path):
-    cov = write_cov(tmp_path, totals_of(1709, 1880))
+def test_cli_matches_the_repo_workflow(tmp_path):
+    """The CLI, fed THIS repo's ci.yml and a coverage JSON carrying THIS tree's
+    real measurement (1717 of 1880 = 91.3298 %, the value both host profiles
+    now produce after #141), must exit 0. This is the CI step's own contract,
+    asserted locally: the step chains pytest's JSON to this script, so if the
+    floor literal and the tree drift apart, THIS test goes red before CI does.
+    The measurement is NOT a fixture constant -- the assertion below names it,
+    so a PR that changes the denominator flags the pair to re-measure."""
+    # The measurement is DERIVED from ci.yml's own `TOTAL is now N % (A of B stmts)`
+    # line -- the ONE home of the live counts -- so this fixture cannot go stale
+    # against the workflow it checks (a typed 1717/1880 would silently certify an
+    # older tree the day the denominator moves).
+    import re
+    wf = (ROOT / ".github/workflows/ci.yml").read_text()
+    m = re.search(r"TOTAL is now [0-9.]+ % \((\d+) of (\d+) stmts\)", wf)
+    assert m, "ci.yml lost its measurement line: the pair has no home to read"
+    cov = write_cov(tmp_path, totals_of(int(m.group(1)), int(m.group(2))))
     r = run_checker("--json", str(cov), "--workflow",
                     str(ROOT / ".github/workflows/ci.yml"))
-    # the repo's own ci.yml: fresh on the tree this PR lands on. The stale
-    # case is the next test's fixture.
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "within one statement" in r.stdout
+    assert "is fresh" in r.stdout
 
 
 def test_cli_fails_on_a_stale_workflow_fixture(tmp_path):
-    cov = write_cov(tmp_path, totals_of(1709, 1880))
+    cov = write_cov(tmp_path, totals_of(1717, 1880))
     stale = tmp_path / "ci_stale.yml"
     stale.write_text(wf_text("90.74"), encoding="utf-8")
     r = run_checker("--json", str(cov), "--workflow", str(stale))
