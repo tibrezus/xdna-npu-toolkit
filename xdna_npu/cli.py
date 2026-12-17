@@ -170,7 +170,7 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
     # minutes on this machine), and the alternative to a bound is an
     # `embed-setup` that can hang forever.
     try:
-        rc = subprocess.run(
+        rc = subprocess.run(  # noqa: S603 -- installer resolved via shutil.which + pinned AMD_PKGS/numpy<2 package list (module constants): the operator's own `pip install`, no attacker-fed argv
             pip + ["numpy<2"] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS,
             timeout=INSTALL_TIMEOUT).returncode
     except subprocess.TimeoutExpired:

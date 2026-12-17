@@ -193,7 +193,7 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
         cmd.append("--compile")
         env["XDNA_TORCH_COMPILE"] = "1"
     try:
-        out = subprocess.run(cmd, env=env, capture_output=True, text=True,
+        out = subprocess.run(cmd, env=env, capture_output=True, text=True,  # noqa: S603 -- argv[0]=sys.executable (this interpreter), the rest argparse-built flags (model alias/backend validated upstream, sizes are ints re-joined from [int(s)...]) -- no caller string reaches a NEW binary; #99 timeout bound present
                              # parents[1], neither resolve() nor absolute(): no
                              # symlink resolution, no normpath -- same decision
                              # as the _frozen_seam sys.path entry.

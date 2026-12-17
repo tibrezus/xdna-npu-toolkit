@@ -55,7 +55,7 @@ def _igpu() -> tuple[str | None, str | None, set[str]]:
     lspci = shutil.which("lspci")
     if lspci:
         try:
-            out = subprocess.run(
+            out = subprocess.run(  # noqa: S603 -- argv[0]=shutil.which('lspci') absolute (S607 decoy guard) + fixed `-nn`
                 [lspci, "-nn"], capture_output=True, text=True, check=False,
                 timeout=PROBE_TIMEOUT).stdout
             for line in out.splitlines():
@@ -95,7 +95,7 @@ def _igpu() -> tuple[str | None, str | None, set[str]]:
     # or only in /opt/rocm, lost its ISA and fell through to the name guess.
     for cand in candidates:
         try:
-            out = subprocess.run(
+            out = subprocess.run(  # noqa: S603 -- argv[0]=candidates = the pinned _ROCM_ROCMINFO install path first, then shutil.which('rocminfo') -- absolute, deduped
                 [cand], capture_output=True, text=True, check=False,
                 timeout=PROBE_TIMEOUT).stdout
         except subprocess.TimeoutExpired:

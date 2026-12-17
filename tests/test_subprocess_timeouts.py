@@ -783,7 +783,154 @@ def test_every_subprocess_launch_is_bounded():
         list(_unbounded_launches(root / "engine"))
     assert not offenders, f"subprocess launches without a usable bound: {offenders}"
 
+# ─── S603 (#96 final stage): the untrusted-input review recorded PER SITE ──
 
+def _s603_shaped_launches(root: pathlib.Path) -> list[tuple[str, int]]:
+    """Every production launch shaped like ruff's S603 finding: a subprocess
+    call whose argv is NOT entirely literal. MEASURED (not assumed): the rule
+    does NOT flag every launch -- `subprocess.run(["/bin/true"], timeout=5)`
+    with an all-constant argv produces NO finding, and a call with ANY
+    non-Constant argv element does. That IS the rule's definition of "check
+    for untrusted input": a literal argv cannot carry input at all, so a
+    guard that demanded a leaf on EVERY launch would fight RUF100 the day an
+    argv is literalised (RUF100 forbids the leaf; the pin would demand it --
+    two guards with no consistent fix, the crying-wolf class the review
+    policy bans). This scan mirrors ruff's OWN criterion so leaf-set equality
+    is exact in both directions: dynamic-argv launch -> leaf required (ruff
+    red without one); literal-argv launch -> leaf FORBIDDEN (RUF100 red with
+    one). First-arg is the argv in both (run/call/check_call/check_output/
+    Popen take argv positionally here; `args=` keyword is not used in
+    production -- the S607 gate pins that shape separately). Dynamic dispatch
+    (getattr/functools.partial) is unresolvable by AST and unclaimed, same
+    limit as the sibling gates; the exec* family is ruff-S603's non-subject
+    and this file's S607 gate's business -- one home per fact."""
+    launchers = {"run", "call", "check_call", "check_output", "Popen"}
+    out: list[tuple[str, int]] = []
+    for pkg in ("xdna_npu", "engine"):
+        for f in sorted((root / pkg).rglob("*.py")):
+            tree = ast.parse(f.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if not (isinstance(fn, ast.Attribute) and fn.attr in launchers
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "subprocess"):
+                    continue
+                if not node.args:
+                    continue
+                argv = node.args[0]
+                if isinstance(argv, (ast.List, ast.Tuple)):
+                    literal = all(isinstance(e, ast.Constant) for e in argv.elts)
+                else:
+                    literal = isinstance(argv, ast.Constant)
+                if not literal:
+                    out.append((f.relative_to(root).as_posix(), node.lineno))
+    return out
+
+
+def test_every_production_s603_site_carries_a_provenance_leaf():
+    """CI gate (#147, S603): ruff selects S603, so every production launch
+    needs its review verdict. But the RULE alone only says "review this" -- it
+    records NOTHING about what the review CONCLUDED. #127's pattern is the home
+    for that verdict: an inline `# noqa: S603 -- <reason>` leaf whose reason
+    NAMES the argv's PROVENANCE ("argv[0]=shutil.which('xrt-smi') absolute
+    (S607 pass)", "argv[0]=sys.executable", "pkg is a module constant"), so the
+    next reader sees a CHECKABLE claim, not a dismissal. A reason that cannot
+    be checked is the false-noqa class #128 killed.
+
+    Three ways this pin bites: (a) a launch with no leaf is a finding ruff
+    flags at LINT time (the rule is selected) AND named here; (b) a leaf
+    without a checkable reason goes RED here; (c) the COUNT is pinned, so a
+    launch ADDED with a leaf but WITHOUT performing this review is caught.
+    RUF100 (selected since #135) already kills a leaf whose finding is GONE.
+    What makes the provenance claims REAL rather than prose is the S607 gate
+    in this file (`test_every_production_launch_execs_an_absolute_argv0`),
+    which AST-proves argv[0] is resolved ONCE -- including the indirection
+    ruff cannot see -- so the leaves sit on top of an enforced fact."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    sites = _s603_shaped_launches(root)
+    assert len(sites) >= 16, (
+        f"the AST walk sees {len(sites)} production launches: the scan itself "
+        "went stale -- check _subprocess_launch_lines before trusting the leaf "
+        "comparison below"
+    )
+
+    leaf_lines: dict[tuple[str, int], str] = {}
+    for path, _lineno in sites:
+        f = root / path
+        src = f.read_text(encoding="utf-8").splitlines()
+        # ruff anchors S603 at the FIRST line of the call; the leaf rides that
+        # same line. A launch spread over lines carries its noqa on the opening
+        # line exactly where ruff points.
+        line = src[_lineno - 1]
+        if "# noqa: S603" in line:
+            leaf_lines[(path, _lineno)] = line
+
+    missing = [(p, n) for (p, n) in sites if (p, n) not in leaf_lines]
+    assert not missing, (
+        f"{len(missing)} production launch(es) WITHOUT a S603 leaf: {missing} -- "
+        "each needs the review verdict inline (ruff would flag it at lint time "
+        "too; this names WHICH launch and why the verdict is owed)"
+    )
+
+    unreasoned = [(p, n) for (p, n), line in leaf_lines.items()
+                  if "--" not in line.split("noqa: S603", 1)[1]
+                  or len(line.split("noqa: S603", 1)[1].split("--", 1)[1].strip()) < 10]
+    assert not unreasoned, (
+        f"{len(unreasoned)} S603 leaf(s) WITHOUT a checkable provenance reason: "
+        f"{unreasoned} -- name where argv[0] and the argv ELEMENTS come from "
+        "(which()-resolved absolute / sys.executable / a module constant / "
+        "caller DATA that is never a path or binary); a bare or decorative "
+        "noqa is the false-record class #128 killed for PTH"
+    )
+    # #147's measured surface: 16 production launches reviewed. The count is
+    # not decoration: a NEW launch carrying a boilerplate leaf WITHOUT the
+    # per-site review this ticket performed is exactly what a count pin
+    # catches -- the reason's CLAIM is enforced separately by the S607 gate.
+    assert len(sites) == 16, (
+        f"the production launch surface is {len(sites)}, not 16: {sorted(sites)}. "
+        "A new launch needs a REAL review -- name where every argv element "
+        "comes from, and if any reaches a binary/path from an untrusted caller, "
+        "FIX the call rather than leafing it."
+    )
+
+
+def test_the_s603_leaf_pin_bites_on_an_unreviewed_launch(tmp_path):
+    """#147 falsifiability, in-process: a launch added WITHOUT a leaf must be
+    CAUGHT, and a reasoned leaf must clear it. A pin that cannot see the drift
+    it exists for is this repo's dominant defect (13 prior instances), so the
+    scan runs on a synthetic tree rather than trusting the production tree's
+    current state. Controls matter too: a scan that flags CORRECT resolve-once
+    code gets ignored within a week."""
+    probe = tmp_path / "xdna_npu" / "probe_site.py"
+    probe.parent.mkdir()
+    # NON-literal argv in BOTH arms: ruff's S603 fires only when argv can
+    # CARRY input (measured -- an all-Constant argv yields no finding and a
+    # leaf there would be an RUF100 violation). A fixture built of literal
+    # argv would test NOTHING because the rule itself would not fire.
+    probe.write_text(
+        "import subprocess\n"
+        "def f(exe):\n"
+        "    subprocess.run([exe, \"-r\"], timeout=5)\n"
+        "def g(cli):\n"
+        "    subprocess.run([cli, \"-r\"], timeout=5)  # noqa: S603 -- cli is "
+        "shutil.which-resolved by the caller; argv is operator data\n",
+        encoding="utf-8",
+    )
+    lines = _s603_shaped_launches(tmp_path)
+    assert ("xdna_npu/probe_site.py", 3) in lines, lines
+    assert ("xdna_npu/probe_site.py", 5) in lines, lines
+    src = probe.read_text(encoding="utf-8").splitlines()
+    # RUN the pin's OWN comparison on the synthetic tree, not just "the scan
+    # sees the lines": a launch without a leaf must land in `missing` -- the
+    # exact assertion the production guard makes -- and the reasoned leaf
+    # must NOT.
+    leaves = {(p, n) for (p, n) in lines
+              if "# noqa: S603" in src[n - 1]}
+    missing = [site for site in lines if site not in leaves]
+    assert missing == [("xdna_npu/probe_site.py", 3)], (lines, leaves, missing)
+    assert ("xdna_npu/probe_site.py", 5) in leaves, leaves
 def test_every_production_launch_execs_an_absolute_argv0():
     """CI gate (#96, S607): no production launch hands a bare, $PATH-resolved
     name to subprocess -- the executable must be resolved ONCE and exec'd by

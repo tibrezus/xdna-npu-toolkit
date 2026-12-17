@@ -55,7 +55,7 @@ torch.onnx.export(w, (e['input_ids'], e['attention_mask'], e.get('token_type_ids
     dynamic_axes={{'input_ids':{{0:'b'}},'attention_mask':{{0:'b'}},'token_type_ids':{{0:'b'}}}})
 print('exported', os.path.getsize(out+'/model.onnx')//1024, 'KiB')
 """
-    proc = subprocess.run([python, "-c", script], capture_output=True, text=True, timeout=600)
+    proc = subprocess.run([python, "-c", script], capture_output=True, text=True, timeout=600)  # noqa: S603 -- argv[0]=validated python, `-c` script an in-process literal (torch.onnx export), 600 s bound
     if proc.returncode != 0:
         # StackNotReady, not DeviceOperation: the export stack (torch /
         # transformers / the HF download) failed -- a machine diagnosis for
