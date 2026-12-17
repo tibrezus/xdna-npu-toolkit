@@ -785,13 +785,25 @@ def test_every_subprocess_launch_is_bounded():
 
 # ─── S603 (#96 final stage): the untrusted-input review recorded PER SITE ──
 
-def _subprocess_launch_lines(root: pathlib.Path) -> list[tuple[str, int]]:
-    """Every production subprocess LAUNCH (module-relative path, first line of
-    the call). Same launcher set the S607/S110 gates use. The exec* family is
-    NOT here: ruff's S603 does not cover it, and enable.py's re-exec is this
-    file's S607 gate's subject instead -- one home per fact, no double-bookkeeping.
-    Dynamic dispatch (getattr/functools.partial) is unresolvable by AST and
-    unclaimed -- same honesty limit as the sibling gates."""
+def _s603_shaped_launches(root: pathlib.Path) -> list[tuple[str, int]]:
+    """Every production launch shaped like ruff's S603 finding: a subprocess
+    call whose argv is NOT entirely literal. MEASURED (not assumed): the rule
+    does NOT flag every launch -- `subprocess.run(["/bin/true"], timeout=5)`
+    with an all-constant argv produces NO finding, and a call with ANY
+    non-Constant argv element does. That IS the rule's definition of "check
+    for untrusted input": a literal argv cannot carry input at all, so a
+    guard that demanded a leaf on EVERY launch would fight RUF100 the day an
+    argv is literalised (RUF100 forbids the leaf; the pin would demand it --
+    two guards with no consistent fix, the crying-wolf class the review
+    policy bans). This scan mirrors ruff's OWN criterion so leaf-set equality
+    is exact in both directions: dynamic-argv launch -> leaf required (ruff
+    red without one); literal-argv launch -> leaf FORBIDDEN (RUF100 red with
+    one). First-arg is the argv in both (run/call/check_call/check_output/
+    Popen take argv positionally here; `args=` keyword is not used in
+    production -- the S607 gate pins that shape separately). Dynamic dispatch
+    (getattr/functools.partial) is unresolvable by AST and unclaimed, same
+    limit as the sibling gates; the exec* family is ruff-S603's non-subject
+    and this file's S607 gate's business -- one home per fact."""
     launchers = {"run", "call", "check_call", "check_output", "Popen"}
     out: list[tuple[str, int]] = []
     for pkg in ("xdna_npu", "engine"):
@@ -801,9 +813,18 @@ def _subprocess_launch_lines(root: pathlib.Path) -> list[tuple[str, int]]:
                 if not isinstance(node, ast.Call):
                     continue
                 fn = node.func
-                if isinstance(fn, ast.Attribute) and fn.attr in launchers \
-                        and isinstance(fn.value, ast.Name) \
-                        and fn.value.id == "subprocess":
+                if not (isinstance(fn, ast.Attribute) and fn.attr in launchers
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "subprocess"):
+                    continue
+                if not node.args:
+                    continue
+                argv = node.args[0]
+                if isinstance(argv, (ast.List, ast.Tuple)):
+                    literal = all(isinstance(e, ast.Constant) for e in argv.elts)
+                else:
+                    literal = isinstance(argv, ast.Constant)
+                if not literal:
                     out.append((f.relative_to(root).as_posix(), node.lineno))
     return out
 
@@ -828,7 +849,7 @@ def test_every_production_s603_site_carries_a_provenance_leaf():
     which AST-proves argv[0] is resolved ONCE -- including the indirection
     ruff cannot see -- so the leaves sit on top of an enforced fact."""
     root = pathlib.Path(__file__).resolve().parents[1]
-    sites = _subprocess_launch_lines(root)
+    sites = _s603_shaped_launches(root)
     assert len(sites) >= 16, (
         f"the AST walk sees {len(sites)} production launches: the scan itself "
         "went stale -- check _subprocess_launch_lines before trusting the leaf "
@@ -884,22 +905,32 @@ def test_the_s603_leaf_pin_bites_on_an_unreviewed_launch(tmp_path):
     code gets ignored within a week."""
     probe = tmp_path / "xdna_npu" / "probe_site.py"
     probe.parent.mkdir()
+    # NON-literal argv in BOTH arms: ruff's S603 fires only when argv can
+    # CARRY input (measured -- an all-Constant argv yields no finding and a
+    # leaf there would be an RUF100 violation). A fixture built of literal
+    # argv would test NOTHING because the rule itself would not fire.
     probe.write_text(
         "import subprocess\n"
-        "def f():\n"
-        "    subprocess.run(['/bin/true'], timeout=5)\n"
-        "def g():\n"
-        "    subprocess.run(['/bin/false'], timeout=5)  # noqa: S603 -- argv is "
-        "a module constant; the operator's own tool\n",
+        "def f(exe):\n"
+        "    subprocess.run([exe, \"-r\"], timeout=5)\n"
+        "def g(cli):\n"
+        "    subprocess.run([cli, \"-r\"], timeout=5)  # noqa: S603 -- cli is "
+        "shutil.which-resolved by the caller; argv is operator data\n",
         encoding="utf-8",
     )
-    lines = _subprocess_launch_lines(tmp_path)
+    lines = _s603_shaped_launches(tmp_path)
     assert ("xdna_npu/probe_site.py", 3) in lines, lines
     assert ("xdna_npu/probe_site.py", 5) in lines, lines
     src = probe.read_text(encoding="utf-8").splitlines()
-    assert "# noqa: S603" in src[4] and "# noqa: S603" not in src[2], (
-        "the fixture built both sites identically: the pin has nothing to bite"
-    )
+    # RUN the pin's OWN comparison on the synthetic tree, not just "the scan
+    # sees the lines": a launch without a leaf must land in `missing` -- the
+    # exact assertion the production guard makes -- and the reasoned leaf
+    # must NOT.
+    leaves = {(p, n) for (p, n) in lines
+              if "# noqa: S603" in src[n - 1]}
+    missing = [site for site in lines if site not in leaves]
+    assert missing == [("xdna_npu/probe_site.py", 3)], (lines, leaves, missing)
+    assert ("xdna_npu/probe_site.py", 5) in leaves, leaves
 def test_every_production_launch_execs_an_absolute_argv0():
     """CI gate (#96, S607): no production launch hands a bare, $PATH-resolved
     name to subprocess -- the executable must be resolved ONCE and exec'd by
