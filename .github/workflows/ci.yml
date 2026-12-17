@@ -138,3 +138,50 @@ jobs:
       # disagree about what "fresh" means. A PR that adds well-covered
       # statements now goes RED here instead of silently loosening the ratchet.
       - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=91.32 tests && python scripts/check_coverage_slack.py --json cov.json
+
+  # The declared floor, RUN rather than inferred. #138: the packaging guard
+  # proves the floor claim for tests/ + scripts/ by AST scan on ONE interpreter,
+  # but "collects and runs at >=3.9" is a RUNTIME claim about an interpreter
+  # this job does not start. #115's rule: a guard that skips in the case it
+  # certifies certifies nothing -- so the floor interpreter gets a real job.
+  # The version is NOT hardcoded: setup-python takes it FROM
+  # pyproject's requires-python (grep, one home), and a guard test cross-checks
+  # that grep against the floor value, so the job cannot quietly drift off
+  # the declared band. uv installs the SAME dependency set the test job uses
+  # (`.[serve]` + pytest); on 3.9 uv's fork resolution gives the newest
+  # wheels their metadata allows, which is what the pyproject comment about
+  # the unversioned hub dependency promises.
+  floor-band:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # uv is the INSTALLER here, not the interpreter under test -- it fetches
+      # the floor interpreter itself. Provisioning mirrors the test job (setup-
+      # python + pip) rather than inventing a third shape (#94: extend the
+      # existing home, never a parallel one).
+      - run: pip install uv
+      # The interpreter comes FROM pyproject's requires-python (one home --
+      # tests/test_agent_declared_commands.py::test_the_floor_band_job_runs_PY-
+      # PROJECTS_FLOOR_NOT_A_GUESSED_ONE runs this grep against the real file
+      # and compares with the parsed floor, so a grep that matches NOTHING
+      # -- the silent way a pin dies -- goes RED here, not in a runner log).
+      - name: collect and run the suite at the declared floor
+        run: |
+          floor=$(grep -oP '^requires-python = ">=(\K[0-9.]+)(?=")' pyproject.toml)
+          test -n "$floor" || { echo "floor-band: requires-python grep matched nothing"; exit 1; }
+          uv venv --python "$floor" "$RUNNER_TEMP/floor-venv"
+          # test_packaging.py BUILDS a wheel, so the floor venv needs setuptools
+          # + wheel: measured on a real 3.9 uv venv, the suite fails with
+          # ModuleNotFoundError: setuptools (the 3.12 job gets them from pip's
+          # own bootstrap, which uv venvs do not have).
+          uv pip install --python "$RUNNER_TEMP/floor-venv/bin/python" setuptools wheel
+          uv pip install --python "$RUNNER_TEMP/floor-venv/bin/python" ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
+          # Non-EDITABLE install + `-m pytest` from the checkout root, exactly
+          # the test job's shape (#111): sys.path[0] == '' puts the working tree
+          # ahead of the installed copy, so this runs THIS checkout's files at
+          # the floor interpreter. $RUNNER_TEMP keeps the venv out of the tree
+          # (a venv inside the checkout is importable residue, #122).
+          "$RUNNER_TEMP/floor-venv/bin/python" -m pytest -q tests

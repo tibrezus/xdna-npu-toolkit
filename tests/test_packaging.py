@@ -63,6 +63,7 @@ environment).
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shutil
 import subprocess
@@ -90,6 +91,48 @@ def _tomllib():
 
 def _pyproject() -> dict:
     return _tomllib().loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+# The declared floor, read WITHOUT tomllib. tomllib is stdlib 3.11+, and the
+# floor-band interpreters ARE 3.9/3.10, so a floor guard that reaches for
+# _pyproject() SKIPS on exactly the interpreters whose claim it exists to
+# verify (#115's rule: a guard that skips in the case it certifies certifies
+# nothing). The regex read is PINNED against the tomllib read whenever tomllib
+# exists, so the two readers cannot drift apart.
+_FLOOR_RE = re.compile(r'^\s*requires-python\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
+
+
+def _declared_floor_str() -> str:
+    raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = _FLOOR_RE.search(raw)
+    assert m, (
+        "no `requires-python = \"...\"` line in pyproject.toml: the floor claim "
+        "has no home for these guards to read"
+    )
+    try:
+        import tomllib
+    except ImportError:
+        # 3.9/3.10: the regex read is all that is available there, and it is
+        # the read the floor guards depend on.
+        return m.group(1)
+    pinned = tomllib.loads(raw)["project"]["requires-python"]
+    assert pinned == m.group(1), (
+        f"pyproject's requires-python read TWO ways disagree: regex "
+        f"{m.group(1)!r} vs tomllib {pinned!r} -- fix the regex before either "
+        "reader is trusted"
+    )
+    return pinned
+
+
+def _floor_tuple(floor_str: str) -> tuple[int, ...]:
+    if not floor_str.startswith(">="):
+        pytest.fail(
+            f"requires-python {floor_str!r} is not the '>=X.Y' form these guards "
+            "understand -- extend the guard or narrow the claim."
+        )
+    try:
+        return tuple(int(x) for x in floor_str[2:].split("."))
+    except ValueError:
+        pytest.fail(f"requires-python {floor_str!r} is not a parseable version")
 
 
 def _name_and_specifier(requirement: str) -> tuple[str, str]:
@@ -392,6 +435,100 @@ def _dict_merge_offences(tree: ast.Module, floor: tuple[int, ...]) -> list[str]:
     ]
 
 
+def _file_floor_violations(f: Path, floor: tuple[int, ...]) -> list[str]:
+    """Every floor-band construct in ONE file, as `file:line needs >=X.Y`.
+
+    ONE implementation on purpose: the shipped-package guard (#97 finding 2)
+    and the dev-tree guard (#138) both call THIS -- a second copy of the walk
+    is what drifts, and #138 exists precisely because the shipped guard's SCOPE
+    did not cover tests/ + scripts/.
+    """
+    violations: list[str] = []
+    rel = f.relative_to(REPO_ROOT).as_posix()
+    src = f.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(src, feature_version=floor)
+    except SyntaxError as err:
+        return [f"{rel}:{err.lineno} SyntaxError at floor {_v(floor)}: {err.msg}"]
+
+    # A stdlib import whose failure is HANDLED (`try: import tomllib` +
+    # `except ImportError`) is a DELIBERATE version guard, not an unguarded
+    # dependency: #115 established that skipping at the floor WITH a stated
+    # reason is the correct shape, and this file's own metadata guards use
+    # exactly that pattern. Exempted BY lineno; an import NOT inside such a
+    # handler stays a violation.
+    guarded_imports = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        for handler in node.handlers:
+            caught = handler.type is None or any(
+                isinstance(n, ast.Name)
+                and n.id in ("ImportError", "ModuleNotFoundError")
+                for n in ast.walk(handler))
+            if caught:
+                guarded_imports.update(
+                    st.lineno for st in ast.walk(node)
+                    if isinstance(st, (ast.Import, ast.ImportFrom)))
+                break
+
+    # `match` is 3.10 SYNTAX, so ast.parse(feature_version=floor) already
+    # rejects it at a 3.9 floor; the check below is belt-and-braces, kept
+    # because checks shift rather than vanish. ast.Match EXISTS only on 3.10+
+    # and this scan RUNS on 3.9 (the floor), so the class is looked up with
+    # getattr -- naming it made the guard die with AttributeError exactly
+    # where it must run.
+    _match_cls = getattr(ast, "Match", ())
+    for node in ast.walk(tree):
+        where = f"{rel}:{getattr(node, 'lineno', '?')}"
+        if _match_cls and isinstance(node, _match_cls) and floor < _MATCH_MIN:
+            violations.append(f"{where} match statement needs >=3.10")
+        if (isinstance(node, (ast.Import, ast.ImportFrom))
+                and node.lineno not in guarded_imports):
+            mods = (
+                [a.name for a in node.names]
+                if isinstance(node, ast.Import) else [node.module or ""]
+            )
+            for mod in mods:
+                root = mod.split(".", 1)[0]
+                if root in _STDLIB_IMPORTS and floor < _STDLIB_IMPORTS[root]:
+                    violations.append(
+                        f"{where} import {mod} needs >={_v(_STDLIB_IMPORTS[root])}"
+                    )
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module in {m for m, _a in _NAMED_APIS}
+            and any(
+                a.name in {an for am, an in _NAMED_APIS if am == node.module}
+                for a in node.names)):
+            worst = max(
+                _NAMED_APIS[(node.module, a.name)]
+                for a in node.names if (node.module, a.name) in _NAMED_APIS)
+            if floor < worst:
+                violations.append(
+                    f"{where} from {node.module} import ... "
+                    f"needs >={_v(worst)}")
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and (node.value.id, node.attr) in _NAMED_APIS
+            and floor < _NAMED_APIS[(node.value.id, node.attr)]
+        ):
+            violations.append(
+                f"{where} {node.value.id}.{node.attr} "
+                f"needs >={_v(_NAMED_APIS[(node.value.id, node.attr)])}"
+            )
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _STR_METHODS
+            and floor < _STR_METHODS[node.attr]
+        ):
+            violations.append(f"{where} str.{node.attr} needs >=3.9")
+    violations.extend(f"{rel}:{o}" for o in _runtime_annotation_offences(tree, floor))
+    violations.extend(f"{rel}:{o}" for o in _dict_merge_offences(tree, floor))
+    return violations
+
+
 def test_declared_python_floor_holds_for_the_shipped_packages():
     """Every scanned module parses at, and uses nothing newer than, the floor.
 
@@ -417,69 +554,82 @@ def test_declared_python_floor_holds_for_the_shipped_packages():
     except ValueError:
         pytest.fail(f"requires-python {floor_str!r} is not a parseable version")
 
-    violations: list[str] = []
-    for pkg in ("engine", "xdna_npu"):
-        for f in sorted((REPO_ROOT / pkg).rglob("*.py")):
-            rel = f.relative_to(REPO_ROOT).as_posix()
-            src = f.read_text(encoding="utf-8")
-            try:
-                tree = ast.parse(src, feature_version=floor)
-            except SyntaxError as err:
-                violations.append(f"{rel}:{err.lineno} SyntaxError at floor {floor}: {err.msg}")
-                continue
-            for node in ast.walk(tree):
-                where = f"{rel}:{getattr(node, 'lineno', '?')}"
-                if isinstance(node, ast.Match) and floor < _MATCH_MIN:
-                    violations.append(f"{where} match statement needs >=3.10")
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    mods = (
-                        [a.name for a in node.names]
-                        if isinstance(node, ast.Import) else [node.module or ""]
-                    )
-                    for mod in mods:
-                        root = mod.split(".", 1)[0]
-                        if root in _STDLIB_IMPORTS and floor < _STDLIB_IMPORTS[root]:
-                            violations.append(
-                                f"{where} import {mod} needs >={_v(_STDLIB_IMPORTS[root])}"
-                            )
-                if (
-                    isinstance(node, ast.ImportFrom)
-                    and node.module in {m for m, _a in _NAMED_APIS}
-                    and any(
-                        a.name in {an for am, an in _NAMED_APIS if am == node.module}
-                        for a in node.names)):
-                    worst = max(
-                        _NAMED_APIS[(node.module, a.name)]
-                        for a in node.names if (node.module, a.name) in _NAMED_APIS)
-                    if floor < worst:
-                        violations.append(
-                            f"{where} from {node.module} import ... "
-                            f"needs >={_v(worst)}")
-                if (
-                    isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name)
-                    and (node.value.id, node.attr) in _NAMED_APIS
-                    and floor < _NAMED_APIS[(node.value.id, node.attr)]
-                ):
-                    violations.append(
-                        f"{where} {node.value.id}.{node.attr} "
-                        f"needs >={_v(_NAMED_APIS[(node.value.id, node.attr)])}"
-                    )
-                if (
-                    isinstance(node, ast.Attribute)
-                    and node.attr in _STR_METHODS
-                    and floor < _STR_METHODS[node.attr]
-                ):
-                    violations.append(f"{where} str.{node.attr} needs >=3.9")
-            violations.extend(f"{rel}:{o}" for o in _runtime_annotation_offences(tree, floor))
-            violations.extend(f"{rel}:{o}" for o in _dict_merge_offences(tree, floor))
-
+    files = sorted(p for pkg in ("engine", "xdna_npu")
+                   for p in (REPO_ROOT / pkg).rglob("*.py"))
+    violations = [v for f in files for v in _file_floor_violations(f, floor)]
     assert not violations, (
         f"{len(violations)} construct(s) in engine/ + xdna_npu/ exceed the "
         f"declared floor {floor_str} (#97 finding 2):\n" + "\n".join(violations)
     )
 
 
+def test_the_declared_floor_holds_for_the_dev_tree_too():
+    """#138: the SAME claim, for the code this project RUNS but does not ship.
+
+    The guard above covers the wheel. The suite and CI's dev tooling sit OUTSIDE
+    it, so a floor violation there was invisible: measured with a real 3.9
+    interpreter (`uv run --python 3.9 ... pytest --collect-only tests`),
+    collection ABORTED with 5 ERRORS -- an `int | None` in a def signature
+    WITHOUT `from __future__ import annotations` is EVALUATED at definition
+    time, and PEP 604 unions need 3.10. A test file that cannot be IMPORTED
+    at the declared floor means `requires-python` was only ever HALF-verified:
+    the shipped claim held while the project's own floor band did not collect
+    -- the same class as the false `>=3.8` that #97 killed, and #115's lesson
+    (a guard green while the claim it checks is false).
+
+    Scanned: tests/*.py and scripts/*.py, ONE level -- the two homes the suite
+    and CI import. NOT scanned, deliberately: `serve/` (which the wheel DOES
+    ship) and `iron/` -- ADR-0001 freezes both as measurement provenance, so
+    they can be neither rewritten to pass nor silently dropped from the claim;
+    that gap is ADR-recorded, never hidden. The scan is the shipped guard's
+    OWN function (`_file_floor_violations`), so the two guards cannot disagree
+    about what a violation IS. The floor is read WITHOUT tomllib so this guard
+    RUNS on 3.9/3.10 -- the interpreters whose claim it verifies.
+    """
+    floor_str = _declared_floor_str()
+    floor = _floor_tuple(floor_str)
+
+    files = sorted((REPO_ROOT / "tests").glob("*.py"))
+    files += sorted((REPO_ROOT / "scripts").glob("*.py"))
+    assert files, "no tests/*.py or scripts/*.py: this guard went vacuous"
+    violations = [v for f in files for v in _file_floor_violations(f, floor)]
+    assert not violations, (
+        f"{len(violations)} construct(s) in tests/ + scripts/ exceed the declared "
+        f"floor {floor_str} (#138): these files are IMPORTED by the suite and by "
+        "CI, so on the floor interpreter they raise at import/collection time -- "
+        "the floor claim then covers only the wheel. Add "
+        "`from __future__ import annotations` (annotations become strings) or "
+        "lower the construct; do NOT raise the floor unless that is the deliberate "
+        "product decision, and never narrow this scan:\n" + "\n".join(violations)
+    )
+
+
+def test_the_dev_tree_floor_guard_bites_on_a_violation():
+    """#138 falsifiability, in-process: the scan MUST catch a PEP 604 annotation
+    AT the declared floor, and MUST NOT flag the same file where the floor ALLOWS
+    it (a floor-blind check would flag code that is correct at the floor -- the
+    mirror of the defect that let the false `>=3.8` stand).
+
+    The probe file is written INSIDE the scanned glob and removed afterwards,
+    so the violation message carries a real repo-relative name."""
+    probe = REPO_ROOT / "tests" / "_floor_probe_tmp.py"
+    probe.write_text("def f(x: int | None) -> str:\n    return repr(x)\n",
+                     encoding="utf-8")
+    try:
+        at_floor = _file_floor_violations(probe, _floor_tuple(_declared_floor_str()))
+        allowed = _file_floor_violations(probe, (3, 10))
+    finally:
+        probe.unlink()
+    assert at_floor, (
+        "the floor scan passed over a PEP 604 annotation AT the declared floor: "
+        "a guard that cannot detect the drift it exists to catch"
+    )
+    assert any("needs >=3.10" in v for v in at_floor), at_floor
+    assert "_floor_probe_tmp.py" in at_floor[0], at_floor
+    assert not allowed, (
+        f"the scan flags PEP 604 at a floor that allows it: {allowed} -- "
+        "floor-awareness is what keeps this guard from crying wolf"
+    )
 # ─── finding 4: frozen serve/ names must never shadow production ───────────
 
 
@@ -791,7 +941,16 @@ def test_frozen_seam_needs_no_absolute_because_file_is_absolute():
         f"keep the no-symlink-resolution reasoning"
     )
     import engine._frozen_seam as _fs
-    assert raw == str(Path(_fs.__file__)), (
-        f"fresh interpreter disagrees with this process: {raw!r} vs "
-        f"{str(Path(_fs.__file__))!r}"
+    # Compared with NORMALISATION, not byte-for-byte: measured on the floor
+    # interpreter, 3.9 absolutises a relative sys.path entry by PREPENDING the
+    # cwd and PRESERVING the separator segment (`/repo/./engine/_frozen_seam.py`)
+    # while 3.12 hands back the normalised form. A byte pin ACROSS interpreters
+    # inside the declared band is therefore a false-red hazard -- the same reason
+    # the sibling test refuses to compare two independently spelled __file__
+    # values. normpath is SPELLING-ONLY (no filesystem access, no symlink
+    # resolution), so it cannot mask the claim that matters, which is the
+    # assertion above: __file__ IS ABSOLUTE.
+    assert os.path.normpath(raw) == os.path.normpath(str(_fs.__file__)), (
+        f"fresh interpreter disagrees with this process about WHICH FILE the seam "
+        f"is: {raw!r} vs {str(_fs.__file__)!r}"
     )

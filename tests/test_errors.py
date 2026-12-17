@@ -42,6 +42,7 @@ import ast
 import builtins
 import importlib
 import ctypes
+import sys
 from pathlib import Path
 
 import pytest
@@ -639,7 +640,19 @@ def _flagged(src: str) -> list[str]:
 def test_the_guard_rejects_each_bypass(src):
     """Each historically-passing bypass of the marker check must FAIL: a
     guard that accepts these cannot distinguish documented from undocumented
-    blind catches -- the guard itself would be the defect."""
+    blind catches -- the guard itself would be the defect.
+
+    Shape 13 (a `#` INSIDE an f-string expression) is PEP 701 SYNTAX: it PARSES
+    only from 3.12, so on the declared 3.9 floor the interpreter raises SyntaxError
+    before the marker check can see a token -- the shape does not EXIST there.
+    Skipping that one case WITH the reason stated is honest; rewriting the fixture
+    to parse on 3.9 would delete the bypass the case exists to pin."""
+    if "f'{" in src and sys.version_info < (3, 12):
+        pytest.skip(
+            "PEP 701 allows '#' inside an f-string expression only from 3.12; at "
+            "the declared floor this fixture is a SyntaxError, so there is no "
+            "token for the check to be fooled by"
+        )
     problems = _flagged(src)
     assert problems, f"guard accepted a bypass:\n{src}"
 
