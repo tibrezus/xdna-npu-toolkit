@@ -155,20 +155,62 @@ def test_the_float_cast_at_the_scores_matmul_is_a_no_op():
 
 
 def test_the_build_harness_covers_the_route_shapes_not_the_cmake_path():
-    """Static contract on iron/designs/build_attention_gemms.sh: the emit->Peano->aiecc
-    path, the three route shapes, and the two build facts a naive port misses (the
-    AIE2 runtime-include for softmax and the lut_based_ops.cpp archive member)."""
+    """Static contract on iron/designs/build_attention_gemms.sh. EVERY assertion runs
+    against EXECUTED lines joined into LOGICAL lines (continuations folded) -- the
+    prose legitimately NAMES lut_based_ops.cpp, the cmake blocker and the probe shapes,
+    so a substring check over the whole file is satisfied by comments and would pass
+    on a harness that does none of it (the repo's dominant defect: a guard that
+    passes on the drift it exists to catch). All four mutations below are probed RED.
+    """
     sh = ROOT / "iron/designs/build_attention_gemms.sh"
     src = sh.read_text(encoding="utf-8")
-    assert "aie2-none-unknown-elf" in src and "aiecc" in src and "--trace_size 0" in src
-    for probe in ("unit", "rb_s", "rb_v", "softmax"):
-        assert f"build {probe} " in src or f"build {probe}$" in src or f"{probe} " in src, probe
-    assert "lut_based_ops.cpp" in src and "ar rcs kernels.a" in src
-    # tile dims come from the emitted MLIR's link_with, NOT from caller variables (the
-    # stale-.o trap: same tiles -> byte-identical xclbin for different GEMMs).
-    assert "link_with" in src
     code = [ln for ln in src.splitlines() if not ln.lstrip().startswith("#")]
-    offenders = [ln for ln in code if re.search(r"\bcmake\b|\bmake -C\b", ln)]
+    logical, buf = [], ""
+    for ln in code:
+        if ln.rstrip().endswith("\\"):
+            buf += ln.rstrip()[:-1]
+            continue
+        logical.append((buf + ln).strip())
+        buf = ""
+    joined = "\n".join(logical)
+    assert "aie2-none-unknown-elf" in joined and "aiecc " in joined and "--trace_size 0" in joined
+    assert re.search(r"whole_array\.py", joined) and re.search(r"softmax\.py", joined)
+    # the four builds must be INVOKED, not merely defined or discussed (a commented-
+    # out call site, or a function definition that merely contains the name, fails).
+    invoked = [ln for ln in logical if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(\)\s*\{", ln)]
+    for call in ("build unit", "build rb_s", "build rb_v", "build_softmax"):
+        assert any(call in ln for ln in invoked), f"harness no longer INVOKES {call}"
+    # softmax facts, attached to the softmax.cc COMPILE itself (the AIE2 runtime
+    # -I also appears on the lut compile, so a file-wide `any` would hide its loss).
+    softmax_cc = [ln for ln in logical if "aie2/softmax.cc" in ln and "-c" in ln]
+    assert softmax_cc, "softmax.cc no longer compiled for AIE2"
+    assert all("aie_runtime_lib/AIE2" in ln for ln in softmax_cc), \
+        "softmax.cc compile lost -I aie_runtime_lib/AIE2 (lut_based_ops.h lives there)"
+    assert any("lut_based_ops.cpp" in ln for ln in logical), "lut_based_ops.cpp not compiled"
+    assert any("ar rcs kernels.a softmax.o lut_based_ops.o" in ln for ln in logical), \
+        "kernels.a must hold BOTH softmax.o and lut_based_ops.o (4 undefined symbols otherwise)"
+    # Tile dims must be DERIVED FROM the emitted MLIR, not passed by the caller:
+    # aiecc reuses a stale mm_<m>x<k>x<n>.o named after the TILES, so two different
+    # GEMMs with the same tiles come out as BYTE-IDENTICAL xclbins. Assert the
+    # mechanism (grep the .mlir for the kernel object name; then feed those dims
+    # to -DDIM_*). Asserting the WORD "link_with" would match an error STRING on
+    # an executed line and pass on a harness that hardcodes the name -- probed.
+    assert any("grep" in ln and ".mlir" in ln and "mm_" in ln for ln in logical), \
+        "kernel object name no longer read from the emitted MLIR"
+    dim_lines = [ln for ln in logical if "-DDIM_M=" in ln]
+    assert dim_lines, "no -DDIM_M= compile"
+    assert any("$dm" in ln and "-DDIM_M=" in ln for ln in dim_lines), \
+        "-DDIM_M= must come from the parsed dims, not a literal"
+    # The record's table quotes these EXACT shapes (unit 128x128x64 = 1.0 MMUL;
+    # rb_s 1024x128x512 and rb_v 1024x512x128 = 67.1 MMUL each). A harness whose
+    # dims drift no longer reproduces the measured numbers, so pin the invocation
+    # lines, not just their existence -- probed by changing a dim.
+    shapes = {"build unit": "-M 128  -K 128  -N 64", "build rb_s": "-K 128  -N 512", "build rb_v": "-K 512  -N 128"}
+    for call, dims in shapes.items():
+        line = [ln for ln in invoked if call in ln]
+        assert line and dims in line[0], f"{call} invocation lost its measured dims {dims}"
+
+    offenders = [ln for ln in logical if re.search(r"\bcmake\b|\bmake -C\b", ln)]
     assert not offenders, "harness reintroduced the cmake/make path: %r" % offenders
 
 
