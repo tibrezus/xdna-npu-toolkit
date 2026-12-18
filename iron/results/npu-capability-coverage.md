@@ -59,12 +59,30 @@ kernel against each reference at `dim=128`:
 | kernel's own interleaved formula (θ=1e6) | 0.99999022 |
 | Qwen's half-split layout | **0.579** |
 
-Adoption therefore requires a permutation (or building an LUT in the kernel's
-pair layout *and* permuting q/k on the way in) — a real cost, not a drop-in.
+**This paragraph's "a real cost" claim is measured FALSE (corrected, #76).** The
+0.579 / 0.615 figures are what you get with NO permutation applied — an artifact. Permuting
+BOTH q and k by the same head-dim permutation leaves `q @ kᵀ` INVARIANT (measured on CPU:
+rope-in-permuted-space == permutation of the software rope to max|d| = 0.0; scores to 1.1e-13),
+so the permutation is folded into the qkv GEMM **weight rows** at build time — a runtime-cost-free
+rewrite, not "a real cost". With the permutation the on-device cos at Qwen's head_dim=128 is
+**0.99998972** (12288 rows), i.e. exact to bf16. The permutation is free; the kernel is NOT
+adopted for a DIFFERENT reason — it is 1.32x SLOWER than the host `apply_rope` it would
+replace (measured, one interleaved run). See `iron/results/native-vector-kernel-adoption.md`.
+
+Adoption therefore requires the permutation (folded into the qkv GEMM weight rows — free) AND
+a kernel faster than the host op — and rope is not.
 
 ## 1b. The C++ verifiers are also unbuildable in this container
 
-`make run` for these examples fails here:
+*Unbuildable via **CMake** only.* `make run` fails because it drives CMake. The pip wheels
+already carry Peano `clang++` + `aiecc`, so the **designs** are buildable by emit-MLIR ->
+Peano clang++ `--target=aie2-*` `.o` -> `aiecc` xclbin+insts — no CMake, no gcc-13, no
+libxilinxopencl. That path is scripted at `iron/designs/build_vector_kernels.sh` and
+reproduces the availability table above exactly (rope builds; layernorm stops at link on
+`sqrtf`; rmsnorm stops at compile on `accum::operator=`). "Blocked on a container rebuild"
+is therefore FALSE for the vector designs — see `iron/results/native-vector-kernel-adoption.md`.
+
+`make run` (the CMake path) for these examples fails here:
 
 * `programming_examples/mlir_aie_init.cmake` pins `CMAKE_C_COMPILER gcc-13` /
   `g++-13`; the image ships gcc 16.2.1 with no `gcc-13` on PATH.
