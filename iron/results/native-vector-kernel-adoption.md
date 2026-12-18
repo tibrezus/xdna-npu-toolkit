@@ -21,7 +21,7 @@ Observed (this run):
 
 | kernel | stage reached by the harness |
 |---|---|
-| rope | **xclbin + insts produced** (18585 B) |
+| rope | **xclbin + insts produced** (18649 B at the default `ROWS=1536`; 18585 B at the `ROWS=12288` Qwen-shape build in §1 — the size tracks the compiled row count) |
 | layernorm | object compiles, **link fails** `ld.lld: error: undefined symbol: sqrtf` |
 | rmsnorm | **does not compile** for AIE2 (`accum<acc32,16>::operator=` has no matching overload) |
 
