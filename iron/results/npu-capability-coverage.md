@@ -201,6 +201,15 @@ its numerical `test.py` run failed in this container on an API detail
 from the kernel source plus the upstream example's own test intent, not re-measured
 here.
 
+**Scope of this section, corrected by #154.** The table answers one question: can the
+DIALECT fuse a GEMM with an eltwise op (no, 4203). It does NOT follow that the attention
+span is unavailable. As COMPOSED kernels its pieces build and run here:
+`aie_kernels/aie2/softmax.cc` reaches a runnable xclbin (24505 B, symbol `softmax_bf16`,
+which needs `aie_runtime_lib/AIE2/lut_based_ops.cpp` in the same archive for the bf16
+exp LUTs), and `aie_kernels/aie2/mm.cc` builds a `bf16_bf16_ONLY` instantiation. See
+`iron/designs/build_attention_gemms.sh`. What closes fused attention is the COST bound
+in `iron/results/fused-attention-bound-measurements.md`, not this gate.
+
 ## 4. Consequences for our forward path
 
 * **RoPE can come off the host; RMSNorm cannot (as shipped).** Rope is verified
@@ -308,6 +317,16 @@ Readings:
   toolchain currently says no to.
 - These shares are a *single* measured run, so the ratios are trustworthy and
   the absolute ms are not comparable to any other run's numbers.
+
+**Two claims in the readings above are corrected by #154** (`fused-attention-bound-measurements.md`).
+(a) "15.0 GMAC per forward" counts `q @ k^T` ALONE. The attention span is TWO matmuls of the
+same shape class (scores + `attn @ v`), i.e. **30.1 MMUL per forward** at Qwen's real
+`NQ,NKV,HD,S,B = 16,8,128,64,64`. (b) "the piece the toolchain currently says no to" is NOT
+a gate: composed kernels (aie2 `softmax_bf16`, `mm.cc` `bf16_bf16_ONLY`) BUILD and RUN on
+this device -- `iron/designs/build_attention_gemms.sh` produces their xclbins. What closes
+fused attention is COST: route A's amortized dispatch floor is ~100 us/job against a 13.7
+us/job host break-even (7.3x over), and route B's flatten shapes sit at 46.5 MMUL/byte
+(38 GOP/s) while paying an 8x (`NKV`) block-diagonal waste. Adopted: nothing.
 
 Adoption still requires the numerical check in #76 — availability (item 1) and
 cost (this item) together only justify attempting it.

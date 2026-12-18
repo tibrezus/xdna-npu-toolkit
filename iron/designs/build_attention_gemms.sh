@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Build the whole_array bf16 GEMM designs at the ATTENTION shapes for Phoenix NPU1
+# (AIE2) WITHOUT the upstream CMake path, and report the stage each reaches.
+#
+#   XDNA_HOME=/xdna OUT=/venv/_scratch/attn iron/designs/build_attention_gemms.sh
+#
+# WHY this script exists (issue #154): #76 closed rmsnorm/rope/layernorm and named
+# the remaining cost-split target as a fused attention, which
+# iron/results/npu-capability-coverage.md Sec.3 records as "not available". Sec.3 is
+# about DIALECT-level fusion (`aie.mm()` + an eltwise op in one circuit -> error
+# 4203). It never enumerated the hand-written AIE2 kernels, and the attention span
+# is reachable as COMPOSED kernels instead: `aie_kernels/aie2/` ships
+# `bf16_softmax.cc` (symbol `softmax_bf16`, reachable from the dialect via
+# `Kernel("softmax_bf16", ...)` -- the `ml/softmax` example's own Makefile selects
+# `aie_kernels/aie2` when `devicename=npu`), plus `bf16_exp.cc`, `cascade_mm.cc`
+# and `mm.cc` with a `bf16_bf16_ONLY` instantiation. So availability is NOT the
+# blocker; the bound is call count and throughput, measured in
+# iron/results/fused-attention-bound-measurements.md.
+#
+# Same 3-step path as build_vector_kernels.sh (emit MLIR -> Peano clang++ kernel
+# .o -> aiecc). Two traps carried over from that script and one found here:
+#   * always `-t 0` / `--trace_size 0` (the ml/ Makefiles' `-t 65536>` shell-
+#     redirect trap; whole_array.py spells it `--trace_size`, no `-t` flag at all);
+#   * `MLIR_AIE_DIR` must be the WHEEL (`site-packages/mlir_aie`), not the
+#     vendored tree -- `aie_api/aie.hpp` lives in the wheel, so pointing it at
+#     the checkout compiles `mm.cc` as "fatal error: 'aie_api/aie.hpp' not found";
+#   * aiecc silently REUSES a stale `mm_<m>x<k>x<n>.o` next to the .mlir, and
+#     whole_array names that object after the TILE dims (m,k,n), not the GEMM
+#     dims -- two different GEMMs with the same tiles produce BYTE-IDENTICAL
+#     xclbins. The tile dims for the compile are therefore taken from the
+#     `link_with` name in the emitted MLIR, never from the caller's variables.
+set -euo pipefail
+
+XDNA_HOME=${XDNA_HOME:?XDNA_HOME must point at the NPU tree (weights/ + iron/)}
+MLIR_AIE=${MLIR_AIE:-"$XDNA_HOME/iron/mlir-aie/v132"}
+[ -d "$MLIR_AIE" ] || { echo "no mlir-aie checkout at $MLIR_AIE"; exit 1; }
+command -v aiecc >/dev/null || { echo "aiecc not on PATH -- source the AIE env"; exit 1; }
+: "${PEANO_INSTALL_DIR:?PEANO_INSTALL_DIR must point at llvm-aie (Peano)}"
+: "${MLIR_AIE_DIR:?MLIR_AIE_DIR must point at the mlir_aie WHEEL (has aie_api/aie.hpp)}"
+CLANG="$PEANO_INSTALL_DIR/bin/clang++"
+[ -x "$CLANG" ] || { echo "no Peano clang++ at $CLANG"; exit 1; }
+OUT=${OUT:?OUT must be a WRITABLE dir (never under the read-only /repo or /xdna mounts)}
+mkdir -p "$OUT"
+
+SRC="$MLIR_AIE/programming_examples/basic/matrix_multiplication/whole_array"
+[ -d "$SRC" ] || { echo "no whole_array design at $SRC"; exit 1; }
+
+build() {
+  local name=$1; shift
+  echo "=== $name ==="
+  if ! ( cd "$SRC" && python3 whole_array.py --dev npu --dtype_in bf16 --dtype_out bf16 \
+         --trace_size 0 "$@" ) > "$OUT/$name.mlir" 2>"$OUT/$name.emit.err"; then
+    echo "  MLIR EMITTER failed:"; sed -n '1,3p' "$OUT/$name.emit.err"; return 1
+  fi
+  # tile dims come from the emitted design's own link_with name -- see trap 3.
+  local mk dims dm dk dn
+  mk=$(grep -oE 'mm_[0-9]+x[0-9]+x[0-9]+' "$OUT/$name.mlir" | head -1)
+  [ -n "$mk" ] || { echo "  no mm_<m>x<k>x<n> link_with in the emitted MLIR"; return 1; }
+  dims=${mk#mm_}; dm=${dims%%x*}; local rest=${dims#*x}; dk=${rest%%x*}; dn=${rest##*x}
+  if ! "$CLANG" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG \
+        -Dbf16_bf16_ONLY -DDIM_M="$dm" -DDIM_K="$dk" -DDIM_N="$dn" \
+        -I"$MLIR_AIE_DIR/include" -I"$MLIR_AIE/include" \
+        -c "$MLIR_AIE/aie_kernels/aie2/mm.cc" -o "$OUT/$mk.o" 2>"$OUT/$name.cc.err"; then
+    echo "  mm.cc does NOT COMPILE for AIE2 at these tiles:"; grep -m2 'error:' "$OUT/$name.cc.err"; return 1
+  fi
+  if ! ( cd "$OUT" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+        --no-xchesscc --no-xbridge --xclbin-name="$name.xclbin" --npu-insts-name="$name.insts.bin" \
+        "$name.mlir" ) >"$OUT/$name.aiecc.log" 2>&1; then
+    echo "  kernel .o compiles but LINK/LOWER fails:"; grep -m2 -iE 'undefined symbol|error' "$OUT/$name.aiecc.log"; return 1
+  fi
+  echo "  built: $OUT/$name.xclbin ($(wc -c <"$OUT/$name.xclbin") B) $OUT/$name.insts.bin ($(wc -c <"$OUT/$name.insts.bin") B) kernel=$mk"
+}
+
+build_softmax() {
+  local name=softmax
+  echo "=== $name ==="
+  if ! ( cd "$MLIR_AIE/programming_examples/ml/softmax" && python3 softmax.py npu 0 --size 262144 ) > "$OUT/$name.mlir" 2>"$OUT/$name.emit.err"; then
+    echo "  MLIR EMITTER failed:"; sed -n '1,3p' "$OUT/$name.emit.err"; return 1
+  fi
+  if ! "$CLANG" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG \
+        -I"$MLIR_AIE_DIR/include" -I"$MLIR_AIE/include" -I"$MLIR_AIE/aie_runtime_lib/AIE2" \
+        -c "$MLIR_AIE/aie_kernels/aie2/softmax.cc" -o "$OUT/softmax.o" 2>"$OUT/$name.cc.err"; then
+    echo "  aie2 softmax.cc does NOT COMPILE for AIE2:"; grep -m2 'error:' "$OUT/$name.cc.err"; return 1
+  fi
+  # The design declares Kernel("softmax_bf16", "kernels.a", ...) -- an ARCHIVE, not a
+  # bare .o (unlike mm, whose link_with names mm_<m>x<k>x<n>.o). The Makefile builds
+  # it with ar; without it aiecc fails with "could not copy .../kernels.a".
+  # softmax.cc also pulls the bf16 exp LUTs (exp_ilut_ab / exp_flut_ab / *_cd),
+  # which lut_based_ops.h declares `extern` and lut_based_ops.cpp DEFINES, so BOTH
+  # objects go in the archive -- softmax.cc alone links with four undefined symbols.
+  if ! "$CLANG" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG \
+        -I"$MLIR_AIE_DIR/include" -I"$MLIR_AIE/aie_runtime_lib/AIE2" \
+        -c "$MLIR_AIE/aie_runtime_lib/AIE2/lut_based_ops.cpp" -o "$OUT/lut_based_ops.o" 2>"$OUT/lut.cc.err"; then
+    echo "  lut_based_ops.cpp does NOT COMPILE for AIE2:"; grep -m2 'error:' "$OUT/lut.cc.err"; return 1
+  fi
+  if ! ( cd "$OUT" && ar rcs kernels.a softmax.o lut_based_ops.o ); then
+    echo "  ar FAILED"; return 1
+  fi
+  if ! ( cd "$OUT" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+        --no-xchesscc --no-xbridge --xclbin-name=softmax.xclbin --npu-insts-name=softmax.insts.bin softmax.mlir ) >"$OUT/softmax.aiecc.log" 2>&1; then
+    echo "  softmax .o compiles but LINK/LOWER fails:"; grep -m2 -iE 'undefined symbol|error' "$OUT/softmax.aiecc.log"; return 1
+  fi
+  echo "  built: softmax.xclbin ($(wc -c <"$OUT/softmax.xclbin") B) softmax.insts.bin ($(wc -c <"$OUT/softmax.insts.bin") B)"
+}
+
+rc=0
+# availability, MEASURED not inferred: the ml/softmax example selects aie_kernels/aie2
+# for devicename=npu (its Makefile), and aie2/softmax.cc exports softmax_bf16. If this
+# reaches an xclbin, the dialect-level softmax IS reachable on the device (Sec.3's
+# "not available" is about mm+eltwise FUSION, not this op).
+build_softmax || rc=1
+# The three route shapes probed by the record (see fused-attention-bound-measurements.md):
+#  unit   one attention unit's scores GEMM: [rep*S, HD] @ [HD, S] = 128x128 @ 128x64
+#  rb_s   route-B flatten (GQA merge inside one batch):  [1024,128] @ [128,512]
+#  rb_v   route-B flatten of attn@v:                     [1024,512] @ [512,128]
+build unit   -M 128  -K 128  -N 64   -m 32 -k 64 -n 32 --n-aie-cols 1 || rc=1
+build rb_s   -M 1024 -K 128  -N 512  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
+build rb_v   -M 1024 -K 512  -N 128  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
+exit $rc
