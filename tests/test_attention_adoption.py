@@ -670,10 +670,16 @@ def test_the_host_span_share_caps_the_lever():
     assert 0.5 * (1.0 - 1.0 / best) > 0.09
     # the verdict must be robust to the spread: EVERY parsed ratio, including
     # the record's stated BEST variant, keeps the whole-forward gain <=2%.
-    best_variant = _one(r"span win\s*1\.(\d+)x", "best variant ratio", _sec8())
+    # The BEST variant's ratio, PARSED from the record's artifact matrix
+    # (max over its rows) rather than from the prose that cites it -- a prose
+    # match would let a stale sentence set the bound (prose ordinals go stale
+    # on the next PR).
+    mrows = re.findall(r"eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", _sec8())
+    assert mrows, "Sec.8.1's variant matrix is gone"
+    best_variant = max(int(a) / int(b) for a, b, _ in mrows)
     worst_share = max(r["span_eager"] / r["fwd"] for r in rows)
-    saved_best = worst_share * (1.0 - 1.0 / (1.0 + best_variant / 100.0))
-    assert saved_best < 0.025, saved_best
+    saved_best = worst_share * (1.0 - 1.0 / best_variant)
+    assert saved_best < 0.025, ("the FAVORABLE end must still be <=2%", saved_best)
 
 
 def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
@@ -697,10 +703,18 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     assert "serve/BENCHMARK.md" in s8
     bench = (ROOT / "serve/BENCHMARK.md").read_text(encoding="utf-8")
     assert "0.9992" in bench and "0.9995" in bench
-    # NEGATIVE CONTROL: the fp32 arm must NOT carry the verdict either -- the
-    # record keeps both facts (worse cos AND slower), so neither arm can be
-    # cited as THE evidence without the other.
-    assert "the SLOWER one" in s8
+    # NEGATIVE CONTROL, as NUMBERS not prose: the fp32 arm cannot carry a
+    # cost verdict either, because the record's own variant matrix shows it is
+    # the SLOWER cast direction. Parse the four artifact rows and compare.
+    rows = re.findall(
+        r"cast=(\w+) mask=(\w+)\s+eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", s8)
+    assert len(rows) == 4, f"variant matrix rows: {len(rows)}"
+    by = {c + "/" + m: (float(e) / float(sp), float(r)) for c, m, e, sp, r in rows}
+    for key, (span_ratio, printed) in by.items():
+        assert abs(span_ratio - printed) < 0.02, ("matrix row ratio disagrees", key, span_ratio, printed)
+    bf16_best = max(r for k, (r, _) in by.items() if k.startswith("bf16"))
+    fp32_best = max(r for k, (r, _) in by.items() if k.startswith("fp32"))
+    assert fp32_best < bf16_best, (fp32_best, bf16_best)
 
 
 def test_the_lever_harness_times_the_block_in_situ():

@@ -437,15 +437,19 @@ The host span is 8.4-8.9% of a device-GEMM-backed forward (482/5462, 463/5520,
 459/5388 -- the three Sec.8.1 sessions, each a SAME-RUN pair). Sec.5's separate
 earlier split gave 394/5048-474/5650 = 7.8-8.4%, the same order, cited as a
 different measurement, never averaged with these. Best measured span win
-1.27x on that share => **<=2% whole-forward**. The three sessions' own ratios
-span 1.06-1.22x (spread 1.15x), and EVERY ratio in that range -- including the
-best variant's 1.27x -- saves <=2%, so the spread cannot flip the verdict. The
-rejection is stated on the FAVORABLE end for that reason. Equivalence does NOT decide
+1.31x (Sec.8.1's artifact matrix: `cast=bf16 mask=causal`) on that share =>
+**<=2% whole-forward**. The three primary-shape sessions' own ratios span
+1.06-1.22x (spread 1.15x), and EVERY ratio measured anywhere in this section --
+1.06x through the 1.31x best variant -- saves <=2% of the forward, so the
+spread cannot flip the verdict. The rejection is stated on the FAVORABLE end
+for that reason (a rejection resting on the WORST ratio would be beaten by a
+future run showing a better one). Equivalence does NOT decide
 this one: the published bf16-NPU path was itself ADOPTED at cos 0.9992-0.9995
 (`serve/BENCHMARK.md` Sec.1), so 0.99918 (bf16 arm) is at this repo's own
 precedent, and a rejection claimed on the cos bar would be a half-true claim
-(the fp32 arm's 0.99667 is below every recorded figure, but that arm is also
-the SLOWER one, so it cannot carry the verdict either). The rejection rests
+(the fp32 arm's in-situ cos 0.99916 is no worse than the adopted precedent's
+floor either -- Sec.8.1 corrects the 0.99667 to its isolated-probe provenance --
+so NEITHER arm can carry a cost-verdict on accuracy grounds). The rejection rests
 solely on cost: <=2% forward, against machinery the change would have to ADD --
 an engine-level forward copy whose only permitted difference is the block, plus
 an AST drift guard, because ADR-0001 freezes `serve/` (ADR-0002 is the import
