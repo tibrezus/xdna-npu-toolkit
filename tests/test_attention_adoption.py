@@ -677,6 +677,11 @@ def test_the_host_span_share_caps_the_lever():
     mrows = re.findall(r"eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", _sec8())
     assert mrows, "Sec.8.1's variant matrix is gone"
     best_variant = max(int(a) / int(b) for a, b, _ in mrows)
+    # the prose that CITES the best ratio must AGREE with the matrix it cites --
+    # a stale sentence must not be able to restate a bigger win (probed: 1.31x
+    # -> 1.91x in the verdict line was invisible while the matrix held 1.31x).
+    cited = [float(x) for x in re.findall(r"span win\s+(1\.\d+)x", _sec8())]
+    assert cited and abs(max(cited) - best_variant) < 0.011, (cited, best_variant)
     worst_share = max(r["span_eager"] / r["fwd"] for r in rows)
     saved_best = worst_share * (1.0 - 1.0 / best_variant)
     assert saved_best < 0.025, ("the FAVORABLE end must still be <=2%", saved_best)
@@ -693,7 +698,18 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     # selectively, AND must carry the fp32 CORRECTION (the isolated-probe figure
     # named as PROVENANCE) -- a test that only demanded 0.99667 would go green
     # on the un-corrected record too (probed: it was a stale measured-figure pin).
-    assert "0.99918" in s8 and "0.99916" in s8, "in-situ cos pair must both appear"
+    # BOTH ARMS' IN-SITU cos must appear, and they must come from the MATRIX
+    # (the data), with the PROSE bound to the parsed values. A substring pin
+    # alone cannot tell a matrix edit from a prose edit -- the same figure in
+    # both places made a matrix-only mutation invisible (probe-found).
+    cos_rows = re.findall(r"cast=(\w+) mask=(\w+)[^\n]*cos (0\.\d+)  max\|emb\| ([\d.e-]+)", s8)
+    assert len(cos_rows) == 4, f"variant cos rows: {len(cos_rows)}"
+    cos_by_cast = {c: {v for cc, _, v, _e in cos_rows if cc == c} for c in ("bf16", "fp32")}   # cols: cast,mask,cos,emb
+    assert all(len(v) == 1 for v in cos_by_cast.values()), cos_by_cast  # one value per cast
+    bf16_cos = float(cos_by_cast["bf16"].pop())
+    fp32_cos = float(cos_by_cast["fp32"].pop())
+    assert bf16_cos > fp32_cos, (bf16_cos, fp32_cos)   # the record's stated ordering
+    assert (bf16_cos, fp32_cos) == (0.99918, 0.99916), (bf16_cos, fp32_cos)
     assert "cos 0.99667" not in s8, \
         "the isolated-probe fp32 figure is back as a MEASURED cos; it is provenance only"
     assert "PROVENANCE" in s8, "the correction no longer names what 0.99667 measured"
@@ -769,6 +785,19 @@ def test_the_lever_harness_times_the_block_in_situ():
     # and the flag that gates it must be an OPTION, not unconditional:
     assert "--mask" in _levers_src and '"causal"' in _levers_src, \
         "the is_causal arm is no longer gated behind --mask"
+    # The record prints a 4-ROW VARIANT MATRIX; the harness must be able to
+    # PRODUCE exactly those four combinations, else the record's rows are
+    # not reproducible from the artifact (probed: dropping "fp32" from --cast
+    # choices left every row's NUMBER green).
+    opts = {}
+    for name in ("cast", "mask"):
+        m = re.search(rf'add_argument\("--{name}", choices=\(([^)]*)\), default="([^"]+)"\)', levers)
+        assert m, f"--{name} option vanished or changed shape"
+        opts[name] = [c.strip().strip('"') for c in m.group(1).split(",") if c.strip()]
+    combos = {f"{c}/{m}" for c in opts["cast"] for m in opts["mask"]}
+    recorded = {f"{c}/{m}" for c, m, *_ in re.findall(r"cast=(\w+) mask=(\w+)", _sec8())}
+    assert combos == recorded, (combos, recorded)
+    assert opts["cast"] == ["bf16", "fp32"] and opts["mask"] == ["attn", "causal"], opts
     # 4) device backend, and pyxrt's system-site append BELOW the torch import
     #    (#111 family: hoisting it shadows the venv torch with Arch's build).
     mods = {a.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in [n]}
