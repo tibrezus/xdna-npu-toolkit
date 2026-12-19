@@ -103,6 +103,60 @@ build_softmax() {
   echo "  built: softmax.xclbin ($(wc -c <"$OUT/softmax.xclbin") B) softmax.insts.bin ($(wc -c <"$OUT/softmax.insts.bin") B)"
 }
 
+build_placed() {
+  # The PLACED design (whole_array_placed.py) is the ONLY one with an explicit
+  # L2 scratchpad / MemTile DMA hierarchy (row 1 of an NPU column); the Makefile
+  # makes it MUTUALLY EXCLUSIVE with use_iron ($(error Cannot specify both placed
+  # design and IRON)), so every GEMM measured in #154 -- production AND attention
+  # shapes -- was built on the NO-LOCAL-MEMORY path. #156 builds the same shapes
+  # placed to test whether local memory hides the DMA cost.
+  local name=$1; shift; local d="$OUT/placed"
+  mkdir -p "$d"
+  echo "=== placed-$name ==="
+  if ! ( cd "$SRC" && python3 whole_array_placed.py --dev npu --dtype_in bf16 --dtype_out bf16 \
+         --trace_size 0 "$@" ) > "$d/$name.mlir" 2>"$d/$name.emit.err"; then
+    echo "  PLACED MLIR EMITTER failed:"; sed -n '1,3p' "$d/$name.emit.err"; return 1
+  fi
+  local mk dims dm dk dn
+  mk=$(grep -oE 'mm_[0-9]+x[0-9]+x[0-9]+' "$d/$name.mlir" | head -1)
+  [ -n "$mk" ] || { echo "  no mm_<m>x<k>x<n> link_with in the placed MLIR"; return 1; }
+  dims=${mk#mm_}; dm=${dims%%x*}; local rest=${dims#*x}; dk=${rest%%x*}; dn=${rest##*x}
+  if ! "$CLANG" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG \
+        -Dbf16_bf16_ONLY -DDIM_M="$dm" -DDIM_K="$dk" -DDIM_N="$dn" \
+        -I"$MLIR_AIE_DIR/include" -I"$MLIR_AIE/include" \
+        -c "$MLIR_AIE/aie_kernels/aie2/mm.cc" -o "$d/$mk.o" 2>"$OUT/placed_$name.cc.err"; then
+    echo "  mm.cc does NOT COMPILE for the placed design:"; grep -m2 'error:' "$d/$name.cc.err"; return 1
+  fi
+  if ! ( cd "$d" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+        --no-xchesscc --no-xbridge --xclbin-name=$name.xclbin --npu-insts-name=$name.insts.bin "$name.mlir" ) >"$d/$name.aiecc.log" 2>&1; then
+    echo "  placed kernel .o compiles but LINK/LOWER fails:"; grep -m2 -iE 'undefined symbol|error' "$d/$name.aiecc.log"; return 1
+  fi
+  echo "  built: $d/$name.xclbin ($(wc -c <"$d/$name.xclbin") B) $d/$name.insts.bin ($(wc -c <"$d/$name.insts.bin") B) kernel=$mk"
+}
+
+build_dma() {
+  # The DMA asymptote: memcpy with no compute. #156's fused-attention floor model
+  # is (traffic bytes)/(DMA rate); quoting that rate without a reproducible artifact
+  # is the attributable-numbers failure ADR-0001 exists to prevent.
+  # memcpy.py gives no default for -ch/--channels or -b/--bypass; -l 8388608 -co 4
+  # moves 8388608 int16 elems = 16.8 MB in + 16.8 MB out.
+  local d="$OUT/dma"; mkdir -p "$d"
+  echo "=== dma (memcpy: the DMA rate the floor model uses) ==="
+  if ! ( cd "$MLIR_AIE/programming_examples/basic/memcpy" && python3 memcpy.py -d npu -l 8388608 -co 4 -ch 1 -b 0 ) > "$d/dma.mlir" 2>"$d/dma.emit.err"; then
+    echo "  memcpy EMITTER failed:"; sed -n '1,3p' "$d/dma.emit.err"; return 1
+  fi
+  if ! "$CLANG" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG \
+        -I"$MLIR_AIE_DIR/include" -I"$MLIR_AIE/include" \
+        -c "$MLIR_AIE/aie_kernels/generic/passThrough.cc" -o "$d/passThrough.cc.o" 2>"$d/dma.cc.err"; then
+    echo "  passThrough.cc does NOT COMPILE for AIE2:"; grep -m2 'error:' "$d/dma.cc.err"; return 1
+  fi
+  if ! ( cd "$d" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+        --no-xchesscc --no-xbridge --xclbin-name=dma.xclbin --npu-insts-name=dma.insts.bin dma.mlir ) >"$d/dma.aiecc.log" 2>&1; then
+    echo "  memcpy .o compiles but LINK/LOWER fails:"; grep -m2 -iE 'error' "$d/dma.aiecc.log"; return 1
+  fi
+  echo "  built: $d/dma.xclbin ($(wc -c <"$d/dma.xclbin") B) -- 8388608 int16 elems"
+}
+
 rc=0
 # availability, MEASURED not inferred: the ml/softmax example selects aie_kernels/aie2
 # for devicename=npu (its Makefile), and aie2/softmax.cc exports softmax_bf16. If this
@@ -113,6 +167,9 @@ build_softmax || rc=1
 #  unit   one attention unit's scores GEMM: [rep*S, HD] @ [HD, S] = 128x128 @ 128x64
 #  rb_s   route-B flatten (GQA merge inside one batch):  [1024,128] @ [128,512]
 #  rb_v   route-B flatten of attn@v:                     [1024,512] @ [512,128]
+build_dma || rc=1
+build_placed rb_s  -M 1024 -K 128  -N 512 -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
+build_placed rb_v  -M 1024 -K 512  -N 128 -m 64 -n 32 --n-aie-cols 4 || rc=1
 build unit   -M 128  -K 128  -N 64   -m 32 -k 64 -n 32 --n-aie-cols 1 || rc=1
 build rb_s   -M 1024 -K 128  -N 512  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 build rb_v   -M 1024 -K 512  -N 128  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
