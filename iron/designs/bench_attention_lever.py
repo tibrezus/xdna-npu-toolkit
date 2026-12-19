@@ -48,7 +48,14 @@ B, S = 64, 64  # serve/bench_qwen.py's shapes
 REP = NQ // NKV
 
 
-def make_forward(arm: str, backend, split: dict[str, float]):
+def make_forward(arm: str, backend, split: dict[str, float], *,
+                 cast: str = "bf16", mask: str = "attn"):
+    # cast/mask vary the SDPA call so Sec.8.1's four variants are ALL artifact-
+    # runnable from THIS file (a record that cites a probe nobody can re-run is
+    # not reproducible). "bf16" drops q,k to v's dtype; "fp32" widens v to q,k's
+    # (measured: WORSE cos AND slower). "attn" passes the padding+causal mask
+    # the real path needs; "causal" uses is_causal, which the real path CANNOT
+    # use -- it is the variant the micro-bench used, kept ONLY to bound the win.
     """The frozen forward's body (same imports, same order), with the attention
     block selectable. `split` accumulates ms PER NAMED TERM so one run yields
     both the span and the Sec.5 table. arm='eager' keeps the frozen block
@@ -103,9 +110,16 @@ def make_forward(arm: str, backend, split: dict[str, float]):
                 kk = k.repeat_interleave(REP, 1)
                 vv = v.repeat_interleave(REP, 1)
                 m = causal + (1.0 - ext) * -1e4
-                attn = F.scaled_dot_product_attention(
-                    q.to(torch.bfloat16), kk.to(torch.bfloat16), vv,
-                    attn_mask=m, scale=1.0 / sqrt_hd)
+                if cast == "bf16":
+                    qh, kh, vh = q.to(torch.bfloat16), kk.to(torch.bfloat16), vv
+                else:                     # cast == "fp32": widen v to q,k's dtype
+                    qh, kh, vh = q.float(), kk.float(), vv.float()
+                if mask == "attn":
+                    attn = F.scaled_dot_product_attention(
+                        qh, kh, vh, attn_mask=m, scale=1.0 / sqrt_hd)
+                else:                     # mask == "causal": the micro-bench's variant
+                    attn = F.scaled_dot_product_attention(
+                        qh, kh, vh, is_causal=True, scale=1.0 / sqrt_hd)
                 ctx = attn.permute(0, 2, 1, 3).reshape(Bx, Sx, NQ * HD)
                 split["sdpa_fused"] += t() - t0
             h = h + ly["o"](ctx)
@@ -124,6 +138,8 @@ def main() -> int:
     ap.add_argument("--arm", choices=("eager", "sdpa"), action="append", required=True)
     ap.add_argument("--iters", type=int, default=4)
     ap.add_argument("--weights", default=None)
+    ap.add_argument("--cast", choices=("bf16", "fp32"), default="bf16")
+    ap.add_argument("--mask", choices=("attn", "causal"), default="attn")
     a = ap.parse_args()
     from qwen_backend import QwenBf16Backend
     nb = QwenBf16Backend()
@@ -139,7 +155,7 @@ def main() -> int:
     for arm in a.arm:
         split = dict.fromkeys(("rep_permute", "scores_mm", "mask_add", "softmax",
                                "ctx_mm", "ctx_permute", "sdpa_fused"), 0.0)
-        fwd = make_forward(arm, nb.run, split)
+        fwd = make_forward(arm, nb.run, split, cast=a.cast, mask=a.mask)
         fwd(model, ids, mask)  # warm the GEMM pools outside the timing
         best = None
         for _ in range(a.iters):

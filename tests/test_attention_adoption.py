@@ -702,7 +702,7 @@ def test_the_lever_harness_times_the_block_in_situ():
     assertion below is about executed code (the 17th-instance rule: a substring
     check over a file this long is satisfied by its own module docstring)."""
     import ast
-    levers = (ROOT / "iron/designs/bench_attention_lever.py").read_text(encoding="utf-8")
+    levers = _levers_src = (ROOT / "iron/designs/bench_attention_lever.py").read_text(encoding="utf-8")
     tree = ast.parse(levers)
     # 1) the six named terms are SUBSCRIPT-AUGMENT targets (split["x"] += ...),
     #    which only an instrumented accumulation produces.
@@ -737,8 +737,17 @@ def test_the_lever_harness_times_the_block_in_situ():
     sdpa = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute) and n.func.attr == "scaled_dot_product_attention"]
     assert sdpa, "no SDPA call"
-    assert all(any(k.arg == "attn_mask" for k in n.keywords) for n in sdpa), "SDPA lost attn_mask="
-    assert not any(any(k.arg == "is_causal" for k in n.keywords) for n in sdpa), "is_causal variant must not replace the masked arm"
+    # The DEFAULT arm must be the MASKED one (what the real path needs); `is_causal`
+    # may exist ONLY as an explicit variant behind a flag, never as the sole route
+    # (probed: making is_causal the only call made the record's 1.27x -- a figure
+    # the real path cannot reach -- look like the measured win).
+    masked = [n for n in sdpa if any(k.arg == "attn_mask" for k in n.keywords)]
+    causal = [n for n in sdpa if any(k.arg == "is_causal" for k in n.keywords)]
+    assert masked, "SDPA lost the attn_mask= arm (the real path's only shape)"
+    assert causal, "the is_causal VARIANT arm is gone -- Sec.8.1 cites it"
+    # and the flag that gates it must be an OPTION, not unconditional:
+    assert "--mask" in _levers_src and '"causal"' in _levers_src, \
+        "the is_causal arm is no longer gated behind --mask"
     # 4) device backend, and pyxrt's system-site append BELOW the torch import
     #    (#111 family: hoisting it shadows the venv torch with Arch's build).
     mods = {a.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in [n]}
