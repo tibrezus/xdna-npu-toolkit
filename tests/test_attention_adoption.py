@@ -728,9 +728,17 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     # the caveat is the durable artifact of the squash-merge -- so the guard
     # pins AGREEMENT rather than forcing a single site.)
     pairs = re.findall(r"(0\.\d+)-(0\.\d+) was\b|(?:adopted|ADOPTED) at cos (0\.\d+)-(0\.\d+)", _sec8())
-    flat = sorted({float(x) for pr in pairs for x in pr if x})
-    assert len(flat) == 2, f"precedent range ambiguous in Sec.8: {flat}"
-    lo, hi = flat
+    # Both citation sites must be PRESENT and must AGREE. Probing showed a
+    # numbers-only check passes when one site is DELETED (the surviving pair
+    # still yields exactly two numbers), so the pin is on the PAIRS: two sites,
+    # one distinct range.
+    # each tuple from the alternation has 4 slots, two of them empty -- keep the
+    # filled pair, never `all(pr)` (which rejected every match -> empty set).
+    rngs = {tuple(float(x) for x in pr[0:2]) for pr in pairs if pr[0]} | \
+           {tuple(float(x) for x in pr[2:]) for pr in pairs if pr[2]}
+    assert len(pairs) == 2, f"precedent cited at {len(pairs)} site(s), expected 2"
+    assert len(rngs) == 1, f"precedent ranges disagree in Sec.8: {rngs}"
+    (lo, hi), = rngs
     # EXACT pair equality. The earlier `str(lo) in bench` was a LOOSE SUBSTRING
     # check: a record range mutated to 0.9-0.95 still "matched" because "0.9"
     # is a prefix of 0.9992 -- the same substring-leniency class this repo has
