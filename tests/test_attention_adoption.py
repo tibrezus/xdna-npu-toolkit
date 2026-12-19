@@ -10,6 +10,7 @@ correct from broken is itself the defect). Shapes come from the frozen
 serve/qwen_forward.py constants so a drift in EITHER file breaks the pin.
 """
 from __future__ import annotations
+from collections import Counter
 import re
 from pathlib import Path
 
@@ -652,7 +653,9 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     assert "Equivalence does NOT decide" in s8
     assert "0.99918" in s8 and "0.99667" in s8
     assert "REJECTED" in s8.split("\n## ")[0] or "Verdict: REJECTED" in s8
-    # the precedent must be cited at its file, not asserted in the test
+    # the precedent must be cited AT its file BY the record, not asserted here --
+    # the record naming the file is what makes the claim checkable.
+    assert "serve/BENCHMARK.md" in s8
     bench = (ROOT / "serve/BENCHMARK.md").read_text(encoding="utf-8")
     assert "0.9992" in bench and "0.9995" in bench
     # NEGATIVE CONTROL: the fp32 arm must NOT carry the verdict either -- the
@@ -693,6 +696,9 @@ def test_the_lever_harness_times_the_block_in_situ():
               and ((isinstance(x.func, ast.Attribute) and x.func.attr == "perf_counter")
                    or (isinstance(x.func, ast.Name) and x.func.id in names))]
         assert pc, "the perf_counter alias is never CALLED in the layer loop -- timing not in-situ"
+        rope = [x for x in ast.walk(loop) if isinstance(x, ast.Call)
+                and isinstance(x.func, ast.Name) and x.func.id == "apply_rope"]
+        assert len(rope) == 2, f"apply_rope called {len(rope)}x in the loop (frozen: q AND k)"
     # 3) the fused arm: SDPA WITH an attn_mask keyword (not is_causal: the
     #    production path carries a padding mask, and the mask-free variant is
     #    exactly what manufactured the 1.60x over-claim).
@@ -726,6 +732,54 @@ def test_the_lever_harness_times_the_block_in_situ():
     soft = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute) and n.func.attr == "softmax"]
     assert soft, "eager arm lost torch.softmax -- arms no longer differ"
+
+    # THE fidelity claim, pinned as ONE definition: the harness's eager arm
+    # carries the SAME MULTISET of tensor operations as the frozen forward's
+    # attention block, scoped symmetrically on both sides to the statements
+    # between the first `repeat_interleave` and the last `reshape` (frozen:
+    # the layer loop body; harness: the `arm == "eager"` branch). Timer
+    # statements (AugAssign into the split dict) are skipped. A dropped step,
+    # an added cast or a swapped operand is RED on EITHER side.
+    # MULTISET, not sequence: chained-call positions tie on col_offset
+    # (`(attn @ v).permute().reshape()` written as ONE statement vs TWO
+    # statements yields a different ORDER but the same ops), so an ORDER pin
+    # would cry wolf on correct code. The arithmetic-critical fact -- the span
+    # has TWO matmuls -- is carried by the "@" count in the same counter.
+    def _block_ops(src, eager_branch):
+        tree = ast.parse(src)
+        stmts = None
+        if eager_branch:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If) and isinstance(node.test, ast.Compare) \
+                        and getattr(node.test.left, "id", None) == "arm" \
+                        and getattr(node.test.comparators[0], "value", None) == "eager":
+                    stmts = list(node.body)
+                    break
+        else:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.For) and getattr(node.target, "id", None) == "ly":
+                    stmts = list(node.body)
+                    break
+        assert stmts is not None, "block scoping failed: neither loop nor branch found"
+        def ops_of(st):
+            out = []
+            for x in ast.walk(st):
+                if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute):
+                    out.append(x.func.attr)
+                elif isinstance(x, ast.BinOp) and isinstance(x.op, ast.MatMult):
+                    out.append("@")
+            return out
+        per = [ops_of(st) for st in stmts]
+        first = next((i for i, o in enumerate(per) if "repeat_interleave" in o), None)
+        last = max((i for i, o in enumerate(per) if "reshape" in o), default=None)
+        assert first is not None and last is not None and last >= first, per[:8]
+        counter = Counter(tok for chunk in per[first:last + 1] for tok in chunk)
+        return counter
+    fz = _block_ops(QWEN.read_text(encoding="utf-8"), False)
+    lv = _block_ops(levers, True)
+    assert fz == lv, ("eager arm drifted from the frozen block",
+                      dict(fz - lv), dict(lv - fz))
+    assert fz["@"] == 2, f"the span must hold BOTH matmuls, found {fz['@']} \u2111 scores and ctx"
 
 
 def test_the_record_keeps_the_158_correction_visible():
