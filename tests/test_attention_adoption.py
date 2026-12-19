@@ -795,12 +795,21 @@ def test_the_lever_harness_times_the_block_in_situ():
     cast_ifs = [n for n in ast.walk(tree)
                 if isinstance(n, (ast.If, ast.IfExp))
                 and any(isinstance(x, ast.Name) and x.id == "cast" for x in ast.walk(n.test))]
-    widened = [n for n in cast_ifs if any(isinstance(x, ast.Attribute) and x.attr == "float"
-                                          for x in ast.walk(n))]
-    castback = [n for n in cast_ifs if any(isinstance(x, ast.Attribute) and x.attr == "to"
-                                           for x in ast.walk(n))]
+    assert len(cast_ifs) >= 2, f"only {len(cast_ifs)} cast-gated branch(es)"
+    # Each operation pinned BY ITS OPERANDS, never by "contains a float call":
+    # a probe showed the widened check was satisfied by the cast branch's own
+    # `q.float()` calls -- the WRONG line -- so deleting the mask widening left
+    # the guard green. The RECEIVER must be named: widening calls `m.float()`
+    # (m = the attention MASK); castback calls `attn.to(...)` (attn = the FUSED
+    # OUTPUT that the frozen Linear's _n2t then mis-reads as int16).
+    def recv_call(node, attr, recv_name):
+        return [x for x in ast.walk(node) if isinstance(x, ast.Call)
+                and isinstance(x.func, ast.Attribute) and x.func.attr == attr
+                and isinstance(x.func.value, ast.Name) and x.func.value.id == recv_name]
+    widened = [n for n in cast_ifs if recv_call(n, "float", "m")]
+    castback = [n for n in cast_ifs if recv_call(n, "to", "attn")]
     assert widened and castback, \
-        f"fp32 arm lost its mask-widening or output-cast branch ({len(widened)}, {len(castback)})"
+        f"fp32 arm lost mask-widening ({len(widened)}) or output castback ({len(castback)})"
     # and the flag that gates it must be an OPTION, not unconditional:
     assert "--mask" in _levers_src and '"causal"' in _levers_src, \
         "the is_causal arm is no longer gated behind --mask"
