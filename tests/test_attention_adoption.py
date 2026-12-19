@@ -782,6 +782,21 @@ def test_the_lever_harness_times_the_block_in_situ():
     causal = [n for n in sdpa if any(k.arg == "is_causal" for k in n.keywords)]
     assert masked, "SDPA lost the attn_mask= arm (the real path's only shape)"
     assert causal, "the is_causal VARIANT arm is gone -- Sec.8.1 cites it"
+    # The fp32 arm's TWO load-bearing lines, pinned as CODE (deleting either
+    # was invisible to every earlier assertion): the attn_mask must be WIDENED
+    # when cast=fp32 (SDPA rejects a bf16 attn_mask against an fp32 query --
+    # measured as a RuntimeError), and the fused OUTPUT must be cast BACK to
+    # bf16 (the frozen Linear's _n2t .view(int16) would otherwise double the
+    # last dim -> `no compiled qwen GEMM for K=4096 N=1024`, measured on the
+    # first fp32 device run).
+    cast_ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                and any(isinstance(x, ast.Name) and x.id == "cast" for x in ast.walk(n.test))]
+    widened = [n for n in cast_ifs if any(isinstance(x, ast.Attribute) and x.attr == "float"
+                                          for x in ast.walk(n))]
+    castback = [n for n in cast_ifs if any(isinstance(x, ast.Attribute) and x.attr == "to"
+                                           for x in ast.walk(n))]
+    assert widened and castback, \
+        f"fp32 arm lost its mask-widening or output-cast branch ({len(widened)}, {len(castback)})"
     # and the flag that gates it must be an OPTION, not unconditional:
     assert "--mask" in _levers_src and '"causal"' in _levers_src, \
         "the is_causal arm is no longer gated behind --mask"
