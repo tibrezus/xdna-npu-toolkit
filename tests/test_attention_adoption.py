@@ -272,6 +272,17 @@ def _sec7():
     return rec[i:]
 
 
+def _sec3():
+    # Sec.3's CONTAMINATED table: those figures are records, and the tests that
+    # reason ABOUT them (2.7x gap, 11.5 s, best-of-5 tail) must READ them rather
+    # than restate them -- otherwise a re-measurement leaves those comparisons
+    # green on numbers the record no longer carries.
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 3. Route B is closed by throughput")
+    j = rec.index("## 4. The host-side dtype levers")
+    return rec[i:j]
+
+
 def _one(pattern, what, text=None):
     # A constant quoted EXACTLY ONCE under an ANCHORED pattern. Two values is
     # ambiguity, not agreement, so the test refuses rather than picking; the
@@ -316,11 +327,29 @@ def _measured():
     # patterns capture the number, never restate it: a hardcoded figure here
     # would be a second home and would go green when the record changed.
     rb_ms = _one(r"calls `x ([\d.]+) ms =", "clean rb call ms")
+    # Sec.7.1's clean pair, and the spread DERIVED from the samples the record
+    # quotes: 1.85x is not a separate measurement, it IS max/min of those times,
+    # so deriving it keeps ONE home and makes the sampling rule bite on drift.
+    # line-anchored to the rb_s ROW: the rb_v row carries a different pair, and
+    # a pattern that spans both rows returns two values -- which _one rejects.
+    iron_ms = _one(r"@ 128x512  placed [\d.]+ ms  iron ([\d.]+) ms", "clean iron rb_s ms")
+    placed_ms = _one(r"@ 128x512  placed ([\d.]+) ms", "clean placed rb_s ms")
+    # the block quotes min/p50/max per shape; the SPREAD is the ratio of the
+    # extremes across BOTH rows, so both rows are read and combined here.
+    mins = [float(v) for v in re.findall(r"min +([\d.]+)", _sec7())]
+    maxs = [float(v) for v in re.findall(r"max +([\d.]+) ms   spread", _sec7())]
+    assert len(mins) == len(maxs) == 2, (mins, maxs)
+    lo, hi = min(mins), max(maxs)
+    contam_lo = _one(r"rb_s  1024x128 @ 128x512: +([\d.]+) ms", "Sec.3 rb_s ms", _sec3())
+    contam_hi = _one(r"rb_v  1024x512 @ 512x128: +([\d.]+) ms", "Sec.3 rb_v ms", _sec3())
+    contam_total = _one(r"= +([\d.]+) s/forward", "Sec.3 contaminated total", _sec3())
     conv_ms = _one(r"on the host alone,\n\*\*([\d.]+) ms\*\*", "host conversion ms")
     return dict(DMA_GBPS=dma_gbps * 1e9, MEM_MS=mem_ms, GOPS_ATT=comp_gops * 1e9,
                 GOPS_PROD=prod_gops * 1e9, CONTAM_GOPS=contam_gops * 1e9,
                 GEMM_MS=gemm_ms, TRAFFIC_MB=traffic_mb, FLOOR_MS=floor_ms,
-                CLEAN_CALL_MS=rb_ms, CONV_MS=conv_ms,
+                CLEAN_CALL_MS=rb_ms, CONV_MS=conv_ms, IRON_MS=iron_ms, PLACED_MS=placed_ms,
+                SPREAD=hi / lo, CONTAM_LO=contam_lo, CONTAM_HI=contam_hi,
+                CONTAM_TOTAL_S=contam_total,
                 HOST_MS=(host_lo, host_hi))
 
 
@@ -346,6 +375,12 @@ def _fused_traffic_bytes(g):
 
 _M = _measured()          # ONE read; the arithmetic tests share these bindings
 CLEAN_CALL_MS = _M["CLEAN_CALL_MS"]
+SPREAD = _M["SPREAD"]
+IRON_MS = _M["IRON_MS"]
+PLACED_MS = _M["PLACED_MS"]
+CONTAM_LO = _M["CONTAM_LO"]
+CONTAM_HI = _M["CONTAM_HI"]
+CONTAM_TOTAL_S = _M["CONTAM_TOTAL_S"]
 CONV_MS = _M["CONV_MS"]
 DMA_GBPS = _M["DMA_GBPS"]
 GOPS_ATT = _M["GOPS_ATT"]
@@ -467,8 +502,10 @@ def test_route_b_loses_by_2_3x_not_24x():
     # NEGATIVE CONTROL: the retracted figure must remain DISTINGUISHABLE -- 11.5
     # s is >20x the host span, so a future re-measurement that lands near it is
     # reproducing the contaminated number, not a clean one.
-    RETRACTED_PAIR_MS = 1.75 + 4.67        # 1792 PAIRS from the Sec.3 figures
-    assert 1792 * RETRACTED_PAIR_MS / HOST_MS[0] > 20          # 11.5 s / 0.394 s = 29x
+    # Sec.3's own pair and total, parsed: a future re-measurement near 11.5 s
+    # is reproducing the contaminated number, so the test must see it, not recall it.
+    assert CONTAM_TOTAL_S * 1e3 / HOST_MS[0] > 20, CONTAM_TOTAL_S
+    assert abs((CONTAM_LO + CONTAM_HI) * 1792 - CONTAM_TOTAL_S * 1e3) < 100   # ms
 
 
 def test_a_host_side_conversion_can_rivet_a_device_measurement():
@@ -478,7 +515,7 @@ def test_a_host_side_conversion_can_rivet_a_device_measurement():
     Pinned: the conversion's cost and the two GEMMs' device-identical work, so the
     asymmetry cannot be attributed to narrow-N."""
     conv_ms = CONV_MS            # host, 1024x512 f32 -> bf16
-    gemm_ms = 0.257            # clean device-side rb_s/rb_v
+    gemm_ms = IRON_MS            # clean device-side rb_s/rb_v (Sec.7.1 table)
     assert conv_ms > gemm_ms, (conv_ms, gemm_ms)
     # rb_s and rb_v do the SAME device work: identical MMUL and identical traffic
     rb_s, rb_v = (1024, 128, 512), (1024, 512, 128)
@@ -497,18 +534,17 @@ def test_best_of_5_cannot_resolve_a_1_8x_spread():
     1.9x). Sec.3's 4.67 ms for rb_v is a best-of-5 tail of that distribution.
     Pinned as a sampling rule: a claim about a ms comparison needs >=40 interleaved
     samples, and any pair separated by less than the spread is not a finding."""
-    SPREAD = 1.85              # measured within-session, both shapes
-    assert SPREAD > 1.4, SPREAD
+    assert 1.4 < SPREAD < 3.0, SPREAD   # DERIVED: Sec.7.2's max/min sample times
     # the retracted pair (1.75 vs 4.67) is separated by 2.7x, ABOVE the spread, so
     # the spread alone does not explain THAT gap -- the conversion does (prev test).
-    assert 4.67 / 1.75 > SPREAD
+    assert CONTAM_HI / CONTAM_LO > SPREAD
     # the CLEAN pair (0.255 placed vs 0.257 iron) is INSIDE the spread, therefore
     # "placed beats iron" is NOT established at these shapes -- and the record says
     # 1.005x, i.e. reports it as within-noise, which is what this pins.
-    assert 0.260 / 0.255 < SPREAD and 0.257 / 0.254 < SPREAD
+    assert max(IRON_MS, PLACED_MS) / min(IRON_MS, PLACED_MS) < SPREAD   # Sec.7.1 pair
     # NEGATIVE CONTROL: a claim separated by >2x the spread IS resolvable, so the
     # rule is a threshold and not a ban on measuring.
-    assert 11.5e3 / 923 > 2 * SPREAD   # the retracted figure vs the clean one
+    assert CONTAM_TOTAL_S * 1e3 / (3584 * CLEAN_CALL_MS) > 2 * SPREAD   # retracted vs clean
 
 
 def test_the_record_keeps_the_156_corrections_visible():
