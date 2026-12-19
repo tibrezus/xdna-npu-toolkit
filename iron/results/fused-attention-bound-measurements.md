@@ -356,13 +356,34 @@ no committed artifact, which is why this table is NEW, not a re-quote). Same
 frozen-forward body, same `QwenBf16Backend` GEMMs, best-of-3 interleaved, inputs
 prepared outside the timing:
 
+Three INDEPENDENT sessions of the committed artifact (the ratio itself is spread-
+sensitive, so ONE session cannot stand as THE measurement — the exact hazard #156
+fixed for the GEMM tables; caught the same day in my OWN new section):
+
 ```
-arm           forward_ms  split_ms
-eager          5462  rep_permute=88  scores_mm=215  mask_add=53  softmax=49  ctx_mm=48  ctx_permute=30
-sdpa           5298  sdpa_fused=394
-span eager 482 ms  sdpa 394 ms  ratio 1.22x
-cos(eager,sdpa) ['0.99918' x4]  max|emb| 4.51e-03
+session A: eager 5462 fwd  spans rep_permute=88 scores_mm=215 mask_add=53 softmax=49 ctx_mm=48 ctx_permute=30
+           sdpa  5298 fwd  sdpa_fused=394    span eager 482  sdpa 394  ratio 1.22x
+session B: eager 5520 fwd  rep_permute=92 scores_mm=199 mask_add=54 softmax=48 ctx_mm=44 ctx_permute=26
+           sdpa  5456 fwd  sdpa_fused=436    span eager 463  sdpa 436  ratio 1.06x
+session C: eager 5388 fwd  rep_permute=88 scores_mm=202 mask_add=55 softmax=46 ctx_mm=42 ctx_permute=26
+           sdpa  5245 fwd  sdpa_fused=381    span eager 459  sdpa 381  ratio 1.21x
+cos(eager,sdpa) 0.99918 x4 in EVERY session   max|emb| 4.51e-03 in EVERY session
 ```
+
+The SPREAD on the RATIO: 1.22 / 1.06 = **1.15x within-session spread across
+sessions** (best/worst of the three same-run ratios). The span SHARE is
+stable (463-482 / 5388-5520 = 8.4-8.9%) because both arms share the same
+GEMM total; the ratio swings because the SDPA span itself does (381-436
+ms). cos is EXACTLY reproducible (0.99918, 4.51e-03 three times over) so
+the equivalence finding is solid; the SPEED finding is a RANGE, and the
+verdict below rests on the range's best end.
+
+WHY ONLY THE BEST END DECIDES: a rejection that quoted the WORST ratio
+(1.06x) would be beaten by a future run showing 1.27x; rejecting on the
+MOST FAVORABLE measured ratio (1.27x, the `is_causal` variant) is the only
+framing that is ROBUST to the spread. Every ratio in the 1.06-1.27x range
+saves <=2% of the forward (Sec.8.4's sizing law), so the spread CANNOT
+change the verdict — and the test re-derives exactly that.
 
 Variants, one session (`sdpa_mech` probes, device backend, same discipline):
 bf16+`attn_mask` 1.22x, bf16+`is_causal` 1.27x, **fp32+mask 1.12x (cos 0.99667)**,
@@ -396,7 +417,10 @@ no cast direction that preserves eager's arithmetic.
 
 The host span is 8.2-8.8% of a device-GEMM-backed forward (482/5462, 394-474/5048-5650
 across sessions -- same order, never compared across runs). Best measured span win
-1.27x on that share => **<=2% whole-forward**. Equivalence does NOT decide
+1.27x on that share => **<=2% whole-forward**. The three sessions' own ratios
+span 1.06-1.22x (spread 1.15x), and EVERY ratio in that range -- including the
+best variant's 1.27x -- saves <=2%, so the spread cannot flip the verdict. The
+rejection is stated on the FAVORABLE end for that reason. Equivalence does NOT decide
 this one: the published bf16-NPU path was itself ADOPTED at cos 0.9992-0.9995
 (`serve/BENCHMARK.md` Sec.1), so 0.99918 (bf16 arm) is at this repo's own
 precedent, and a rejection claimed on the cos bar would be a half-true claim

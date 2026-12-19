@@ -614,34 +614,66 @@ def _sec8():
 
 
 def _host():
-    """Sec.8's measured host-lever figures, parsed (one home)."""
+    """Sec.8's measured host-lever figures, PARSED from every session (one home).
+    A single session's ratio cannot be THE number: the record quotes three and
+    names the spread, so the parser must collect ALL of them -- otherwise a
+    record edit that changes one session goes unseen by a `_one(...)` reader."""
     s8 = _sec8()
-    eager = _one(r"span eager (\d+) ms", "host eager span", s8)
-    sdpa = _one(r" sdpa (\d+) ms  ratio", "host sdpa span", s8)
-    return dict(eager=eager, sdpa=sdpa,
-                ratio=_one(r"ratio (\d\.\d+)x", "harness same-run ratio", s8))
+    # "session A: eager 5462 fwd ..." then "... span eager 482  sdpa 394  ratio 1.22x"
+    rows = re.findall(
+        r"session (\w): eager (\d+) fwd(?: [^\n]*)?\n\s+sdpa\s+(\d+) fwd\s+"
+        r"sdpa_fused=\d+\s+span eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", s8)
+    assert len(rows) == 3, f"expected 3 sessions in Sec.8, found {len(rows)}"
+    out = []
+    for name, fwd, sdpafwd, se, sd, ratio in rows:
+        out.append(dict(session=name, fwd=int(fwd), sdpa_fwd=int(sdpafwd),
+                        span_eager=int(se), span_sdpa=int(sd),
+                        ratio=float(ratio), recorded_ratio_span=int(se) / int(sd)))
+    for r in out:
+        assert abs(r["ratio"] - r["span_eager"] / r["span_sdpa"]) < 0.01, \
+            ("record ratio disagrees with its own spans", r)
+    return out
+
+
+def _spread(ratios):
+    """The SPREAD as a DERIVED quantity, never a restated constant: max/min of
+    the parsed ratios, exactly as #156's SPREAD rule requires."""
+    return max(ratios) / min(ratios)
 
 
 def test_the_host_span_share_caps_the_lever():
-    """#158's sizing law: a lever cannot beat its own share. The host attention
-    span is ~8-9% of a device-GEMM-backed forward, so even a 1.27x span win is
-    <=2% whole-forward. Pinned from the record's quoted pair, not restated."""
-    m = _host()
-    e, s_ = m["eager"], m["sdpa"]
-    assert 350 < s_ < e < 520, (e, s_)                  # the quoted pair is sane
-    assert abs(m["ratio"] - e / s_) < 0.05, (m["ratio"], e / s_)  # harness line agrees
-    # share of forward as the record states it (8.2-8.8%): derive it, don't quote
-    fwd = _one(r"forward \(482/(\d+)", "device-GEMM forward", _sec8())
-    assert abs(e / fwd * 100 - 8.8) < 0.2, (e, fwd)
-    ratio = e / s_
-    assert 1.15 < ratio < 1.35, ratio
-    # Sizing law: a span-only win saves share*(1 - 1/ratio) of the forward.
-    share = e / fwd
-    saved = share * (1.0 - 1.0 / ratio)
-    assert saved < 0.025, saved                     # the record's "<=2%"
-    # NEGATIVE CONTROL: the SAME ratio at HALF the share WOULD save >9% --
-    # the bound is the share, not the ratio, and the arithmetic says so.
-    assert 0.5 * (1.0 - 1.0 / ratio) > 0.09
+    """#158's sizing law, re-derived from EVERY session the record prints. A lever
+    cannot beat its own share: the host attention span is ~8-9% of a device-GEMM
+    forward, so even the BEST span win is <=2% whole-forward -- and that bound
+    holds across the record's own ratio SPREAD, which is why the rejection is
+    stated on the FAVORABLE end."""
+    rows = _host()
+    ratios = [r["ratio"] for r in rows]
+    assert all(1.0 < x < 1.35 for x in ratios), ratios        # sane span wins
+    # spread as DERIVED (max/min of parsed ratios) must match the record's claim
+    sp = _spread(ratios)
+    assert abs(sp - _one(r"SPREAD on the RATIO.*?= \*\*([\d.]+)x", "record spread", _sec8())) < 0.02, sp
+    assert sp > 1.10, f"record spread {sp} -- multi-session honesty must be VISIBLE"
+    for r in rows:
+        share = r["span_eager"] / r["fwd"]
+        # the record states the share as a RANGE; EVERY session's own share must
+        # fall INSIDE it -- parsing both bounds, not matching one of them.
+        lo, hi = (float(x) for x in re.findall(r"= (\d\.\d+)-(\d\.\d+)%", _sec8())[0])
+        assert lo - 0.05 <= share * 100 <= hi + 0.05, (share, lo, hi, r)
+        # Sizing law: a span-only win saves share*(1 - 1/ratio) of the forward.
+        saved = share * (1.0 - 1.0 / r["ratio"])
+        assert saved < 0.025, ("a session whose win would exceed 2% contradicts Sec.8.4", saved, r)
+    # NEGATIVE CONTROL: the law is the SHARE, not the RATIO -- the same best
+    # ratio at 50% share would save >9%, so a claim of "span win => small" is
+    # only meaningful WITH the share pinned. Arithmetic, not prose.
+    best = max(ratios)
+    assert 0.5 * (1.0 - 1.0 / best) > 0.09
+    # the verdict must be robust to the spread: EVERY parsed ratio, including
+    # the record's stated BEST variant, keeps the whole-forward gain <=2%.
+    best_variant = _one(r"span win\s*1\.(\d+)x", "best variant ratio", _sec8())
+    worst_share = max(r["span_eager"] / r["fwd"] for r in rows)
+    saved_best = worst_share * (1.0 - 1.0 / (1.0 + best_variant / 100.0))
+    assert saved_best < 0.025, saved_best
 
 
 def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
