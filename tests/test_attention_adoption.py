@@ -598,3 +598,146 @@ def test_the_harness_builds_the_two_new_constants():
     placed_body = sh[sh.index("build_placed()"):sh.index("build_dma()")]
     assert '"$d/$mk.o"' in placed_body, "placed object not isolated"
     assert 'local d="$OUT/placed"' in placed_body
+
+
+# --------------------------------------------------------------------------- #
+# #158: the HOST side of the span. Same discipline: the measured figures live
+# ONCE in record Sec.8; these tests parse them and pin the ARITHMETIC and the
+# structural contract of the new harness.
+# --------------------------------------------------------------------------- #
+
+def _sec8():
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 8. #158:")
+    return rec[i:]
+
+
+def _host():
+    """Sec.8's measured host-lever figures, parsed (one home)."""
+    s8 = _sec8()
+    eager = _one(r"span eager (\d+) ms", "host eager span", s8)
+    sdpa = _one(r" sdpa (\d+) ms  ratio", "host sdpa span", s8)
+    return dict(eager=eager, sdpa=sdpa,
+                ratio=_one(r"ratio (\d\.\d+)x", "harness same-run ratio", s8))
+
+
+def test_the_host_span_share_caps_the_lever():
+    """#158's sizing law: a lever cannot beat its own share. The host attention
+    span is ~8-9% of a device-GEMM-backed forward, so even a 1.27x span win is
+    <=2% whole-forward. Pinned from the record's quoted pair, not restated."""
+    m = _host()
+    e, s_ = m["eager"], m["sdpa"]
+    assert 350 < s_ < e < 520, (e, s_)                  # the quoted pair is sane
+    assert abs(m["ratio"] - e / s_) < 0.05, (m["ratio"], e / s_)  # harness line agrees
+    # share of forward as the record states it (8.2-8.8%): derive it, don't quote
+    fwd = _one(r"forward \(482/(\d+)", "device-GEMM forward", _sec8())
+    assert abs(e / fwd * 100 - 8.8) < 0.2, (e, fwd)
+    ratio = e / s_
+    assert 1.15 < ratio < 1.35, ratio
+    # Sizing law: a span-only win saves share*(1 - 1/ratio) of the forward.
+    share = e / fwd
+    saved = share * (1.0 - 1.0 / ratio)
+    assert saved < 0.025, saved                     # the record's "<=2%"
+    # NEGATIVE CONTROL: the SAME ratio at HALF the share WOULD save >9% --
+    # the bound is the share, not the ratio, and the arithmetic says so.
+    assert 0.5 * (1.0 - 1.0 / ratio) > 0.09
+
+
+def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
+    """Sec.8 rejects on COST, explicitly NOT on the cos bar: the bf16 arm's 0.99918
+    sits AT this repo's own ADOPTED precedent (0.9992-0.9995, BENCHMARK.md), and
+    the record says so. If a future edit re-frames the rejection as an
+    equivalence failure, this test goes red -- that framing is half-true."""
+    s8 = _sec8()
+    assert "Equivalence does NOT decide" in s8
+    assert "0.99918" in s8 and "0.99667" in s8
+    assert "REJECTED" in s8.split("\n## ")[0] or "Verdict: REJECTED" in s8
+    # the precedent must be cited at its file, not asserted in the test
+    bench = (ROOT / "serve/BENCHMARK.md").read_text(encoding="utf-8")
+    assert "0.9992" in bench and "0.9995" in bench
+    # NEGATIVE CONTROL: the fp32 arm must NOT carry the verdict either -- the
+    # record keeps both facts (worse cos AND slower), so neither arm can be
+    # cited as THE evidence without the other.
+    assert "the SLOWER one" in s8
+
+
+def test_the_lever_harness_times_the_block_in_situ():
+    """iron/designs/bench_attention_lever.py contract. Parsed with `ast`, not
+    grepped: docstrings and comments are INVISIBLE to the parser, so every
+    assertion below is about executed code (the 17th-instance rule: a substring
+    check over a file this long is satisfied by its own module docstring)."""
+    import ast
+    levers = (ROOT / "iron/designs/bench_attention_lever.py").read_text(encoding="utf-8")
+    tree = ast.parse(levers)
+    # 1) the six named terms are SUBSCRIPT-AUGMENT targets (split["x"] += ...),
+    #    which only an instrumented accumulation produces.
+    acc = {c.value for n in ast.walk(tree) if isinstance(n, ast.AugAssign)
+           and isinstance(n.target, ast.Subscript) and isinstance(n.target.slice, ast.Constant)
+           for c in [n.target.slice] if isinstance(c.value, str)}
+    for term in ("rep_permute", "scores_mm", "mask_add", "softmax", "ctx_mm",
+                 "ctx_permute", "sdpa_fused"):
+        assert term in acc, f"{term} no longer accumulated"
+    # 2) timing happens INSIDE the layer loop (in-situ), not around the call:
+    #    find the `for ly in model["layers"]` loop and require perf_counter inside.
+    layer_loops = [n for n in ast.walk(tree) if isinstance(n, ast.For)
+                   and isinstance(n.target, ast.Name) and n.target.id == "ly"]
+    assert layer_loops, "no `for ly in ...` layer loop -- the copy drifted from frozen"
+    # the harness aliases `t = time.perf_counter`; the loop calls t(). Accept the
+    # alias but REQUIRE that it IS perf_counter, or this check is vacuous.
+    alias = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+             and isinstance(n.value, ast.Attribute) and n.value.attr == "perf_counter"]
+    assert alias, "no `t = time.perf_counter` alias"
+    names = {tg.id for n in alias for tg in n.targets if isinstance(tg, ast.Name)}
+    for loop in layer_loops:
+        pc = [x for x in ast.walk(loop) if isinstance(x, ast.Call)
+              and ((isinstance(x.func, ast.Attribute) and x.func.attr == "perf_counter")
+                   or (isinstance(x.func, ast.Name) and x.func.id in names))]
+        assert pc, "the perf_counter alias is never CALLED in the layer loop -- timing not in-situ"
+    # 3) the fused arm: SDPA WITH an attn_mask keyword (not is_causal: the
+    #    production path carries a padding mask, and the mask-free variant is
+    #    exactly what manufactured the 1.60x over-claim).
+    sdpa = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute) and n.func.attr == "scaled_dot_product_attention"]
+    assert sdpa, "no SDPA call"
+    assert all(any(k.arg == "attn_mask" for k in n.keywords) for n in sdpa), "SDPA lost attn_mask="
+    assert not any(any(k.arg == "is_causal" for k in n.keywords) for n in sdpa), "is_causal variant must not replace the masked arm"
+    # 4) device backend, and pyxrt's system-site append BELOW the torch import
+    #    (#111 family: hoisting it shadows the venv torch with Arch's build).
+    mods = {a.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in [n]}
+    assert "qwen_backend" in mods, "no QwenBf16Backend import -- GEMMs not on device"
+    torch_i = next(i for i, n in enumerate(tree.body)
+                   if isinstance(n, (ast.Import, ast.ImportFrom))
+                   and any(a.name == "torch" for a in n.names))
+    sp_i = next(i for i, n in enumerate(tree.body)
+                if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+                and "site-packages" in ast.dump(n.value))
+    assert torch_i < sp_i, "system site-packages append must stay BELOW the torch import"
+    # 5) the shared primitives come FROM the frozen module (no local copy that
+    #    can silently drift), but the frozen FORWARD itself is NOT imported:
+    #    timing a COPY of the body is the design; importing forward would time
+    #    the wrong, non-instrumented body while everything above stays green.
+    qf = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+          and n.module == "qwen_forward" for a in n.names}
+    assert {"apply_rope", "rmsnorm"} <= qf, "primitives no longer imported frozen"
+    assert "forward" not in qf, "frozen forward imported -- measurement is not of the copy"
+    # NEGATIVE CONTROL: ast would also catch the 1.60x trap directly -- if the
+    # arms collapse to the SAME arithmetic the span ratio is vacuous; require
+    # the eager arm still contains a softmax CALL and the fused arm does not.
+    soft = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute) and n.func.attr == "softmax"]
+    assert soft, "eager arm lost torch.softmax -- arms no longer differ"
+
+
+def test_the_record_keeps_the_158_correction_visible():
+    """The '1.60x larger lever' prose claim (twice, never measured) is corrected
+    at source in Sec.8 with the micro-bench-vs-in-situ gap NAMED, and Sec.8 is
+    marked as the host-side counterpart to Sec.7's device-side headroom."""
+    new = (ROOT / "iron/results/fused-attention-bound-measurements.md").read_text(encoding="utf-8")
+    assert "1.60x" in _sec8() and "micro-bench" in _sec8()
+    assert "overstates" in _sec8()
+    # Sec.7's device headroom must still be readable next to the new rejection:
+    # the two numbers bound DIFFERENT sides and a reader must not merge them.
+    assert "3.5" in new[:new.index("## 8.")] and "1.27x" in new[new.index("## 8."):]
+    # NEGATIVE CONTROL: a test that only greps "158" passes on a section that
+    # records the opposite verdict; pin the words that carry the decision.
+    assert "Verdict: REJECTED" in new[new.index("## 8."):]

@@ -339,3 +339,85 @@ reason for not attempting it is gone; and it is no longer closed, so **it is the
 open item going forward**. `tests/test_attention_adoption.py` pins the corrected
 constants and the two retracted claims device-free; no adoption has been made.
 
+## 8. #158: the HOST side of the span -- fused torch SDPA -- also bound, and REJECTED
+
+Sec.0-7 bounded the device routes against a host baseline; nobody had measured
+whether the host baseline itself can be beaten by fusing its own 6 eager ops (the
+shape every comparable toolchain converges on: TensorRT fused attention, ONNX
+Runtime's attention subgraph fusion, LiteRT `MultiHeadAttention`, oneDNN/ZenDNN
+SDPA, MNN). Prose claimed twice it was "the likely larger lever" -- on a
+mask-free micro-bench that reported 1.60x. That claim was wrong, and wrong twice
+over: wrong in size, and wrong about what the fusion costs.
+
+### 8.1 The measurement: in-situ, device-GEMM-backed, one session per arm
+
+`iron/designs/bench_attention_lever.py` (the reproducible home; Sec.5's split had
+no committed artifact, which is why this table is NEW, not a re-quote). Same
+frozen-forward body, same `QwenBf16Backend` GEMMs, best-of-3 interleaved, inputs
+prepared outside the timing:
+
+```
+arm           forward_ms  split_ms
+eager          5462  rep_permute=88  scores_mm=215  mask_add=53  softmax=49  ctx_mm=48  ctx_permute=30
+sdpa           5298  sdpa_fused=394
+span eager 482 ms  sdpa 394 ms  ratio 1.22x
+cos(eager,sdpa) ['0.99918' x4]  max|emb| 4.51e-03
+```
+
+Variants, one session (`sdpa_mech` probes, device backend, same discipline):
+bf16+`attn_mask` 1.22x, bf16+`is_causal` 1.27x, **fp32+mask 1.12x (cos 0.99667)**,
+fp32+causal 1.15x (cos 0.99667). `cos(eager,eager)=1.00000000` -- eager is
+bit-deterministic run-to-run, so the 0.9992 / 0.9967 deltas are attributable to
+fusion, not to noise.
+
+### 8.2 Why the micro-bench overclaimed a third time
+
+The 1.60x figure came from an isolated 6-op-vs-SDPA lambda at [64,16,64,128]
+tensors. In-situ: 1.22x. Same failure direction as Sec.5's scores_mm (2x) and
+#156's 24x-vs-2.3x: **the same expression measured outside its context overstates
+the win**; here the extra inflation is that the micro-bench used `is_causal` with
+all-ones ext, while the real path carries a padding `attn_mask` that forces an
+extra materialised [B,NQ,S,S] broadcast tensor per layer. Mechanism checked by
+profiler: BOTH `attn_mask=` and `is_causal=` resolve to
+`aten::_scaled_dot_product_flash_attention_for_cpu` -- the padding mask does NOT
+knock SDPA off its fused path; the cost difference is the mask tensor, not a
+backend switch.
+
+### 8.3 Arithmetic, not precision, is what the fusion costs
+
+The frozen span runs q,k at float32 (apply_rope's LUT promotes them -- Sec.4's
+dtype finding) and casts scores to bf16 only for `ctx_mm`. SDPA demands ONE dtype
+for q/k/v, so either q,k DROP to bf16 (cos 0.99918) or v WIDENS to fp32 and the
+whole fused body runs fp32 (cos 0.99667 -- WORSE, because the fused op also
+reroutes the `attn @ v` accumulation order, not just the score matmul). There is
+no cast direction that preserves eager's arithmetic.
+
+### 8.4 Verdict: REJECTED, with the sizing that closes the whole lever
+
+The host span is 8.2-8.8% of a device-GEMM-backed forward (482/5462, 394-474/5048-5650
+across sessions -- same order, never compared across runs). Best measured span win
+1.27x on that share => **<=2% whole-forward**. Equivalence does NOT decide
+this one: the published bf16-NPU path was itself ADOPTED at cos 0.9992-0.9995
+(`serve/BENCHMARK.md` Sec.1), so 0.99918 (bf16 arm) is at this repo's own
+precedent, and a rejection claimed on the cos bar would be a half-true claim
+(the fp32 arm's 0.99667 is below every recorded figure, but that arm is also
+the SLOWER one, so it cannot carry the verdict either). The rejection rests
+solely on cost: <=2% forward, against machinery the change would have to ADD --
+an engine-level forward copy whose only permitted difference is the block, plus
+an AST drift guard, because ADR-0001 freezes `serve/` (ADR-0002 is the import
+seam, not the freeze; named precisely because conflating them was the shape of
+an earlier half-true claim). Not
+adopted; #21's on-device fused kernel (3.5-4.1x on the same span, unbuilt) remains
+the larger prize, and its sizing is now bounded by this section: even it lands at
+~10% whole-forward on these shapes because the span share, not its speed, caps
+the payoff.
+
+The forward TOTALS (5462 vs 5298) are within the session's own spread and are NOT
+cited as evidence; the SAME-RUN span ratio decides, and the cos column is
+documented, not the decision criterion (Sec.8.4 puts the precedent: 0.9992-0.9995 was
+accepted for the NPU path).
+
+`build_attention_gemms.sh` / `bench_attention_lever.py` are device-bound, no CI
+job (matching their siblings). Decision facts pinned device-free in
+`tests/test_attention_adoption.py`.
+
