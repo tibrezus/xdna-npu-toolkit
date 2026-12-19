@@ -310,7 +310,9 @@ def _measured():
     floor = max(_fused_traffic_bytes(g) * nl / (dma_gbps * 1e9),
                 2 * B * g["NQ"] * S * S * g["HD"] * nl / (comp_gops * 1e9)) * 1e3
     assert abs(floor - floor_ms) < 1.0, ("floor vs record", floor, floor_ms)
-    assert abs(2 * B * g["NQ"] * S * S * g["HD"] * nl / (contam_gops * 1e9) * 1e3 - 791) < 2
+    # the record quotes the contaminated-rate cost too; parsed, not restated.
+    contam_ms = _one(r"= +([\d.]+) ms   <- LOSES", "contaminated-rate ms")
+    assert abs(2 * B * g["NQ"] * S * S * g["HD"] * nl / (contam_gops * 1e9) * 1e3 - contam_ms) < 2
     # patterns capture the number, never restate it: a hardcoded figure here
     # would be a second home and would go green when the record changed.
     rb_ms = _one(r"calls `x ([\d.]+) ms =", "clean rb call ms")
@@ -395,9 +397,8 @@ def test_the_contaminated_rate_drove_the_rejection_not_the_traffic_model():
     mmul_layer = 2 * g["B"] * g["NQ"] * g["S"] * g["S"] * g["HD"]
     # the contaminated RATE is what Sec.6 actually hit, and ALONE it reverses the
     # verdict against VALID one-pass traffic -- the load-bearing term.
-    CONTAM_GOPS = 38e9
-    at_contaminated = mmul_layer * NL / CONTAM_GOPS * 1e3
-    assert at_contaminated > HOST_MS[0] * 1.8, at_contaminated   # 791 ms: LOSES by 2x
+    at_contaminated = mmul_layer * NL / _M["CONTAM_GOPS"] * 1e3
+    assert at_contaminated > HOST_MS[0] * 1.8, at_contaminated   # record: LOSES by 2x
     assert max(good, mmul_layer * NL / GOPS_ATT * 1e3) < HOST_MS[0]  # clean: WINS
     # NEGATIVE CONTROL: traffic DOES bind eventually -- k re-read S/kc times at
     # kc=4 costs 666 ms/forward and LOSES -- so the win is traffic-sensitive and
