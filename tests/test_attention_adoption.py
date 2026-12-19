@@ -789,7 +789,11 @@ def test_the_lever_harness_times_the_block_in_situ():
     # bf16 (the frozen Linear's _n2t .view(int16) would otherwise double the
     # last dim -> `no compiled qwen GEMM for K=4096 N=1024`, measured on the
     # first fp32 device run).
-    cast_ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+    # `ast.If` AND `ast.IfExp`: the mask widening is written as a TERNARY
+    # (`m.float() if cast == "fp32" else m`), so an If-only scan saw nothing
+    # -- the same class of miss as grepping for a shape the code does not use.
+    cast_ifs = [n for n in ast.walk(tree)
+                if isinstance(n, (ast.If, ast.IfExp))
                 and any(isinstance(x, ast.Name) and x.id == "cast" for x in ast.walk(n.test))]
     widened = [n for n in cast_ifs if any(isinstance(x, ast.Attribute) and x.attr == "float"
                                           for x in ast.walk(n))]
