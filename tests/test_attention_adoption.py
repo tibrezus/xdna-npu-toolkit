@@ -762,12 +762,25 @@ def test_the_lever_harness_times_the_block_in_situ():
                     break
         assert stmts is not None, "block scoping failed: neither loop nor branch found"
         def ops_of(st):
+            # timer accumulations (`split[...] += t() - t0`) are instrumentation,
+            # not the block: skip the whole statement, or its BinOp leaks a
+            # `sub` token (measured: 5 of them).
+            if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Subscript):
+                return []
             out = []
             for x in ast.walk(st):
                 if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute):
                     out.append(x.func.attr)
-                elif isinstance(x, ast.BinOp) and isinstance(x.op, ast.MatMult):
-                    out.append("@")
+                elif isinstance(x, ast.BinOp):
+                    # MatMult counted as "@" (the span's TWO GEMMs), and EVERY
+                    # other operator too: a probe showed the mask-add line
+                    # (`scores + causal + (1.0-ext)*-1e4`) contributed ZERO tokens
+                    # under a calls+matmul-only rule, so arithmetic drift INSIDE
+                    # the block was invisible. Operators are part of the block.
+                    out.append("@" if isinstance(x.op, ast.MatMult)
+                               else type(x.op).__name__.lower())
+                elif isinstance(x, ast.UnaryOp):
+                    out.append(type(x.op).__name__.lower())
             return out
         per = [ops_of(st) for st in stmts]
         first = next((i for i, o in enumerate(per) if "repeat_interleave" in o), None)
