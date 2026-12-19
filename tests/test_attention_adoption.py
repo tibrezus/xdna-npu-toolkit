@@ -731,8 +731,20 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     flat = sorted({float(x) for pr in pairs for x in pr if x})
     assert len(flat) == 2, f"precedent range ambiguous in Sec.8: {flat}"
     lo, hi = flat
-    assert f"{lo:.4f}".rstrip("0") in bench or str(lo) in bench, (lo, hi)
-    assert f"{hi:.4f}".rstrip("0") in bench or str(hi) in bench, (lo, hi)
+    # EXACT pair equality. The earlier `str(lo) in bench` was a LOOSE SUBSTRING
+    # check: a record range mutated to 0.9-0.95 still "matched" because "0.9"
+    # is a prefix of 0.9992 -- the same substring-leniency class this repo has
+    # been hunting (probe: the range change left the test green).
+    # The separator must be dash-AGNOSTIC: serve/BENCHMARK.md prints the range
+    # with an EN DASH ("0.9992\u20130.9995"), the record with an ASCII hyphen.
+    # `[^\d\w]` accepts either. (A hyphen-only pattern would match NOTHING in
+    # the cited file and the equality would fail on an EMPTY set -- RED, but
+    # for the wrong reason: it would not distinguish "the file changed" from
+    # "the pattern is blind", which is the same blind-guard failure this repo
+    # keeps hunting.)
+    bench_pairs = {tuple(float(x) for x in pr)
+                   for pr in re.findall(r"(0\.9\d+)[^\d\w](0\.9\d+)", bench)}
+    assert (lo, hi) in bench_pairs, (lo, hi, sorted(bench_pairs))
     # And the correction must stay SELF-CONTAINED: the isolated-probe figure
     # appears EXACTLY ONCE in Sec.8 (as provenance), never in a data row --
     # deleting the sentence that explains it left a dangling correction green.
