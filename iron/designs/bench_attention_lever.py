@@ -126,6 +126,15 @@ def make_forward(arm: str, backend, split: dict[str, float], *,
                 else:                     # mask_mode == "causal": the micro-bench's variant
                     attn = F.scaled_dot_product_attention(
                         qh, kh, vh, is_causal=True, scale=1.0 / sqrt_hd)
+                # The DOWNSTREAM cast is LOAD-BEARING, not cosmetic: the frozen
+                # forward's Linear wrapper does _t2n(x) -> .view(torch.int16), so an
+                # fp32 `attn` silently DOUBLES the last dim and the next GEMM dies
+                # with `no compiled qwen GEMM for K=4096 N=1024` (measured on the
+                # first fp32 device run). The fp32 arm therefore casts the fused
+                # OUTPUT back to bf16 so the frozen contract holds -- which is
+                # exactly the extra cost Sec.8.3 attributes the fp32 variant to.
+                if cast == "fp32":
+                    attn = attn.to(torch.bfloat16)
                 ctx = attn.permute(0, 2, 1, 3).reshape(Bx, Sx, NQ * HD)
                 split["sdpa_fused"] += t() - t0
             h = h + ly["o"](ctx)
