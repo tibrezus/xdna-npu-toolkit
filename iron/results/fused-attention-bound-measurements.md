@@ -415,8 +415,10 @@ no cast direction that preserves eager's arithmetic.
 
 ### 8.4 Verdict: REJECTED, with the sizing that closes the whole lever
 
-The host span is 8.2-8.8% of a device-GEMM-backed forward (482/5462, 394-474/5048-5650
-across sessions -- same order, never compared across runs). Best measured span win
+The host span is 8.4-8.9% of a device-GEMM-backed forward (482/5462, 463/5520,
+459/5388 -- the three Sec.8.1 sessions, each a SAME-RUN pair). Sec.5's separate
+earlier split gave 394/5048-474/5650 = 7.8-8.4%, the same order, cited as a
+different measurement, never averaged with these. Best measured span win
 1.27x on that share => **<=2% whole-forward**. The three sessions' own ratios
 span 1.06-1.22x (spread 1.15x), and EVERY ratio in that range -- including the
 best variant's 1.27x -- saves <=2%, so the spread cannot flip the verdict. The
