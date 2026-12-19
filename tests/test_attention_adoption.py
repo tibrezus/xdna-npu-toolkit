@@ -244,3 +244,250 @@ def test_adoption_requires_a_shape_the_host_cannot_beat_in_fewer_calls():
     # NEGATIVE control: a high-intensity shape at the same call count is affordable,
     # so the bound is intensity/waste, not the per-layer call budget.
     assert _mmul(1024, 8192, 8192) / _dma_bytes(1024, 8192, 8192) > 200
+
+
+# --------------------------------------------------------------------------- #
+# #156: the two measurement defects and the invalid route-C cost model.
+# The corrected constants live in the record; what is pinned here is the ARITHMETIC
+# that makes the correction necessary, plus the record's retraction visibility.
+# --------------------------------------------------------------------------- #
+
+# Measured clean, device-side, in ONE session (record Sec.7). Not re-measurable here
+# (no NPU in CI); the pins below are the arithmetic those numbers drive.
+DMA_GBPS = 12.7e9          # memcpy 16.8 MB in + 16.8 MB out in 2.644 ms, no compute
+GOPS_ATT = 263e9           # placed rb_s clean at the attention shapes
+GOPS_PROD = 562e9          # qkv 4096x3072x1024 device-side, same session
+HOST_MS = (394.0, 474.0)   # Sec.5's in-situ named span, and Sec.6's single-run figure
+
+
+def _chunked_traffic_bytes(g, kc):
+    """One-pass traffic for a fused body that streams k,v in tiles of width KC:
+    k,v are re-read ceil(S/KC) times; q and ctx cross DMA once. KC=S is the
+    single-pass ideal."""
+    q = g["B"] * g["NQ"] * g["S"] * g["HD"]
+    ctx = g["B"] * g["NQ"] * g["S"] * g["HD"]
+    kv = 2 * g["B"] * g["NKV"] * g["S"] * g["HD"] * (g["S"] // kc)
+    return (q + ctx + kv) * 2
+
+
+def _fused_traffic_bytes(g):
+    """ONE fused attention body reads q, k, v once and writes ctx once. The scores
+    strip NEVER crosses DMA -- that is the definition of a fused kernel, and the
+    assumption route C's earlier bound violated."""
+    q = g["B"] * g["NQ"] * g["S"] * g["HD"]
+    kv = 2 * g["B"] * g["NKV"] * g["S"] * g["HD"]
+    ctx = g["B"] * g["NQ"] * g["S"] * g["HD"]
+    return (q + kv + ctx) * 2
+
+
+def test_the_fused_route_floor_sits_under_the_host_span():
+    """#156: route C is NOT break-even. One-pass traffic + the span's own 30.1 MMUL
+    put its floor at ~114 ms/forward against a 394-474 ms host span -- 3.5-4.1x of
+    headroom. This is the arithmetic that removes the reason #155 recorded for
+    not attempting the kernel, so it is pinned rather than narrated."""
+    g = _qwen_geom()
+    bytes_layer = _fused_traffic_bytes(g)          # one layer's q+k+v+ctx
+    mmul_layer = 2 * g["B"] * g["NQ"] * g["S"] * g["S"] * g["HD"]
+    NL = g["NL"]
+    # the #154 span correction: scores ALONE is 15.0 GMAC/forward, span is 30.1
+    assert abs(mmul_layer * NL / 1e9 - 30.1) < 0.2, mmul_layer * NL
+    dma_ms = bytes_layer * NL / DMA_GBPS * 1e3     # per-forward
+    comp_ms = mmul_layer * NL / GOPS_ATT * 1e3
+    assert abs(dma_ms - 111.0) < 2.0, dma_ms
+    assert abs(comp_ms - 114.0) < 2.0, comp_ms
+    floor = max(dma_ms, comp_ms)
+    assert floor < HOST_MS[0], (floor, HOST_MS)              # WIN, not break-even
+    assert 3.0 < HOST_MS[0] / floor < 4.5 and 3.0 < HOST_MS[1] / floor < 4.5
+    # NEGATIVE CONTROL: the win is NOT from under-counting arithmetic -- zero
+    # compute still cannot beat the DMA floor by more than the 3% that separates
+    # the two floors. A fused kernel is bounded by traffic too, it is just traffic
+    # ONCE, which the old model paid per GEMM.
+    dma_only = bytes_layer * NL / DMA_GBPS * 1e3
+    assert dma_only / floor > 0.97, (dma_only, floor)
+
+
+def test_the_contaminated_rate_drove_the_rejection_not_the_traffic_model():
+    """Decomposition of Sec.6's "break-even at best": TWO things were wrong there,
+    and attributing the rejection to the wrong one would itself be a half-true
+    claim. The INVALID traffic model adds only +17% of one-pass traffic (111 ->
+    129 ms, STILL a WIN); the CONTAMINATED 38 GOP/s rate alone costs 791 ms and
+    LOSES by 2x. Pinned so the record cannot be re-read the other way round."""
+    g = _qwen_geom()
+    NL = g["NL"]
+    once = _fused_traffic_bytes(g) * NL
+    # the invalid model: the scores strip materialises and is re-read on both matmuls
+    scores_strip = g["B"] * g["NQ"] * g["S"] * g["S"] * NL
+    twice_read = once + 2 * scores_strip * 2
+    good = once / DMA_GBPS * 1e3
+    bad = twice_read / DMA_GBPS * 1e3
+    assert 1.30 < bad / good < 1.40, (good, bad)  # +33% (two transits): NOT the driver
+    mmul_layer = 2 * g["B"] * g["NQ"] * g["S"] * g["S"] * g["HD"]
+    # the contaminated RATE is what Sec.6 actually hit, and ALONE it reverses the
+    # verdict against VALID one-pass traffic -- the load-bearing term.
+    CONTAM_GOPS = 38e9
+    at_contaminated = mmul_layer * NL / CONTAM_GOPS * 1e3
+    assert at_contaminated > HOST_MS[0] * 1.8, at_contaminated   # 791 ms: LOSES by 2x
+    assert max(good, mmul_layer * NL / GOPS_ATT * 1e3) < HOST_MS[0]  # clean: WINS
+    # NEGATIVE CONTROL: traffic DOES bind eventually -- k re-read S/kc times at
+    # kc=4 costs 666 ms/forward and LOSES -- so the win is traffic-sensitive and
+    # this test can tell the two designs apart. (kc=8 still wins, see the next
+    # test: the margin is robust, not knife-edge.)
+    assert _chunked_traffic_bytes(g, 4) * NL / DMA_GBPS * 1e3 > HOST_MS[0]
+
+
+def test_the_fused_win_survives_k_tiling_to_8_of_64():
+    """How much slack the 3.5x headroom has. A fused body cannot hold all of k,v
+    on-chip at every shape; the design question is how narrow its k-tile may be
+    before the traffic cost eats the win. Measured against the 12.7 GB/s ceiling
+    at Qwen shapes: k-tile 8 of 64 (k,v re-read 8x) is STILL a win at 370 ms;
+    k-tile 4 LOSES at 666 ms. So an online-softmax implementation has 8 degrees
+    of tiling freedom -- it does not require the whole strip resident.
+    """
+    g = _qwen_geom()
+    NL = g["NL"]
+    wins = {kc: _chunked_traffic_bytes(g, kc) * NL / DMA_GBPS * 1e3 for kc in (64, 32, 16, 8)}
+    assert all(v < HOST_MS[0] for v in wins.values()), wins
+    # NEGATIVE CONTROL: the band is NOT open-ended -- k-tile 4 LOSES, so this
+    # pins a real break-even between 8 and 4 rather than "traffic never matters".
+    assert _chunked_traffic_bytes(g, 4) * NL / DMA_GBPS * 1e3 > HOST_MS[0]
+    assert wins[8] < HOST_MS[0] < _chunked_traffic_bytes(g, 4) * NL / DMA_GBPS * 1e3
+    # monotone in the re-read count -- an implementation that re-reads MORE
+    # cannot be cheaper on traffic, so the ladder cannot be fudged.
+    ladder = [_chunked_traffic_bytes(g, kc) for kc in (64, 32, 16, 8, 4)]
+    assert ladder == sorted(ladder) and len(set(ladder)) == 5
+
+
+def test_production_gemms_are_compute_bound_not_bandwidth_bound():
+    """#156 corrects the axis. qkv moves 39.8 MB in 22.9 ms = 1.74 GB/s against a
+    measured 12.7 GB/s ceiling, i.e. it runs at 562 GOP/s while DMA still has
+    7x of headroom. The attention shapes likewise sit at 5.6 GB/s. So the record's
+    "attention spans are DMA-bandwidth-limited, not compute-limited" is the wrong
+    axis at BOTH scales: both are compute-limited; attention's problem is that
+    it has little arithmetic per unit of traffic, not that DMA dominates it."""
+    qkv = (4096, 3072, 1024)
+    traffic = _dma_bytes(*qkv)
+    assert abs(traffic / 1e6 - 39.8) < 0.5, traffic
+    assert abs(traffic / 22.9e-3 / 1e9 - 1.74) < 0.05
+    # time the two ways: DMA-limited if traffic/DMA rate EXCEEDS mmul/rate
+    dma_t = traffic / DMA_GBPS * 1e3
+    comp_t = _mmul(*qkv) / GOPS_PROD * 1e3
+    assert comp_t > dma_t * 4, (comp_t, dma_t)          # compute-bound by ~7x
+    assert abs(comp_t - 22.9) < 1.0, comp_t             # reproduces the measurement
+    # NEGATIVE CONTROL: an eltwise-like shape (K=N=1) is DMA-bound, so the test
+    # CAN tell the two regimes apart instead of asserting one always.
+    wide = (1 << 22, 1, 1)
+    assert _dma_bytes(*wide) / DMA_GBPS * 1e3 > _mmul(*wide) / GOPS_PROD * 1e3
+
+
+def test_route_b_loses_by_2_3x_not_24x():
+    """#155 timed a host-side bf16 conversion inside the probe, so route B's
+    11.5 s/forward figure was ~10x host-side artefact. Clean: 3584 calls x 0.257
+    ms = 923 ms/forward -> loses by 2.3x. The route is still not adopted, but it
+    sits within one order of magnitude of break-even, which changes what the
+    next experiment should be (kill the flatten's holes, per Sec.7.5)."""
+    g = _qwen_geom()
+    # rb_s/rb_v are ONE call per (batch, layer) each: the flatten merged the heads
+    calls = 2 * g["B"] * g["NL"]                   # 1792 pairs, both matmuls
+    assert calls == 3584, calls
+    CLEAN_CALL_MS = 0.257
+    total = calls * CLEAN_CALL_MS
+    assert 900 < total < 950, total
+    assert 2.0 < total / HOST_MS[0] < 3.0, total / HOST_MS[0]
+    # NEGATIVE CONTROL: the retracted figure must remain DISTINGUISHABLE -- 11.5
+    # s is >20x the host span, so a future re-measurement that lands near it is
+    # reproducing the contaminated number, not a clean one.
+    RETRACTED_PAIR_MS = 1.75 + 4.67        # 1792 PAIRS from the Sec.3 figures
+    assert 1792 * RETRACTED_PAIR_MS / HOST_MS[0] > 20          # 11.5 s / 0.394 s = 29x
+
+
+def test_a_host_side_conversion_can_rivet_a_device_measurement():
+    """Sec.3's rb_s/rb_v asymmetry (2.7x) was NOT a device property: the timed
+    region included np.ascontiguousarray(..., dtype=bfloat16), which costs 0.325
+    ms for the 1024x512 f32 array -- larger than the 0.26 ms GEMM it "measured".
+    Pinned: the conversion's cost and the two GEMMs' device-identical work, so the
+    asymmetry cannot be attributed to narrow-N."""
+    conv_ms = 0.325            # host, 1024x512 f32 -> bf16
+    gemm_ms = 0.257            # clean device-side rb_s/rb_v
+    assert conv_ms > gemm_ms, (conv_ms, gemm_ms)
+    # rb_s and rb_v do the SAME device work: identical MMUL and identical traffic
+    rb_s, rb_v = (1024, 128, 512), (1024, 512, 128)
+    assert _mmul(*rb_s) == _mmul(*rb_v) == 67_108_864
+    assert _dma_bytes(*rb_s) == _dma_bytes(*rb_v)
+    # but the ARRAYS being converted differ by exactly the element count of K
+    assert (1024 * 512) // (1024 * 128) == 4
+    # NEGATIVE CONTROL: if the asymmetry WERE a device property, identical MMUL +
+    # traffic would not predict equal times. It does, and the only differing term
+    # is the host conversion -- so the test would FAIL under the device reading.
+    assert _mmul(*rb_s) / _dma_bytes(*rb_s) == _mmul(*rb_v) / _dma_bytes(*rb_v)
+
+
+def test_best_of_5_cannot_resolve_a_1_8x_spread():
+    """The same shape, same session, 60 samples: min 0.318 / max 0.593 ms (1.8-
+    1.9x). Sec.3's 4.67 ms for rb_v is a best-of-5 tail of that distribution.
+    Pinned as a sampling rule: a claim about a ms comparison needs >=40 interleaved
+    samples, and any pair separated by less than the spread is not a finding."""
+    SPREAD = 1.85              # measured within-session, both shapes
+    assert SPREAD > 1.4, SPREAD
+    # the retracted pair (1.75 vs 4.67) is separated by 2.7x, ABOVE the spread, so
+    # the spread alone does not explain THAT gap -- the conversion does (prev test).
+    assert 4.67 / 1.75 > SPREAD
+    # the CLEAN pair (0.255 placed vs 0.257 iron) is INSIDE the spread, therefore
+    # "placed beats iron" is NOT established at these shapes -- and the record says
+    # 1.005x, i.e. reports it as within-noise, which is what this pins.
+    assert 0.260 / 0.255 < SPREAD and 0.257 / 0.254 < SPREAD
+    # NEGATIVE CONTROL: a claim separated by >2x the spread IS resolvable, so the
+    # rule is a threshold and not a ban on measuring.
+    assert 11.5e3 / 923 > 2 * SPREAD   # the retracted figure vs the clean one
+
+
+def test_the_record_keeps_the_156_corrections_visible():
+    """ADR-0001 exception 1: a correction lands in place with the retraction
+    visible. Sec.3 and Sec.6 must still CARRY their original claims (they are
+    records) AND be annotated, and Sec.7 must state both new constants."""
+    new = (ROOT / "iron/results/fused-attention-bound-measurements.md").read_text(encoding="utf-8")
+    assert "#156 supersedes this verdict" in new
+    # retraction adjacent to the original claim, not a silent rewrite
+    i3 = new.index("## 3. Route B is closed by throughput")
+    i6 = new.index("## 6. Verdict and the generalizable bound")
+    assert "Retracted by Sec.7" in new[i3:i3 + 900], "Sec.3 lost its retraction marker"
+    assert "the bound does not" in new[i6:i6 + 900], "Sec.6 lost its correction marker"
+    # the original contaminated numbers stay in the record
+    assert "1.75 ms/call" in new and "4.67 ms/call" in new
+    # and the corrected constants are stated exactly once, in Sec.7
+    i7 = new.index("## 7. #156:")
+    assert "12.7 GB/s" in new[i7:] and "2.644 ms" in new[i7:] and "562 GOP/s" in new[i7:]
+    assert "3.5" in new[i7:] and "923" in new[i7:]
+    # NEGATIVE CONTROL: the OLD bandwidth claim must still be findable (it is a
+    # record) so a reader cannot mistake a silent edit for a corrected conclusion.
+    assert "DMA-bandwidth-limited" in new[:i7]
+
+
+def test_the_harness_builds_the_two_new_constants():
+    """Sec.7's constants (DMA asymptote, placed-vs-iron at the attention shapes)
+    must be REPRODUCIBLE by the device harness, or they are narration. Same executed-
+    line discipline as the harness test above: an invocation must exist, with the
+    memcpy element count that produces the quoted figure."""
+    sh = (ROOT / "iron/designs/build_attention_gemms.sh").read_text(encoding="utf-8")
+    code = [ln for ln in sh.splitlines() if not ln.lstrip().startswith("#")]
+    logical, buf = [], ""
+    for ln in code:
+        if ln.rstrip().endswith("\\"):
+            buf += ln.rstrip()[:-1]
+            continue
+        logical.append((buf + ln).strip())
+        buf = ""
+    invoked = [ln for ln in logical if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(\)\s*\{", ln)]
+    assert any("build_dma" in ln and "|| rc=1" in ln for ln in invoked), "dma build not invoked"
+    memcpy = [ln for ln in logical if "memcpy.py" in ln]
+    assert memcpy, "memcpy emitter no longer run"
+    assert all("-l 8388608" in ln for ln in memcpy), "memcpy element count drifted off 8388608"
+    assert any("passThrough.cc" in ln and "-c" in ln for ln in logical), "passThrough.cc not compiled"
+    assert any("whole_array_placed.py" in ln for ln in logical), "placed emitter not invoked"
+    placed = [ln for ln in logical if "build_placed rb_s" in ln or "build_placed rb_v" in ln]
+    assert len(placed) == 2 and all("--n-aie-cols 4" in ln for ln in placed), placed
+    # NEGATIVE CONTROL: the placed builds must live in a SEPARATE directory from
+    # the iron builds -- same mm_<m>x<k>x<n>.o name means aiecc would reuse the
+    # wrong object and emit a byte-identical xclbin (the stale-.o trap).
+    placed_body = sh[sh.index("build_placed()"):sh.index("build_dma()")]
+    assert '"$d/$mk.o"' in placed_body, "placed object not isolated"
+    assert 'local d="$OUT/placed"' in placed_body

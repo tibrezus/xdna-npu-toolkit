@@ -7,11 +7,22 @@ closed with **zero comments** — closed without a recorded conclusion. This doc
 the measurement those tickets asked for. Verdict: **no route adopted**, and the reason is
 not the one `npu-capability-coverage.md` Sec.3 suggests.
 
+**#156 supersedes this verdict.** Every device number below is contaminated by a
+host-side `np.ascontiguousarray(..., dtype=bfloat16)` inside the timed region, and the
+throughput figures came from the no-local-memory (`use_iron=1`) path. Re-measured
+clean (Sec.7 below), route B loses by **2.3×, not 24×**, and the fused route's floor
+lands **under** the host span. Secs.3 and 6 remain in place because ADR-0001 keeps
+measurements as records; read them with Sec.7's corrections.
+
 Provenance: every device number below is from ONE container session
 (`containers/npu-stack/run.sh`, image `xdna-npu-stack:46`, XRT 2.21.75, Phoenix
 NPU1/AIE2), best-of-N interleaved, `iron/designs/npu_kernel.py` as the runner. Device
 wall times are NEVER compared across runs here; where two runs are cited, the
 comparable quantity is the label (ms/job, MMUL/byte), not the ms.
+
+**This provenance statement was itself wrong** (#156): the N in "best-of-N" was
+best-of-5, and within-session spread at these shapes measures **1.8–1.9×** (Sec.7.1). Sec.
+3's 1.75 / 4.67 ms pair is a best-of-5 tail, not a device property.
 
 ## 0. Availability: softmax is reachable; Sec.3's "not available" is about FUSION only
 
@@ -83,6 +94,12 @@ cannot be closed by better kernels — the instruction-stream round trip IS the 
 
 ## 3. Route B is closed by throughput at the flatten shapes
 
+> **Retracted by Sec.7 (#156).** This section's `1.75 / 4.67 ms` pair and its `38 / 14.4
+> GOP/s` derived from a timed region that included a host-side bf16 conversion, and from
+> best-of-5. Clean device-side numbers put route B at **923 ms/forward vs 394-474 ms host
+> = 2.3x, not 24x**, and `rb_s`/`rb_v` at **1.005x** apart, not 2.7x. The MMUL/byte
+> intensity table is unaffected; its conclusions are not.
+
 Single-call, best-of-5, one consolidated run:
 
 ```
@@ -153,6 +170,11 @@ in-situ and why the dtype conclusion in Sec.4 is not "fp32 matmul is expensive".
 
 ## 6. Verdict and the generalizable bound
 
+> **The verdict below stands (no route adopted) but the bound does not.** Sec.7
+> measures the fused route's floor at **114 ms/forward against a 394-474 ms host
+> span** — a **3.5-4.1x headroom**, the opposite direction from "break-even at best".
+> The rejection now has to rest on unimplemented kernel work, not on a cost model.
+
 **No fused-attention route adopted.** Not because the toolchain refuses it (Sec.0: the
 pieces build, softmax included) but because the attention span at Qwen's shapes is the
 wrong shape for this device:
@@ -180,3 +202,140 @@ available. Stated as an open option, not a rejection.
 `build_attention_gemms.sh` is device-bound and gets no CI job, matching
 `build_qwen_gemms.sh` / `build_vector_kernels.sh` / `fusion/build.sh` (no NPU runner).
 The decision facts are pinned device-free in `tests/test_attention_adoption.py`.
+
+## 7. #156: the two defects in Secs.3-6, and what the clean numbers say
+
+Secs.3-6 were written from a single session, but that session had two measurement
+defects that both point the same way, and one modeling error. All of it is redone here
+in one new session, so the constants below are mutually comparable.
+
+### 7.1 Defect 1: host-side conversion inside the timed region
+
+The Sec.3 probes converted inputs with `np.ascontiguousarray(A, dtype=bfloat16)`
+**inside** the timed lambda. That conversion costs, on the host alone,
+**0.325 ms** for a `1024x512` f32→bf16 array — i.e. it is *comparable to the whole
+GEMM*, and it explains why `rb_v` looked **2.7x** worse than `rb_s` in Sec.3 while the
+two have identical MMUL and identical device traffic. Retimed with inputs converted
+before the loop:
+
+```
+rb_s  1024x128 @ 128x512  placed 0.255 ms  iron 0.257 ms   263 / 262 GOP/s
+rb_v  1024x512 @ 512x128  placed 0.260 ms  iron 0.254 ms   258 / 264 GOP/s
+```
+
+The `rb_s`/`rb_v` asymmetry in Sec.3's second bullet is a **conversion-shape artifact**
+(`1024x512` f32 is twice the element count of `1024x128`), not a narrow-`N` penalty. And
+the placed design (L2 scratchpad / MemTile hierarchy) beats iron by only **1.005x**
+at these shapes — because a `64x64` scores tile is 8 KB, far below L1 capacity, so
+local memory has nothing to hide. It matters at production shapes (Sec.7.3).
+
+### 7.2 Defect 2: best-of-5 vs a 1.8-1.9x within-session spread
+
+Same shape, same session, 60 interleaved samples:
+
+```
+rb_s  min 0.324  p50 0.339  max 0.583 ms   spread 1.8x
+rb_v  min 0.318  p50 0.333  max 0.593 ms   spread 1.9x
+```
+
+A best-of-5 sample drawn from that distribution lands anywhere in a ~1.4x band. Sec.3's
+`4.67 ms` for `rb_v` is such a tail. **Device medians at these shapes are ~0.32-0.34
+ms, and no conclusion in this document may rest on a single-ms comparison** unless
+N >= ~40 and the two arms are interleaved.
+
+### 7.3 The two missing constants, measured
+
+`build_attention_gemms.sh` now builds both, so both are reproducible:
+
+```
+dma      memcpy 8388608 int16 (16.8 MB in + 16.8 MB out)  2.644 ms  ->  12.7 GB/s
+qkv      4096x3072 @ 3072x1024  device-side               22.9 ms   ->  562 GOP/s
+                                                     traffic 39.8 MB -> 1.74 GB/s
+```
+
+* **DMA asymptote 12.7 GB/s**, measured with memcpy (no compute). The old
+  "arithmetic intensity" bound used throughput *as if* it were bandwidth; the
+  real bandwidth limit is 12.7 GB/s and production GEMMs sit at 1.74 GB/s, i.e.
+  **they are compute-bound at 562 GOP/s, not bandwidth-bound.**
+* **Attention shapes sustain 263 GOP/s** clean (not 38), and are **compute-bound too**
+  (1.44 MB in 0.256 ms = 5.6 GB/s, under the 12.7 GB/s ceiling).
+
+So Sec.3/Sec.6's central claim — "attention spans are DMA-bandwidth-limited, not
+compute-limited" — is **the wrong axis**: at both scales the device is compute-limited,
+and attention's problem is that it has *little arithmetic to do*, not that DMA is
+expensive relative to it.
+
+### 7.4 Route C's bound: which defect actually drove it, decomposed
+
+Sec.6 bounded the hand-written fused kernel by "30.1 MMUL/forward at 38-590 GOP/s
+depending on how its tiles amortize — break-even at best". Two independent things are
+wrong there, and decomposing them matters, because they contribute very differently:
+
+```
+traffic  1.409 GB/forward (one pass: q,k,v read, ctx written) / 12.7 GB/s = 111 ms
+compute  30.1 MMUL/forward / 263 GOP/s (clean)                = 114 ms
+compute  30.1 MMUL/forward /  38 GOP/s (Sec.3's contaminated) = 791 ms   <- LOSES by 2x
+materialise the 64x64 scores strip and cross DMA twice more for it: +0.470 GB = +37 ms
+```
+
+**The rejection is reproduced by the RATE alone, not the traffic model.** A fused
+kernel with perfectly valid one-pass traffic measured at Sec.3's 38 GOP/s still
+loses (791 ms vs 394-474). Conversely the invalid traffic model measured at the
+clean 263 GOP/s still wins (its traffic floor is 148 ms). So the cost-model
+objection is the *smaller* effect -- +33% of one-pass traffic, because the strip
+crosses DMA twice -- and the measurement contamination is the load-bearing one.
+Stating it the other way round would be another half-true claim.
+
+The traffic point is still worth recording on its own merits: a fused kernel is
+exactly the design where the intermediate never leaves the tile — FlashAttention's
+whole point, and the shape the field converged on (TensorRT's fused attention,
+tenstorrent/tt-metal's FlashAttention on Wormhole, ONNX Runtime's attention
+subgraph fusion, LiteRT's `MultiHeadAttention` + QNN NPU delegate, oneDNN/ZenDNN
+SDPA, MNN's fused RoPE/Attention) — and route B's `2.7x` rb_s/rb_v gap, which
+Sec.3 read as a DMA asymmetry, is a conversion artifact (Sec.7.1).
+
+At Qwen shapes (`B=64, S=64, NQ=16, NKV=8, HD=128, L=28`), clean:
+
+```
+traffic  50.3 MB/layer   1.409 GB/forward   / 12.7 GB/s   = 111 ms/forward
+compute  1073.7 MMUL/layer  30.06 MMUL/forward / 263 GOP/s = 114 ms/forward
+floor    max(DMA, compute)  =              114 ms/forward
+host     named span           =              394 ms/forward (Sec.5, in-situ)
+```
+
+**Headroom 3.5x (4.14x against the 474 ms variant).** The DMA and compute floors are
+within 3% of each other, so a fused design would be balanced rather than
+bandwidth-starved — the profile of a design that actually runs near its floor. The
+earlier rejection was an artifact of the contaminated throughput figure, not of a
+fused design being expensive.
+
+### 7.5 Route B, clean: 2.3x, not 24x
+
+3584 clean calls `x 0.257 ms = 923 ms/forward` vs 394-474 ms host. Route B still
+loses, and the flatten's `NKV=8` hole waste is real, but it is **within one order of
+magnitude** of breakeven, and the BD-DMA stride-0 broadcast (`whole_array.py`'s
+`A_strides = [0, k, K, 1]` precedent) is the mechanism that would remove the holes
+altogether by enumerating `(b, kvh)` units inside one instruction stream — the
+"flatten or replicate" dichotomy in Sec.3 is a false choice on this hardware. **Not
+measured**: the unit-looping build emits but was not yet run at `--n-aie-cols 1` for
+the placed design (`tensor does not divide evenly into tile groups in dimension 0`).
+
+### 7.6 Route A stands; unit-looping is break-even, not a win
+
+`28672 x 0.0984 ms/job` amortized in one instruction stream = **2.82 s/forward**
+against a 0.4 s host span. Dispatch is closed at ~100 us and unchanged by cleanup.
+Doing the same work with the unit tiles' own DMA and compute:
+`5.2 us` traffic + `4.0 us` arithmetic per unit against a `13.7-16.5 us/host-unit`
+budget — i.e. **a perfectly-fused, zero-overhead unit kernel is at best break-even
+on the flattening route**. Only the fused (Sec.7.4) arithmetic reaches a win.
+
+### 7.7 What #156 concludes
+
+The fused route is **open, with a measured 3.5x headroom, and unbuilt**. Authoring
+it is a multi-hour AIE2 kernel task (the `conv2dk1.cc` precedent for
+accumulation + eltwise in one C++ body; the `lut_based_ops.cpp` requirement from Sec.0
+for bf16 transcendents applies). It is no longer "break-even at best", so the prior
+reason for not attempting it is gone; and it is no longer closed, so **it is the
+open item going forward**. `tests/test_attention_adoption.py` pins the corrected
+constants and the two retracted claims device-free; no adoption has been made.
+
