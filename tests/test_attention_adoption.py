@@ -252,12 +252,70 @@ def test_adoption_requires_a_shape_the_host_cannot_beat_in_fewer_calls():
 # that makes the correction necessary, plus the record's retraction visibility.
 # --------------------------------------------------------------------------- #
 
-# Measured clean, device-side, in ONE session (record Sec.7). Not re-measurable here
-# (no NPU in CI); the pins below are the arithmetic those numbers drive.
-DMA_GBPS = 12.7e9          # memcpy 16.8 MB in + 16.8 MB out in 2.644 ms, no compute
-GOPS_ATT = 263e9           # placed rb_s clean at the attention shapes
-GOPS_PROD = 562e9          # qkv 4096x3072x1024 device-side, same session
-HOST_MS = (394.0, 474.0)   # Sec.5's in-situ named span, and Sec.6's single-run figure
+# The record is the ONE home for the #156 measured constants: the bindings below
+# PARSE it (and the harness that produced it) instead of restating it, so a re-
+# measurement that changes the record moves the pins with it. Two hand-maintained
+# copies of one number is exactly the drift this effort exists to prevent. Every
+# quoted value is also RE-DERIVED from the artifact the record cites, so the prose
+# cannot silently disagree with its own build script.
+REC = ROOT / "iron/results/fused-attention-bound-measurements.md"
+HARNESS = ROOT / "iron/designs/build_attention_gemms.sh"
+
+
+def _sec7():
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 7. #156:")
+    return rec[i:]
+
+
+def _one(pattern, what, text=None):
+    # A constant quoted EXACTLY ONCE under an ANCHORED pattern. Two values is
+    # ambiguity, not agreement, so the test refuses rather than picking; the
+    # patterns are line-anchored because a loose one would match a neighbouring
+    # row of the same table and pass on the wrong number.
+    vals = set(re.findall(pattern, text if text is not None else _sec7()))
+    assert len(vals) == 1, f"{what}: expected one value, found {sorted(vals)}"
+    return float(vals.pop())
+
+
+def _measured():
+    h = HARNESS.read_text(encoding="utf-8")
+    elems = _one(r"memcpy[.]py[^\n]*-l (\d+)", "memcpy element count", h)
+    mem_ms = _one(r"out\)  +([\d.]+) ms", "memcpy ms")
+    dma_gbps = _one(r"->  +([\d.]+) GB/s", "DMA ceiling GB/s")
+    gemm_ms = _one(r"@ 3072x1024  device-side + +([\d.]+) ms", "qkv ms")
+    prod_gops = _one(r"device-side + +[\d.]+ ms   ->  +([\d.]+) GOP/s", "production GOP/s")
+    prod_gbps = _one(r"MB -> ([\d.]+) GB/s", "production GB/s")
+    prod_mb = _one(r"traffic +([\d.]+) MB ->", "production traffic MB")
+    comp_gops = _one(r"/ ([\d.]+) GOP/s [(]clean[)]", "clean attention GOP/s")
+    contam_gops = _one(r"/ +([\d.]+) GOP/s [(]Sec[.]3's contaminated[)]", "contaminated GOP/s")
+    traffic_mb = _one(r"traffic  ([\d.]+) MB/layer", "one-pass traffic MB/layer")
+    floor_ms = _one(r"floor    max[(]DMA, compute[)]  = +([\d.]+) ms", "fused floor ms")
+    host_lo = _one(r"named span + = +([\d.]+) ms", "host span low")
+    host_hi = _one(r"against the ([\d.]+) ms variant", "host span high")
+    qkv = (4096, 3072, 1024)
+    # Re-derived from the artifacts, not trusted as quoted:
+    derived_dma = elems * 4 / (mem_ms / 1e3) / 1e9          # int16, read + write
+    assert abs(derived_dma - dma_gbps) < 0.15, ("DMA rate vs memcpy artifact", derived_dma, dma_gbps)
+    assert abs(_dma_bytes(*qkv) / 1e6 - prod_mb) < 0.5, (prod_mb, _dma_bytes(*qkv))
+    assert abs(_mmul(*qkv) / (gemm_ms / 1e3) / 1e9 - prod_gops) < 2.0, prod_gops
+    assert abs(_dma_bytes(*qkv) / (gemm_ms / 1e3) / 1e9 - prod_gbps) < 0.05
+    g = _qwen_geom()
+    nl, B, S = g["NL"], g["B"], g["S"]
+    assert abs(_fused_traffic_bytes(g) / 1e6 - traffic_mb) < 0.5
+    floor = max(_fused_traffic_bytes(g) * nl / (dma_gbps * 1e9),
+                2 * B * g["NQ"] * S * S * g["HD"] * nl / (comp_gops * 1e9)) * 1e3
+    assert abs(floor - floor_ms) < 1.0, ("floor vs record", floor, floor_ms)
+    assert abs(2 * B * g["NQ"] * S * S * g["HD"] * nl / (contam_gops * 1e9) * 1e3 - 791) < 2
+    # patterns capture the number, never restate it: a hardcoded figure here
+    # would be a second home and would go green when the record changed.
+    rb_ms = _one(r"calls `x ([\d.]+) ms =", "clean rb call ms")
+    conv_ms = _one(r"on the host alone,\n\*\*([\d.]+) ms\*\*", "host conversion ms")
+    return dict(DMA_GBPS=dma_gbps * 1e9, MEM_MS=mem_ms, GOPS_ATT=comp_gops * 1e9,
+                GOPS_PROD=prod_gops * 1e9, CONTAM_GOPS=contam_gops * 1e9,
+                GEMM_MS=gemm_ms, TRAFFIC_MB=traffic_mb, FLOOR_MS=floor_ms,
+                CLEAN_CALL_MS=rb_ms, CONV_MS=conv_ms,
+                HOST_MS=(host_lo, host_hi))
 
 
 def _chunked_traffic_bytes(g, kc):
@@ -278,6 +336,15 @@ def _fused_traffic_bytes(g):
     kv = 2 * g["B"] * g["NKV"] * g["S"] * g["HD"]
     ctx = g["B"] * g["NQ"] * g["S"] * g["HD"]
     return (q + kv + ctx) * 2
+
+
+_M = _measured()          # ONE read; the arithmetic tests share these bindings
+CLEAN_CALL_MS = _M["CLEAN_CALL_MS"]
+CONV_MS = _M["CONV_MS"]
+DMA_GBPS = _M["DMA_GBPS"]
+GOPS_ATT = _M["GOPS_ATT"]
+GOPS_PROD = _M["GOPS_PROD"]
+HOST_MS = _M["HOST_MS"]
 
 
 def test_the_fused_route_floor_sits_under_the_host_span():
@@ -389,7 +456,6 @@ def test_route_b_loses_by_2_3x_not_24x():
     # rb_s/rb_v are ONE call per (batch, layer) each: the flatten merged the heads
     calls = 2 * g["B"] * g["NL"]                   # 1792 pairs, both matmuls
     assert calls == 3584, calls
-    CLEAN_CALL_MS = 0.257
     total = calls * CLEAN_CALL_MS
     assert 900 < total < 950, total
     assert 2.0 < total / HOST_MS[0] < 3.0, total / HOST_MS[0]
@@ -406,7 +472,7 @@ def test_a_host_side_conversion_can_rivet_a_device_measurement():
     ms for the 1024x512 f32 array -- larger than the 0.26 ms GEMM it "measured".
     Pinned: the conversion's cost and the two GEMMs' device-identical work, so the
     asymmetry cannot be attributed to narrow-N."""
-    conv_ms = 0.325            # host, 1024x512 f32 -> bf16
+    conv_ms = CONV_MS            # host, 1024x512 f32 -> bf16
     gemm_ms = 0.257            # clean device-side rb_s/rb_v
     assert conv_ms > gemm_ms, (conv_ms, gemm_ms)
     # rb_s and rb_v do the SAME device work: identical MMUL and identical traffic
