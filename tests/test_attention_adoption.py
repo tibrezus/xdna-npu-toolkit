@@ -683,7 +683,14 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     equivalence failure, this test goes red -- that framing is half-true."""
     s8 = _sec8()
     assert "Equivalence does NOT decide" in s8
-    assert "0.99918" in s8 and "0.99667" in s8
+    # The record must carry BOTH ARMS' IN-SITU cos, so neither can be quoted
+    # selectively, AND must carry the fp32 CORRECTION (the isolated-probe figure
+    # named as PROVENANCE) -- a test that only demanded 0.99667 would go green
+    # on the un-corrected record too (probed: it was a stale measured-figure pin).
+    assert "0.99918" in s8 and "0.99916" in s8, "in-situ cos pair must both appear"
+    assert "cos 0.99667" not in s8, \
+        "the isolated-probe fp32 figure is back as a MEASURED cos; it is provenance only"
+    assert "PROVENANCE" in s8, "the correction no longer names what 0.99667 measured"
     assert "REJECTED" in s8.split("\n## ")[0] or "Verdict: REJECTED" in s8
     # the precedent must be cited AT its file BY the record, not asserted here --
     # the record naming the file is what makes the claim checkable.

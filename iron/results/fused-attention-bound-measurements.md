@@ -385,11 +385,27 @@ framing that is ROBUST to the spread. Every ratio in the 1.06-1.27x range
 saves <=2% of the forward (Sec.8.4's sizing law), so the spread CANNOT
 change the verdict — and the test re-derives exactly that.
 
-Variants, one session (`sdpa_mech` probes, device backend, same discipline):
-bf16+`attn_mask` 1.22x, bf16+`is_causal` 1.27x, **fp32+mask 1.12x (cos 0.99667)**,
-fp32+causal 1.15x (cos 0.99667). `cos(eager,eager)=1.00000000` -- eager is
-bit-deterministic run-to-run, so the 0.9992 / 0.9967 deltas are attributable to
-fusion, not to noise.
+The four variants, RUN FROM THE ARTIFACT (`--cast {bf16,fp32} --mask {attn,causal}`)
+so this table is reproducible instead of a prose quote of a scratch probe:
+
+```
+cast=bf16 mask=attn    eager 417  sdpa 338  ratio 1.23x   cos 0.99918  max|emb| 4.51e-03
+cast=bf16 mask=causal  eager 434  sdpa 332  ratio 1.31x   cos 0.99918  max|emb| 4.51e-03
+cast=fp32 mask=attn    eager 440  sdpa 399  ratio 1.10x   cos 0.99916  max|emb| 4.76e-03
+cast=fp32 mask=causal  eager 429  sdpa 393  ratio 1.09x   cos 0.99916  max|emb| 4.76e-03
+```
+
+THE fp32 cos FIGURE IS CORRECTED IN PLACE: an earlier line here wrote fp32 cos
+0.99667 and ratios 1.12x/1.15x, taken from an isolated numpy probe that ran the
+WHOLE body fp32, downstream GEMMs included. In-situ on the frozen bf16 contract,
+fp32 measures 0.99916 (max|emb| 4.76e-3 against bf16's 4.51e-3) -- only MARGINALLY
+worse than bf16. The fp32 arm's cost is therefore SPEED (1.09-1.10x against bf16's
+1.23-1.31x) plus materialising the [B,NQ,S,S] attn_mask at 2x bytes, NOT a large
+accuracy loss. The 0.99667 number is named here as the PROVENANCE of what the
+earlier probe measured, never as an in-situ result.
+
+`cos(eager,eager)=1.00000000` -- eager is bit-deterministic run-to-run, so the
+0.99916-0.99918 deltas are attributable to the fusion, not to noise.
 
 ### 8.2 Why the micro-bench overclaimed a third time
 
@@ -408,10 +424,12 @@ backend switch.
 
 The frozen span runs q,k at float32 (apply_rope's LUT promotes them -- Sec.4's
 dtype finding) and casts scores to bf16 only for `ctx_mm`. SDPA demands ONE dtype
-for q/k/v, so either q,k DROP to bf16 (cos 0.99918) or v WIDENS to fp32 and the
-whole fused body runs fp32 (cos 0.99667 -- WORSE, because the fused op also
-reroutes the `attn @ v` accumulation order, not just the score matmul). There is
-no cast direction that preserves eager's arithmetic.
+for q/k/v, so either q,k DROP to bf16 (in-situ cos 0.99918) or v WIDENS to fp32
+(in-situ cos 0.99916 -- Sec.8.1 corrects the 0.99667 that an isolated whole-fp32
+probe produced). BOTH directions CHANGE the arithmetic slightly and NEITHER
+preserves eager's, but the difference between them is SPEED and MASK BYTES (the
+fp32 arm also materialises the [B,NQ,S,S] attn_mask at 2x bytes), NOT a large
+accuracy loss -- which is why the verdict below rests on cost, not on cos.
 
 ### 8.4 Verdict: REJECTED, with the sizing that closes the whole lever
 
