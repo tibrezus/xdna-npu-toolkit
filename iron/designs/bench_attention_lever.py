@@ -49,7 +49,7 @@ REP = NQ // NKV
 
 
 def make_forward(arm: str, backend, split: dict[str, float], *,
-                 cast: str = "bf16", mask: str = "attn"):
+                 cast: str = "bf16", mask_mode: str = "attn"):
     # cast/mask vary the SDPA call so Sec.8.1's four variants are ALL artifact-
     # runnable from THIS file (a record that cites a probe nobody can re-run is
     # not reproducible). "bf16" drops q,k to v's dtype; "fp32" widens v to q,k's
@@ -114,10 +114,10 @@ def make_forward(arm: str, backend, split: dict[str, float], *,
                     qh, kh, vh = q.to(torch.bfloat16), kk.to(torch.bfloat16), vv
                 else:                     # cast == "fp32": widen v to q,k's dtype
                     qh, kh, vh = q.float(), kk.float(), vv.float()
-                if mask == "attn":
+                if mask_mode == "attn":
                     attn = F.scaled_dot_product_attention(
                         qh, kh, vh, attn_mask=m, scale=1.0 / sqrt_hd)
-                else:                     # mask == "causal": the micro-bench's variant
+                else:                     # mask_mode == "causal": the micro-bench's variant
                     attn = F.scaled_dot_product_attention(
                         qh, kh, vh, is_causal=True, scale=1.0 / sqrt_hd)
                 ctx = attn.permute(0, 2, 1, 3).reshape(Bx, Sx, NQ * HD)
@@ -155,7 +155,7 @@ def main() -> int:
     for arm in a.arm:
         split = dict.fromkeys(("rep_permute", "scores_mm", "mask_add", "softmax",
                                "ctx_mm", "ctx_permute", "sdpa_fused"), 0.0)
-        fwd = make_forward(arm, nb.run, split, cast=a.cast, mask=a.mask)
+        fwd = make_forward(arm, nb.run, split, cast=a.cast, mask_mode=a.mask)
         fwd(model, ids, mask)  # warm the GEMM pools outside the timing
         best = None
         for _ in range(a.iters):
