@@ -115,8 +115,14 @@ def make_forward(arm: str, backend, split: dict[str, float], *,
                 else:                     # cast == "fp32": widen v to q,k's dtype
                     qh, kh, vh = q.float(), kk.float(), vv.float()
                 if mask_mode == "attn":
+                    # the fp32 cast direction costs MORE than the cast it names:
+                    # `m` is bf16 (built from causal/ext) and SDPA requires the
+                    # mask dtype to MATCH query's or be bool/float32, so fp32 must
+                    # materialise the [B,NQ,S,S] mask at 2x BYTES (a RuntimeError
+                    # the first fp32 run surfaced, not a guess).
+                    mm = m.float() if cast == "fp32" else m
                     attn = F.scaled_dot_product_attention(
-                        qh, kh, vh, attn_mask=m, scale=1.0 / sqrt_hd)
+                        qh, kh, vh, attn_mask=mm, scale=1.0 / sqrt_hd)
                 else:                     # mask_mode == "causal": the micro-bench's variant
                     attn = F.scaled_dot_product_attention(
                         qh, kh, vh, is_causal=True, scale=1.0 / sqrt_hd)
