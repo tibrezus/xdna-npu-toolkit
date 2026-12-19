@@ -64,7 +64,7 @@ def test_route_a_break_even_is_below_the_measured_dispatch_floor():
     g = _qwen_geom()
     jobs = 2 * g["B"] * g["NKV"] * g["NL"]            # both matmuls, per (b,kvh) unit
     assert jobs == 28672
-    HOST_MS_RANGE = (394.0, 474.0)   # named in-situ span and Sec.6's single-run figure
+    HOST_MS_RANGE = HOST_MS             # ONE home: parsed from the record (Sec.7)
     break_even_us = [h * 1000 / jobs for h in HOST_MS_RANGE]
     assert all(13.0 < be < 20.0 for be in break_even_us), break_even_us
     FLOOR_US = 100.0                                  # measured amortized dispatch floor
@@ -119,10 +119,12 @@ def test_flatten_waste_is_exactly_nkv_and_holes_are_garbage():
     assert flat // no_holes == NKV, (flat, no_holes)
 
 
-def test_attention_spans_are_dma_limited_vs_production_gemms():
-    """The generalizable bound: MMUL per DMA byte. The production GEMMs that DO
-    amortize sit at ~323; the attention shapes sit at 16-47. Fusion cannot change
-    this ratio -- only bigger tiles / fewer calls can."""
+def test_attention_shapes_are_low_intensity_vs_production_gemms():
+    """#154's arithmetic-intensity fact, which #156 KEEPS (and re-frames): MMUL
+    per DMA byte -- production `qkv` sits at ~323, the attention shapes at 16-47.
+    Renamed from ..._are_dma_limited_...: #156 measured both scales COMPUTE-
+    bound against a 12.7 GB/s ceiling, so low INTENSITY (little arithmetic per
+    byte) is the surviving statement, "DMA-limited" was the wrong axis."""
     attn = [(128, 128, 64), (1024, 128, 512), (1024, 512, 128)]
     prod = (4096, 3072, 1024)                                  # qkv, Sec.6's 590 GOP/s anchor
     ia = [_mmul(*s) / _dma_bytes(*s) for s in attn]
@@ -234,12 +236,14 @@ def test_adoption_requires_a_shape_the_host_cannot_beat_in_fewer_calls():
     future change that moves attention on-device must move this line with EVIDENCE.
     """
     g = _qwen_geom()
-    per_call_host_ms = (474.0 * 1000) / (2 * g["NL"])          # if ONE call per layer
+    per_call_host_ms = HOST_MS[1] * 1000 / (2 * g["NL"])   # ONE call per layer, parsed span
     assert per_call_host_ms > 100.0, per_call_host_ms        # ...and it does: 8.5 ms/layer
     # so the failure is NOT "too many calls if you batch them" -- batching per LAYER
-    # IS affordable. What is NOT affordable is the flatten's 8x waste and 46 MMUL/byte
-    # intensity, and the one-kernel-body route that would need is UNMEASURED (record
-    # Sec.6). Assert the waste/intensity facts that close the MEASURED routes.
+    # IS affordable. What closed the FLATTEN routes is the 8x waste and 46 MMUL/byte
+    # intensity. The one-kernel-body route is still UNBUILT, but its cost is no
+    # longer "break-even at best": record Sec.7.4 measures 3.5-4.1x headroom, so
+    # this test states the reason it is open, not the retracted reason it lost.
+    assert _mmul(1024, 128, 512) / _dma_bytes(1024, 128, 512) < 60
     assert _mmul(1024, 128, 512) / _dma_bytes(1024, 128, 512) < 60
     # NEGATIVE control: a high-intensity shape at the same call count is affordable,
     # so the bound is intensity/waste, not the per-layer call budget.
