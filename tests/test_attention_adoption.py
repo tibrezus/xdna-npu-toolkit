@@ -719,6 +719,31 @@ def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
     assert "serve/BENCHMARK.md" in s8
     bench = (ROOT / "serve/BENCHMARK.md").read_text(encoding="utf-8")
     assert "0.9992" in bench and "0.9995" in bench
+    # The record CITES the precedent as a RANGE; that range must AGREE with the
+    # file it cites -- mutating the record's copy alone was invisible before (the
+    # two files each carried the figures as an independent substring home).
+    # The precedent range is quoted in Sec.8 TWICE (the verdict line and the
+    # caveat line). Two homes for one fact: require they AGREE, and check the
+    # agreed value against the cited file. (Sec.8 states it twice by design --
+    # the caveat is the durable artifact of the squash-merge -- so the guard
+    # pins AGREEMENT rather than forcing a single site.)
+    pairs = re.findall(r"(0\.\d+)-(0\.\d+) was\b|(?:adopted|ADOPTED) at cos (0\.\d+)-(0\.\d+)", _sec8())
+    flat = sorted({float(x) for pr in pairs for x in pr if x})
+    assert len(flat) == 2, f"precedent range ambiguous in Sec.8: {flat}"
+    lo, hi = flat
+    assert f"{lo:.4f}".rstrip("0") in bench or str(lo) in bench, (lo, hi)
+    assert f"{hi:.4f}".rstrip("0") in bench or str(hi) in bench, (lo, hi)
+    # And the correction must stay SELF-CONTAINED: the isolated-probe figure
+    # appears EXACTLY ONCE in Sec.8 (as provenance), never in a data row --
+    # deleting the sentence that explains it left a dangling correction green.
+    # The corrected figure may appear ONLY AS PROVENANCE: every mention must be
+    # in a line that says what it measured (an isolated probe). A count pin
+    # would cry wolf -- the correction legitimately re-references itself across
+    # 8.1/8.3/8.4. The DATA-ROW form (`cos 0.99667`) must NEVER appear, which
+    # is what makes a re-promotion to a measurement visible.
+    for line in _sec8().splitlines():
+        if "0.99667" in line:
+            assert re.search(r"isolated|PROVENANCE|provenance", line), line
     # NEGATIVE CONTROL, as NUMBERS not prose: the fp32 arm cannot carry a
     # cost verdict either, because the record's own variant matrix shows it is
     # the SLOWER cast direction. Parse the four artifact rows and compare.
