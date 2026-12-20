@@ -639,6 +639,18 @@ def _sec10():
     # them would manufacture a buildable-kernel claim from a compile fact.
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 10. #21:")
+    j = rec.index("## 11. #21:")
+    return rec[i:j]
+
+
+def _sec11():
+    # Sec.11 is the FIRST fused attention body on XDNA1: it compiles, links and
+    # runs (cos 0.999994). These guards pin the three toolchain constraints it
+    # measured AND the anti-overclaim: correctness + expression is proven, but
+    # the sustained 263 GOP/s is NOT measured (the gate is one 8x8 tile, dispatch-
+    # bound), so 114 ms stays a cost-model floor.
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 11. #21:")
     return rec[i:]
 
 
@@ -1060,6 +1072,37 @@ def test_the_harness_builds_the_zero_hole_shapes_the_record_prices():
         assert hit, f"no `build {tag} ... {dims}` command line in the harness: {body}"
 
 
+def test_the_fused_gate_artifacts_are_built_by_the_harness_not_asserted_in_prose():
+    r"""Sec.11 names three gate artifacts (attn_fused.o / fused.xclbin /
+    fused.insts.bin). A harness that only MENTIONS them would let the record's
+    sizes rest on a one-off manual sequence -- the attributable-numbers failure
+    ADR-0001 exists to prevent. Every assertion is on a COMMAND line, because:
+      * `^\s*build_fused\b` matches the DEFINITION `build_fused() {` too;
+      * a bare `"attn_fused.cc" in ln` matches the echo that REPORTS a compile
+        failure (`echo "  attn_fused.cc does NOT COMPILE ..."`).
+    Both traps are why the earlier draft of this test was vacuous; folding the
+    `\`-continuations on the RAW text is what lets `-c <src>` and `-o <out>` be
+    seen on ONE logical line."""
+    raw = HARNESS.read_text(encoding="utf-8").replace(chr(92) + chr(10), " ")
+    body = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
+    # the CALL (not the definition): invoked with `|| rc=1`, never `()`
+    assert any(re.search(r"^\s*build_fused\s*\|\|", ln) for ln in body), \
+        "harness does not CALL build_fused"
+    # the two clang compiles, each: -c <source> -o <output>
+    c1 = [ln for ln in body if "-c " in ln and "attn_fused.cc" in ln and "-o " in ln]
+    assert c1, "no `clang -c ... attn_fused.cc -o ...` command line"
+    c2 = [ln for ln in body
+          if "-c " in ln and "lut_based_ops.cpp" in ln and "-o " in ln]
+    assert c2, "no `clang -c ... lut_based_ops.cpp -o ...` command line"
+    # both archived together (getExpBf16 is extern in the header, DEFINED here)
+    assert any("ar " in ln and "kernels.a" in ln and "attn_fused.o" in ln
+               and "lut.o" in ln for ln in body), \
+        "no `ar ... kernels.a attn_fused.o lut.o` line"
+    # aiecc lowers that archive to the named xclbin
+    assert any("aiecc" in ln and "--xclbin-name=fused.xclbin" in ln for ln in body), \
+        "no aiecc line producing fused.xclbin"
+
+
 def test_hole_removal_is_free_so_the_emitter_has_no_problem_to_solve():
     """#21 item 2 (custom stride-0 GQA emitter) was motivated by the NKV=8 hole
     WASTE. Sec.9 measures that removing the waste changes no wall time, so the
@@ -1091,6 +1134,59 @@ def test_sec10_does_not_claim_a_fused_artifact_exists():
     # AND it must NOT assert the fused body itself compiled -- it only shows the
     # PRIMITIVES lower. 'interleaving ... has never been timed' is the tell.
     assert "never been timed" in s10 or "never been" in s10
+
+
+def test_sec11_names_the_three_gates_and_the_cos_they_passed_at():
+    """Sec.11's whole claim is that the fused body passes COMPILE, LINK, RUN.
+    Pin all three as TABLE ROWS (line-anchored) -- a bare `"COMPILE" in s11`
+    passes on the section HEADING alone, which is the vacuous-guard class: a
+    rewrite that deleted the gate table would leave this green. Re-derive the
+    cos from the runner that produces it (the record cannot quote a figure its
+    script does not assert)."""
+    s11 = _sec11()
+    assert re.search(r"^COMPILE\s+\S+.*->\s*attn_fused\.o\s+\d+ B\s+exit 0$", s11, re.M), \
+        "no COMPILE gate ROW (heading alone must not satisfy this)"
+    assert re.search(r"^LINK\s+.*->\s*fused\.xclbin\s+\d+ B", s11, re.M), \
+        "no LINK gate ROW naming the xclbin size"
+    assert re.search(r"^RUN\s+.*->\s*cos [\d.]+ vs numpy$", s11, re.M), \
+        "no RUN gate ROW with its cos"
+    # _one()'s findall has no re.M, so the RUN-row cos is pulled with an explicit
+    # MULTILINE search rather than a second, differently-anchored pattern.
+    m = re.search(r"^RUN\s+.*?cos ([\d.]+) vs numpy\s*$", s11, re.M)
+    assert m, "no RUN gate row carrying its cos"
+    cos = float(m.group(1))
+    assert cos > 0.99, cos
+    # the runner asserts the SAME threshold, as a FULL expression (a substring
+    # pin on `probs @ qf` would stay green on `probs @ qf * 0`):
+    r = (ROOT / "iron/designs/run_fused_gate.py").read_text(encoding="utf-8")
+    assert "cos > 0.99" in r
+    assert re.search(r"^\s*ref = probs @ qf\s*(?:#.*)?$", r, re.M), \
+        "runner's reference expression is not the bare `probs @ qf`"
+
+
+def test_sec11_keeps_the_three_toolchain_constraints_measured():
+    """Each constraint cost a compile/link failure to find, and each would be
+    re-discovered as a blocker if the record stopped naming it: the on-register
+    eltwise (keep_in_registers), the 3-in/1-out DMA rejection, the extern C."""
+    s11 = _sec11()
+    assert "keep_in_registers" in s11 and "G_BITCAST" in s11
+    assert "3 input/1 output" in s11 or "3-in/1-out" in s11
+    assert 'extern "C"' in s11 and "mangling" in s11
+    # the mechanism, not just the symptom: the eltwise fix is conv2dk1's pattern
+    assert "conv2dk1" in s11 and "IN-REGISTER" in s11
+
+
+def test_sec11_does_not_overclaim_the_sustained_rate():
+    """The gate is ONE 8x8 tile (1024 MAC) so it is DISPATCH-bound: the record
+    must keep saying the sustained 263 GOP/s / 114 ms floor is STILL a cost-model
+    floor, not a measurement. A rewrite that let 'compiles/links/runs' imply
+    'reaches the floor' is the recurring half-true-claim class."""
+    s11 = _sec11()
+    assert "DISPATCH-bound" in s11
+    assert "cost-model floor" in s11
+    assert "NOT built" in s11 or "NOT the sustained" in s11
+    # the measurement is reported with its mmul and spread, not as a GOP/s rate:
+    assert "1024 MAC" in s11 and "1.86x" in s11
 
 
 def test_the_mmul_tile_set_names_the_max_the_recipe_relies_on():

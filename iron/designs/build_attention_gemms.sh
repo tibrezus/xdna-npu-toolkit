@@ -157,6 +157,36 @@ build_dma() {
   echo "  built: $d/dma.xclbin ($(wc -c <"$d/dma.xclbin") B) -- 8388608 int16 elems"
 }
 
+build_fused() {
+  # Sec.11: the fused attention body (mmul scores -> LUT softmax -> mmul ctx) is
+  # the FIRST one to compile/link/run on XDNA1. Its three gate artifacts are
+  # reproducible here so the record's Sec.11 sizes are attributable (ADR-0001):
+  #   attn_fused.o  -> fused.xclbin + fused.insts.bin  (clang -> aiecc, same path
+  #   as every other shape above). The kernel needs lut_based_ops.cpp in the SAME
+  #   archive (getExpBf16 is extern in the header, DEFINED in the .cpp -- Sec.0).
+  local d="$OUT/fused-gate"; mkdir -p "$d"
+  echo "=== fused-gate (Sec.11: fused attention body) ==="
+  if ! ( cd "$(dirname "${BASH_SOURCE[0]}")" && python3 fused_gate.py ) > "$d/fused.mlir" 2>"$d/fused.emit.err"; then
+    echo "  fused_gate.py EMITTER failed:"; sed -n '1,3p' "$d/fused.emit.err"; return 1
+  fi
+  local cc="$PEANO_INSTALL_DIR/bin/clang++"
+  local inc="-I$MLIR_AIE_DIR/include -I$MLIR_AIE/include -I$MLIR_AIE_DIR/aie_runtime_lib/AIE2"
+  if ! "$cc" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
+        -c "$(dirname "${BASH_SOURCE[0]}")/attn_fused.cc" -o "$d/attn_fused.o" 2>"$d/fused.cc.err"; then
+    echo "  attn_fused.cc does NOT COMPILE for AIE2:"; grep -m2 'error:' "$d/fused.cc.err"; return 1
+  fi
+  if ! "$cc" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
+        -c "$MLIR_AIE_DIR/aie_runtime_lib/AIE2/lut_based_ops.cpp" -o "$d/lut.o" 2>"$d/lut.cc.err"; then
+    echo "  lut_based_ops.cpp does NOT COMPILE for AIE2:"; grep -m2 'error:' "$d/lut.cc.err"; return 1
+  fi
+  ( cd "$d" && ar rcs kernels.a attn_fused.o lut.o ) || { echo "  ar failed"; return 1; }
+  if ! ( cd "$d" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+        --no-xchesscc --no-xbridge --xclbin-name=fused.xclbin --npu-insts-name=fused.insts.bin fused.mlir ) >"$d/fused.aiecc.log" 2>&1; then
+    echo "  fused body compiles but LINK/LOWER fails:"; grep -m2 -iE 'undefined symbol|error' "$d/fused.aiecc.log"; return 1
+  fi
+  echo "  built: $d/fused.xclbin ($(wc -c <"$d/fused.xclbin") B) $d/fused.insts.bin ($(wc -c <"$d/fused.insts.bin") B) attn_fused.o ($(wc -c <"$d/attn_fused.o") B)"
+}
+
 rc=0
 # availability, MEASURED not inferred: the ml/softmax example selects aie_kernels/aie2
 # for devicename=npu (its Makefile), and aie2/softmax.cc exports softmax_bf16. If this
@@ -179,6 +209,8 @@ build unit   -M 128  -K 128  -N 64   -m 32 -k 64 -n 32 --n-aie-cols 1 || rc=1
 # cost, not a hole cost. flat = 8 units' rows of ONE kv head in ONE call.
 build flat    -M 1024 -K 128  -N 64   -m 64 -k 64 -n 32 --n-aie-cols 1 || rc=1
 build flat_v  -M 1024 -K 64   -N 128  -m 64 -k 64 -n 32 --n-aie-cols 1 || rc=1
+# Sec.11: the fused attention body -- the FIRST to compile/link/run on XDNA1.
+build_fused || rc=1
 build rb_s   -M 1024 -K 128  -N 512  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 build rb_v   -M 1024 -K 512  -N 128  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 exit $rc
