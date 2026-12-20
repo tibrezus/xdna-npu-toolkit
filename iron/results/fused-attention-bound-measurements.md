@@ -469,3 +469,75 @@ accepted for the NPU path).
 job (matching their siblings). Decision facts pinned device-free in
 `tests/test_attention_adoption.py`.
 
+
+## 9. #21: the zero-hole M-stack -- and why hole removal is NOT the lever
+
+#21 item 2 asked whether the `NKV=8` hole waste (Sec.3) can be removed by a
+different DMA layout than route B's block-diagonal B -- i.e. enumerate the GQA
+units with a SHARED operand instead of holes. The design point exists in the
+`whole_array` family with NO new C++ and NO custom emitter: stack the units that
+SHARE one kv head along **M** (rows), keeping B the single dense k-strip.
+
+    flat    [1024,128] @ [128,64]  = the 16 batch q-heads x S=64 rows for ONE kv
+                                    head, scores; k-strip SHARED, ZERO holes
+    flat_v  [1024,64]  @ [64,128]  = attn@v of the same 8 units, v SHARED
+
+Both BUILD (`build_attention_gemms.sh` -> `flat` 24649 B / `flat_v` 23049 B, kernel
+`mm_64x64x32`, 1304 B insts) and RUN (`run_attention_gemms.py`, 64 interleaved
+samples per shape in one session, conversions outside the timed region).
+
+```
+rb_s   1024x128 @ 128x512  median 0.272 ms  67.1 MMUL  247 GOP/s  (8x holes)
+flat   1024x128 @ 128x64   median 0.303 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
+flat_v 1024x64  @ 64x128   median 0.305 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
+```
+
+**The structural finding: 8x hole removal costs NOTHING.** `flat` carries 8x less
+arithmetic than `rb_s` and takes the SAME wall time (0.303 vs 0.272 ms). So the
+flatten's `NKV=8` waste was never costing device seconds -- time is a **per-call
+floor** that the GEMM's arithmetic does not fill at these row counts, and the
+`247 GOP/s` Sec.7.4 attributes to the device is what `rb_s` happens to reach ONLY
+because its holes are dense MACs; strip the holes and the rate collapses to
+`28 GOP/s` at the same cost.
+
+The floor is not constant in M: Sec.7.6's route-A unit costs `0.098 ms/call` at
+`M=128` while `rb_s`/`flat` cost `0.27-0.30 ms/call` at `M=1024`. Per-call wall
+grows sub-linearly with M (`1024/128 = 8x` rows, `0.27/0.098 = 2.8x` time), so
+bigger row-counts DO amortize -- just not enough to cross the host at these
+shapes; that is the quantity a fused design would have to beat, not a flat
+cost. That RETRACTS the Sec.7.5 framing -- "route B
+still loses, and the flatten's NKV=8 hole waste is real" -- the waste is real in
+MAC terms and irrelevant in time terms; what binds is `~0.27-0.30 ms/call` at
+`M=1024`, exactly as Sec.7.6's unit-loop number showed from the other end
+(`0.098 ms/call` at `M=128`).
+
+Consequence for #21 item 2: the custom MLIR emitter for stride-0 GQA enumeration
+would be solving a problem the device does not have. Zero-hole stacking measured
+**worse** (0.303 vs 0.272 ms) because it pays 8 units' rows while carrying 1/8th
+the useful work per column-tile -- it buys nothing to lose nothing.
+
+The call-count arithmetic then closes the M-stack too. One `flat` call covers
+16 batch heads (1024 rows), so B=64 needs 4 per (layer,kv-head):
+
+```
+zero-hole M-stack  28L x 8 kv x 4 row-calls x (0.303 + 0.305) ms = 545 ms/forward
+host named span    = 394-474 ms/forward  -> LOSES
+```
+
+**Every composition of EXISTING ops loses; only the fused body can win.** Route
+A 2.82 s (Sec.7.6), route B 923 ms (Sec.7.5), M-stack 545 ms, and Sec.7.4's floor
+114 ms -- the spread between them is CALL COUNT x per-call floor, and the only
+route that lowers BOTH is one instruction stream that does scores, softmax and
+`attn@v` without a host-visible intermediate. The fused prize is unchanged; what
+is now measured is that the cheap (no-new-C++) half of it was tried and does not
+get closer. The per-call floor at `M=1024` (~0.27 ms) also bounds the fused body
+on the high side: the fused design's win must come from FUSION (never leaving
+the tile, FlashAttention's point), not from a smarter operand layout.
+
+Sampling note: the quoted figure is a MEDIAN and the tail is NOT averaged in --
+`rb_v`'s min 268 us, median 276 us and a 10.7x max coexist; and in the 44-sample
+pass `rb_s` printed `0.3x39 0.4x3 0.5x1 1.0x1`, so 39 of 44 samples share the
+0.3 ms bucket its median falls in -- the median is inside a tight band, not an
+average hiding a second mode. `flat`/`rb_s` sit at 0.30/0.27 across two independent
+sessions, which is what makes the ~1.11x equality reportable. `run_attention_gemms.py`
+prints the per-sample HISTOGRAM alongside min/median/max for exactly this reason.
