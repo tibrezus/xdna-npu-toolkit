@@ -487,9 +487,9 @@ Both BUILD (`build_attention_gemms.sh` -> `flat` 24649 B / `flat_v` 23049 B, ker
 samples per shape in one session, conversions outside the timed region).
 
 ```
-rb_s   1024x128 @ 128x512  modal 0.272 ms  67.1 MMUL  247 GOP/s  (8x holes)
-flat   1024x128 @ 128x64   modal 0.303 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
-flat_v 1024x64  @ 64x128   modal 0.305 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
+rb_s   1024x128 @ 128x512  median 0.272 ms  67.1 MMUL  247 GOP/s  (8x holes)
+flat   1024x128 @ 128x64   median 0.303 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
+flat_v 1024x64  @ 64x128   median 0.305 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
 ```
 
 **The structural finding: 8x hole removal costs NOTHING.** `flat` carries 8x less
@@ -534,7 +534,10 @@ get closer. The per-call floor at `M=1024` (~0.27 ms) also bounds the fused body
 on the high side: the fused design's win must come from FUSION (never leaving
 the tile, FlashAttention's point), not from a smarter operand layout.
 
-Sampling note: the 64-sample modal is quoted, not min/median -- `rb_v`'s min
-268 us, median 276 us and a 10.7x max coexist; `flat`/`rb_s` sit at 0.30/0.27
-across two independent sessions, which is what makes the 1.11x equality reportable.
-`run_attention_gemms.py` prints the per-sample HISTOGRAM for exactly this reason.
+Sampling note: the quoted figure is a MEDIAN and the tail is NOT averaged in --
+`rb_v`'s min 268 us, median 276 us and a 10.7x max coexist; and in the 44-sample
+pass `rb_s` printed `0.3x39 0.4x3 0.5x1 1.0x1`, so 39 of 44 samples share the
+0.3 ms bucket its median falls in -- the median is inside a tight band, not an
+average hiding a second mode. `flat`/`rb_s` sit at 0.30/0.27 across two independent
+sessions, which is what makes the ~1.11x equality reportable. `run_attention_gemms.py`
+prints the per-sample HISTOGRAM alongside min/median/max for exactly this reason.

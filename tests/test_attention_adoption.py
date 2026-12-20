@@ -270,7 +270,13 @@ HARNESS = ROOT / "iron/designs/build_attention_gemms.sh"
 def _sec7():
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 7. #156:")
-    return rec[i:]
+    # Bounded at ## 8.: Sec.7's own min/max collectors (min +X, max +X ms) must
+    # scan Sec.7 ONLY. Before Sec.9 existed, _sec7 ran to EOF and silently also
+    # scanned Sec.8/Sec.9 prose -- a latent cross-section hazard that Sec.9's `268
+    # us`/`276 us` sampling figures tripped. A section parser that bleeds into the
+    # NEXT section is the same one-home drift this repo hunts.
+    j = rec.index("## 8. #158:")
+    return rec[i:j]
 
 
 def _sec3():
@@ -993,11 +999,11 @@ def test_the_record_keeps_the_158_correction_visible():
 def test_zero_hole_mstack_costs_the_same_as_the_holey_flatten():
     """The #21 finding: `flat` (ZERO GQA holes, 1/8 the arithmetic) and `rb_s`
     (8x holes) take the SAME wall time, so the flatten's hole waste never cost
-    device seconds. Parse both modal ms from the record and assert the equality
+    device seconds. Parse both median ms from the record and assert the equality
     holds -- it is the fact that makes the whole on-device lever fusion-only."""
     s9 = _sec9()
-    rb = _one(r"rb_s[^\n]*?modal +([\d.]+) ms", "rb_s modal ms", s9)
-    fl = _one(r"flat +[^\n]*?modal +([\d.]+) ms", "flat modal ms", s9)
+    rb = _one(r"rb_s[^\n]*?median +([\d.]+) ms", "rb_s median ms", s9)
+    fl = _one(r"flat +[^\n]*?median +([\d.]+) ms", "flat median ms", s9)
     # SAME cost within the sampling noise: flat must NOT be cheaper by any margin
     # a reader would act on, and must not have drifted to a new, slower shape.
     assert 0.90 < fl / rb < 1.30, ("flat vs rb_s no longer same-cost", fl, rb)
@@ -1008,14 +1014,14 @@ def test_zero_hole_mstack_costs_the_same_as_the_holey_flatten():
 def test_mstack_loses_at_the_honest_whole_batch_price():
     """One `flat` call covers 16 batch heads, so B=64 needs 4 per (layer,kv).
     The record's 545 ms/forward must equal that recomputation from its OWN
-    modal ms values -- the prose cannot quote a price its shapes do not support."""
+    median ms values -- the prose cannot quote a price its shapes do not support."""
     s9 = _sec9()
-    # presence guard: the record must still carry the rb_s modal (the price
+    # presence guard: the record must still carry the rb_s median (the price
     # itself uses flat + flat_v, but a record that dropped the rb_s row would
     # desync the two tests reading the same table).
-    _one(r"rb_s[^\n]*?modal +([\d.]+) ms", "rb_s modal ms", s9)
-    fl = _one(r"flat +[^\n]*?modal +([\d.]+) ms", "flat modal ms", s9)
-    fv = _one(r"flat_v +[^\n]*?modal +([\d.]+) ms", "flat_v modal ms", s9)
+    _one(r"rb_s[^\n]*?median +([\d.]+) ms", "rb_s median ms", s9)
+    fl = _one(r"flat +[^\n]*?median +([\d.]+) ms", "flat median ms", s9)
+    fv = _one(r"flat_v +[^\n]*?median +([\d.]+) ms", "flat_v median ms", s9)
     L, NKV, B, S = 28, 8, 64, 64
     row_calls = B // (1024 // S)              # 1024 rows cover 16 batch heads
     price = L * NKV * row_calls * (fl + fv)
