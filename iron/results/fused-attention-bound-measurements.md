@@ -541,3 +541,40 @@ pass `rb_s` printed `0.3x39 0.4x3 0.5x1 1.0x1`, so 39 of 44 samples share the
 average hiding a second mode. `flat`/`rb_s` sit at 0.30/0.27 across two independent
 sessions, which is what makes the ~1.11x equality reportable. `run_attention_gemms.py`
 prints the per-sample HISTOGRAM alongside min/median/max for exactly this reason.
+
+## 10. #21: the fused body's primitive inventory -- MEASURED, not assumed
+
+Sec.7.7 named the hand-written fused body as "a multi-hour AIE2 kernel task".
+That was an estimate. Two facts about the XDNA1 toolchain bound what that task
+actually faces, and both are MEASURED here (compile, not inference) rather than
+carried as assumptions -- because every prior "not available" in this record that
+was asserted without compiling (#76's toolchain blocker, Sec.3's softmax
+"unavailability") later turned out to be the wrong reason.
+
+**(1) The softmax PRIMITIVES lower on this tile.** `aie_kernels/aie2/softmax.cc`
+compiles standalone for `--target=aie2-none-unknown-elf` (clang exit 0) with the
+same include set `build_attention_gemms.sh` uses for the GEMMs. So the fused
+body's hardest-looking ingredient -- LUT-based bf16 exp plus the `shift_bytes`
+row reduction -- is NOT the unknown; Sec.0's softmax xclbin already ran
+(cose 0.999858), and this is the same op family. What has NEVER been shown is a
+body that does a GEMM accumulation AND a softmax in ONE lowering.
+
+**(2) The fused body cannot use a single tile the way the arithmetic sketch
+assumed.** The wheel's `aie2/mmul_bf16_bf16.hpp` DEFINES exactly these bf16
+`mmul` tiles -- `<4,8,4>`, `<4,8,8>`, `<8,8,4>`, `<8,8,8>`, `<8,1,8>`,
+`<4,16,4>`, `<4,16,8>` -- and NO `<16,16,16>` (that instantiation is undefined
+and clang rejects it). The LARGEST, `mmul<8,8,8>`, has `size_C = 64` --
+exactly one S=64 query row's scores strip -- so one row of scores IS one
+`mmul` block, and bigger tiles are reached the way `mm.cc` does it: by COMPOSING
+`mac()` calls in a loop (its 2x2 / 4x2 expansions), not by asking for one. So
+the fused body's shape is: `mmul<8,8,8>.mac()` accumulated over K, softmax
+the 64-element strip with the Sec.0 softmax recipe, then the same composition
+for `attn@v`. That is now a CONCRETE tiling recipe rather than an open
+question -- which is what "multi-hour" should mean: authoring, not discovery.
+
+What is STILL open, and NOT measured: whether that recipe SUSTAINS the ~263
+GOP/s Sec.7.4's 114 ms floor rests on. The tile's softmax path and the LUT
+`lut_based_ops.cpp` archive both exist and both lower; interleaving GEMM
+accumulation with them in one body has never been timed. No fused artifact
+exists, so the 114 ms figure remains a cost-model floor, not a measurement of
+any built kernel.
