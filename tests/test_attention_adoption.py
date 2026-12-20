@@ -627,6 +627,18 @@ def _sec9():
     # disagree with the shapes its own build script emits (one-home discipline).
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 9. #21:")
+    j = rec.index("## 10. #21:")
+    return rec[i:j]
+
+
+def _sec10():
+    # Sec.10 is #21's fused-body primitive inventory, established by COMPILE
+    # (not by authoring a kernel). These tests guard that it keeps distinguishing
+    # "softmax lowers standalone" from "the fused body runs" -- the second is
+    # NEVER claimed, because no fused xclbin exists; a rewrite that blurred
+    # them would manufacture a buildable-kernel claim from a compile fact.
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 10. #21:")
     return rec[i:]
 
 
@@ -1060,3 +1072,39 @@ def test_hole_removal_is_free_so_the_emitter_has_no_problem_to_solve():
     # the retraction names its target so a reader cannot miss which prior claim
     # it retracts (Sec.7.5's "hole waste is real" framing):
     assert "retract" in s9.lower() and "7.5" in s9
+
+
+def test_sec10_does_not_claim_a_fused_artifact_exists():
+    """#21's biggest overclaim hazard: Sec.10 proves softmax lowers STANDALONE and
+    names a concrete tiling recipe, but the FUSED body has never been built or
+    timed. The record must keep saying so -- a rewrite that let the compile fact
+    imply a runnable kernel is exactly the half-true-claim class this repo hunts.
+    NEGATIVE CONTROL: promoting 'No fused artifact exists' to 'the fused body runs'
+    turns this test RED."""
+    s10 = _sec10()
+    # the two things Sec.10 proves, named AS MEASURED (compile), not assumed:
+    assert "softmax.cc" in s10 and "clang exit 0" in s10
+    assert "mmul_bf16_bf16" in s10 and "16,16,16" in s10
+    # the hard anti-overclaim, verbatim-anchored:
+    assert "No fused artifact" in s10
+    assert "cost-model floor" in s10
+    # AND it must NOT assert the fused body itself compiled -- it only shows the
+    # PRIMITIVES lower. 'interleaving ... has never been timed' is the tell.
+    assert "never been timed" in s10 or "never been" in s10
+
+
+def test_the_mmul_tile_set_names_the_max_the_recipe_relies_on():
+    """Sec.10's tiling recipe rests on ONE measured fact: the LARGEST defined
+    bf16 mmul tile is <8,8,8> (size_C=64 = one S=64 scores row). Pinned so the
+    recipe cannot silently drift to a bigger tile that DOES NOT exist -- a
+    claim that mmul<16,16,16> works is the same 'available because it is
+    plausible' class the record keeps catching. NEGATIVE CONTROL: changing
+    the named max tile to <16,16,16> turns this RED."""
+    s10 = _sec10()
+    m = re.search(r"LARGEST[^`]*`mmul<(\d+),(\d+),(\d+)>`", s10)
+    assert m, "no named largest mmul tile"
+    r, s, t = (int(x) for x in m.groups())
+    assert r <= 8 and s <= 16 and t <= 8, ("largest tile exceeds the defined set",
+                                            r, s, t)
+    # and the record must explicitly say the naive 16x16x16 is UNDEFINED:
+    assert "NO `<16,16,16>`" in s10 or "undefined" in s10
