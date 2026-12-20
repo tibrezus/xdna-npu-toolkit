@@ -1286,7 +1286,7 @@ def test_sec12_the_per_core_rate_beats_the_floor_and_the_binding_term_flips():
     # the binding-term sentence, line-wrap tolerant (the heading's FLIPS must NOT
     # satisfy this -- the heading says `binding term FLIPS to traffic` too, so
     # anchor on the BODY wording `binding\n term FLIPS:`).
-    assert re.search(r"binding\s+term\s+FLIPS", s12), "the binding-term flip is not stated"
+    assert re.search(r"binding\s+term\s+FLIPS:", s12), "the binding-term flip is not stated"
     assert "0.046875 B/MAC" in s12
 
 
