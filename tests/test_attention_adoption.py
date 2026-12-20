@@ -1073,19 +1073,34 @@ def test_the_harness_builds_the_zero_hole_shapes_the_record_prices():
 
 
 def test_the_fused_gate_artifacts_are_built_by_the_harness_not_asserted_in_prose():
-    """Sec.11 names three gate artifacts (attn_fused.o / fused.xclbin /
+    r"""Sec.11 names three gate artifacts (attn_fused.o / fused.xclbin /
     fused.insts.bin). A harness that only MENTIONS them would let the record's
     sizes rest on a one-off manual sequence -- the attributable-numbers failure
-    ADR-0001 exists to prevent. Pin the build_fused step as REAL logical lines:
-    it must compile attn_fused.cc, archive lut_based_ops.cpp with it (getExpBf16
-    is extern in the header and DEFINED in the .cpp, Sec.0), and aiecc-lower."""
-    h = HARNESS.read_text(encoding="utf-8")
-    body = [" ".join(part for part in line.replace(chr(92) + chr(10), " ").split())
-            for line in h.splitlines() if not line.lstrip().startswith("#")]
-    assert any(re.search(r"^\s*build_fused\b", ln) for ln in body), \
+    ADR-0001 exists to prevent. Every assertion is on a COMMAND line, because:
+      * `^\s*build_fused\b` matches the DEFINITION `build_fused() {` too;
+      * a bare `"attn_fused.cc" in ln` matches the echo that REPORTS a compile
+        failure (`echo "  attn_fused.cc does NOT COMPILE ..."`).
+    Both traps are why the earlier draft of this test was vacuous; folding the
+    `\`-continuations on the RAW text is what lets `-c <src>` and `-o <out>` be
+    seen on ONE logical line."""
+    raw = HARNESS.read_text(encoding="utf-8").replace(chr(92) + chr(10), " ")
+    body = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
+    # the CALL (not the definition): invoked with `|| rc=1`, never `()`
+    assert any(re.search(r"^\s*build_fused\s*\|\|", ln) for ln in body), \
         "harness does not CALL build_fused"
-    for fact in ["attn_fused.cc", "lut_based_ops.cpp", "kernels.a", "fused.xclbin"]:
-        assert any(fact in ln for ln in body), f"harness build_fused lacks {fact}"
+    # the two clang compiles, each: -c <source> -o <output>
+    c1 = [ln for ln in body if "-c " in ln and "attn_fused.cc" in ln and "-o " in ln]
+    assert c1, "no `clang -c ... attn_fused.cc -o ...` command line"
+    c2 = [ln for ln in body
+          if "-c " in ln and "lut_based_ops.cpp" in ln and "-o " in ln]
+    assert c2, "no `clang -c ... lut_based_ops.cpp -o ...` command line"
+    # both archived together (getExpBf16 is extern in the header, DEFINED here)
+    assert any("ar " in ln and "kernels.a" in ln and "attn_fused.o" in ln
+               and "lut.o" in ln for ln in body), \
+        "no `ar ... kernels.a attn_fused.o lut.o` line"
+    # aiecc lowers that archive to the named xclbin
+    assert any("aiecc" in ln and "--xclbin-name=fused.xclbin" in ln for ln in body), \
+        "no aiecc line producing fused.xclbin"
 
 
 def test_hole_removal_is_free_so_the_emitter_has_no_problem_to_solve():
