@@ -556,7 +556,7 @@ compiles standalone for `--target=aie2-none-unknown-elf` (clang exit 0) with the
 same include set `build_attention_gemms.sh` uses for the GEMMs. So the fused
 body's hardest-looking ingredient -- LUT-based bf16 exp plus the `shift_bytes`
 row reduction -- is NOT the unknown; Sec.0's softmax xclbin already ran
-(cose 0.999858), and this is the same op family. What has NEVER been shown is a
+(the cos 0.999858 Sec.0 records for that xclbin), and this is the same op family. What has NEVER been shown is a
 body that does a GEMM accumulation AND a softmax in ONE lowering.
 
 **(2) The fused body cannot use a single tile the way the arithmetic sketch
