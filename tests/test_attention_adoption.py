@@ -10,6 +10,7 @@ correct from broken is itself the defect). Shapes come from the frozen
 serve/qwen_forward.py constants so a drift in EITHER file breaks the pin.
 """
 from __future__ import annotations
+from collections import Counter
 import re
 from pathlib import Path
 
@@ -598,3 +599,376 @@ def test_the_harness_builds_the_two_new_constants():
     placed_body = sh[sh.index("build_placed()"):sh.index("build_dma()")]
     assert '"$d/$mk.o"' in placed_body, "placed object not isolated"
     assert 'local d="$OUT/placed"' in placed_body
+
+
+# --------------------------------------------------------------------------- #
+# #158: the HOST side of the span. Same discipline: the measured figures live
+# ONCE in record Sec.8; these tests parse them and pin the ARITHMETIC and the
+# structural contract of the new harness.
+# --------------------------------------------------------------------------- #
+
+def _sec8():
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 8. #158:")
+    return rec[i:]
+
+
+def _host():
+    """Sec.8's measured host-lever figures, PARSED from every session (one home).
+    A single session's ratio cannot be THE number: the record quotes three and
+    names the spread, so the parser must collect ALL of them -- otherwise a
+    record edit that changes one session goes unseen by a `_one(...)` reader."""
+    s8 = _sec8()
+    # "session A: eager 5462 fwd ..." then "... span eager 482  sdpa 394  ratio 1.22x"
+    rows = re.findall(
+        r"session (\w): eager (\d+) fwd(?: [^\n]*)?\n\s+sdpa\s+(\d+) fwd\s+"
+        r"sdpa_fused=\d+\s+span eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", s8)
+    assert len(rows) == 3, f"expected 3 sessions in Sec.8, found {len(rows)}"
+    out = []
+    for name, fwd, sdpafwd, se, sd, ratio in rows:
+        out.append(dict(session=name, fwd=int(fwd), sdpa_fwd=int(sdpafwd),
+                        span_eager=int(se), span_sdpa=int(sd),
+                        ratio=float(ratio), recorded_ratio_span=int(se) / int(sd)))
+    for r in out:
+        assert abs(r["ratio"] - r["span_eager"] / r["span_sdpa"]) < 0.01, \
+            ("record ratio disagrees with its own spans", r)
+    return out
+
+
+def _spread(ratios):
+    """The SPREAD as a DERIVED quantity, never a restated constant: max/min of
+    the parsed ratios, exactly as #156's SPREAD rule requires."""
+    return max(ratios) / min(ratios)
+
+
+def test_the_host_span_share_caps_the_lever():
+    """#158's sizing law, re-derived from EVERY session the record prints. A lever
+    cannot beat its own share: the host attention span is ~8-9% of a device-GEMM
+    forward, so even the BEST span win is <=2% whole-forward -- and that bound
+    holds across the record's own ratio SPREAD, which is why the rejection is
+    stated on the FAVORABLE end."""
+    rows = _host()
+    ratios = [r["ratio"] for r in rows]
+    assert all(1.0 < x < 1.35 for x in ratios), ratios        # sane span wins
+    # spread as DERIVED (max/min of parsed ratios) must match the record's claim
+    sp = _spread(ratios)
+    assert abs(sp - _one(r"SPREAD on the RATIO.*?= \*\*([\d.]+)x", "record spread", _sec8())) < 0.02, sp
+    assert sp > 1.10, f"record spread {sp} -- multi-session honesty must be VISIBLE"
+    for r in rows:
+        share = r["span_eager"] / r["fwd"]
+        # the record states the share as a RANGE; EVERY session's own share must
+        # fall INSIDE it -- parsing both bounds, not matching one of them.
+        lo, hi = (float(x) for x in re.findall(r"= (\d\.\d+)-(\d\.\d+)%", _sec8())[0])
+        assert lo - 0.05 <= share * 100 <= hi + 0.05, (share, lo, hi, r)
+        # Sizing law: a span-only win saves share*(1 - 1/ratio) of the forward.
+        saved = share * (1.0 - 1.0 / r["ratio"])
+        assert saved < 0.025, ("a session whose win would exceed 2% contradicts Sec.8.4", saved, r)
+    # NEGATIVE CONTROL: the law is the SHARE, not the RATIO -- the same best
+    # ratio at 50% share would save >9%, so a claim of "span win => small" is
+    # only meaningful WITH the share pinned. Arithmetic, not prose.
+    best = max(ratios)
+    assert 0.5 * (1.0 - 1.0 / best) > 0.09
+    # the verdict must be robust to the spread: EVERY parsed ratio, including
+    # the record's stated BEST variant, keeps the whole-forward gain <=2%.
+    # The BEST variant's ratio, PARSED from the record's artifact matrix
+    # (max over its rows) rather than from the prose that cites it -- a prose
+    # match would let a stale sentence set the bound (prose ordinals go stale
+    # on the next PR).
+    mrows = re.findall(r"eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", _sec8())
+    assert mrows, "Sec.8.1's variant matrix is gone"
+    best_variant = max(int(a) / int(b) for a, b, _ in mrows)
+    # the prose that CITES the best ratio must AGREE with the matrix it cites --
+    # a stale sentence must not be able to restate a bigger win (probed: 1.31x
+    # -> 1.91x in the verdict line was invisible while the matrix held 1.31x).
+    cited = [float(x) for x in re.findall(r"span win\s+(1\.\d+)x", _sec8())]
+    assert cited and abs(max(cited) - best_variant) < 0.011, (cited, best_variant)
+    worst_share = max(r["span_eager"] / r["fwd"] for r in rows)
+    saved_best = worst_share * (1.0 - 1.0 / best_variant)
+    assert saved_best < 0.025, ("the FAVORABLE end must still be <=2%", saved_best)
+
+
+def test_host_fusion_is_recorded_rejected_at_repo_precedent_cos():
+    """Sec.8 rejects on COST, explicitly NOT on the cos bar: the bf16 arm's 0.99918
+    sits AT this repo's own ADOPTED precedent (0.9992-0.9995, BENCHMARK.md), and
+    the record says so. If a future edit re-frames the rejection as an
+    equivalence failure, this test goes red -- that framing is half-true."""
+    s8 = _sec8()
+    assert "Equivalence does NOT decide" in s8
+    # The record must carry BOTH ARMS' IN-SITU cos, so neither can be quoted
+    # selectively, AND must carry the fp32 CORRECTION (the isolated-probe figure
+    # named as PROVENANCE) -- a test that only demanded 0.99667 would go green
+    # on the un-corrected record too (probed: it was a stale measured-figure pin).
+    # BOTH ARMS' IN-SITU cos must appear, and they must come from the MATRIX
+    # (the data), with the PROSE bound to the parsed values. A substring pin
+    # alone cannot tell a matrix edit from a prose edit -- the same figure in
+    # both places made a matrix-only mutation invisible (probe-found).
+    cos_rows = re.findall(r"cast=(\w+) mask=(\w+)[^\n]*cos (0\.\d+)  max\|emb\| ([\d.e-]+)", s8)
+    assert len(cos_rows) == 4, f"variant cos rows: {len(cos_rows)}"
+    cos_by_cast = {c: {v for cc, _, v, _e in cos_rows if cc == c} for c in ("bf16", "fp32")}   # cols: cast,mask,cos,emb
+    assert all(len(v) == 1 for v in cos_by_cast.values()), cos_by_cast  # one value per cast
+    bf16_cos = float(cos_by_cast["bf16"].pop())
+    fp32_cos = float(cos_by_cast["fp32"].pop())
+    assert bf16_cos > fp32_cos, (bf16_cos, fp32_cos)   # the record's stated ordering
+    assert (bf16_cos, fp32_cos) == (0.99918, 0.99916), (bf16_cos, fp32_cos)
+    assert "cos 0.99667" not in s8, \
+        "the isolated-probe fp32 figure is back as a MEASURED cos; it is provenance only"
+    assert "PROVENANCE" in s8, "the correction no longer names what 0.99667 measured"
+    assert "REJECTED" in s8.split("\n## ")[0] or "Verdict: REJECTED" in s8
+    # the precedent must be cited AT its file BY the record, not asserted here --
+    # the record naming the file is what makes the claim checkable.
+    assert "serve/BENCHMARK.md" in s8
+    bench = (ROOT / "serve/BENCHMARK.md").read_text(encoding="utf-8")
+    assert "0.9992" in bench and "0.9995" in bench
+    # The record CITES the precedent as a RANGE; that range must AGREE with the
+    # file it cites -- mutating the record's copy alone was invisible before (the
+    # two files each carried the figures as an independent substring home).
+    # The precedent range is quoted in Sec.8 TWICE (the verdict line and the
+    # caveat line). Two homes for one fact: require they AGREE, and check the
+    # agreed value against the cited file. (Sec.8 states it twice by design --
+    # the caveat is the durable artifact of the squash-merge -- so the guard
+    # pins AGREEMENT rather than forcing a single site.)
+    pairs = re.findall(r"(0\.\d+)-(0\.\d+) was\b|(?:adopted|ADOPTED) at cos (0\.\d+)-(0\.\d+)", _sec8())
+    # Both citation sites must be PRESENT and must AGREE. Probing showed a
+    # numbers-only check passes when one site is DELETED (the surviving pair
+    # still yields exactly two numbers), so the pin is on the PAIRS: two sites,
+    # one distinct range.
+    # each tuple from the alternation has 4 slots, two of them empty -- keep the
+    # filled pair, never `all(pr)` (which rejected every match -> empty set).
+    rngs = {tuple(float(x) for x in pr[0:2]) for pr in pairs if pr[0]} | \
+           {tuple(float(x) for x in pr[2:]) for pr in pairs if pr[2]}
+    assert len(pairs) == 2, f"precedent cited at {len(pairs)} site(s), expected 2"
+    assert len(rngs) == 1, f"precedent ranges disagree in Sec.8: {rngs}"
+    (lo, hi), = rngs
+    # EXACT pair equality. The earlier `str(lo) in bench` was a LOOSE SUBSTRING
+    # check: a record range mutated to 0.9-0.95 still "matched" because "0.9"
+    # is a prefix of 0.9992 -- the same substring-leniency class this repo has
+    # been hunting (probe: the range change left the test green).
+    # The separator must be dash-AGNOSTIC: serve/BENCHMARK.md prints the range
+    # with an EN DASH ("0.9992\u20130.9995"), the record with an ASCII hyphen.
+    # `[^\d\w]` accepts either. (A hyphen-only pattern would match NOTHING in
+    # the cited file and the equality would fail on an EMPTY set -- RED, but
+    # for the wrong reason: it would not distinguish "the file changed" from
+    # "the pattern is blind", which is the same blind-guard failure this repo
+    # keeps hunting.)
+    bench_pairs = {tuple(float(x) for x in pr)
+                   for pr in re.findall(r"(0\.9\d+)[^\d\w](0\.9\d+)", bench)}
+    assert (lo, hi) in bench_pairs, (lo, hi, sorted(bench_pairs))
+    # And the correction must stay SELF-CONTAINED: the isolated-probe figure
+    # appears EXACTLY ONCE in Sec.8 (as provenance), never in a data row --
+    # deleting the sentence that explains it left a dangling correction green.
+    # The corrected figure may appear ONLY AS PROVENANCE: every mention must be
+    # in a line that says what it measured (an isolated probe). A count pin
+    # would cry wolf -- the correction legitimately re-references itself across
+    # 8.1/8.3/8.4. The DATA-ROW form (`cos 0.99667`) must NEVER appear, which
+    # is what makes a re-promotion to a measurement visible.
+    for line in _sec8().splitlines():
+        if "0.99667" in line:
+            assert re.search(r"isolated|PROVENANCE|provenance", line), line
+    # NEGATIVE CONTROL, as NUMBERS not prose: the fp32 arm cannot carry a
+    # cost verdict either, because the record's own variant matrix shows it is
+    # the SLOWER cast direction. Parse the four artifact rows and compare.
+    rows = re.findall(
+        r"cast=(\w+) mask=(\w+)\s+eager (\d+)\s+sdpa (\d+)\s+ratio (\d\.\d+)x", s8)
+    assert len(rows) == 4, f"variant matrix rows: {len(rows)}"
+    by = {c + "/" + m: (float(e) / float(sp), float(r)) for c, m, e, sp, r in rows}
+    for key, (span_ratio, printed) in by.items():
+        assert abs(span_ratio - printed) < 0.02, ("matrix row ratio disagrees", key, span_ratio, printed)
+    bf16_best = max(r for k, (r, _) in by.items() if k.startswith("bf16"))
+    fp32_best = max(r for k, (r, _) in by.items() if k.startswith("fp32"))
+    assert fp32_best < bf16_best, (fp32_best, bf16_best)
+
+
+def test_the_lever_harness_times_the_block_in_situ():
+    """iron/designs/bench_attention_lever.py contract. Parsed with `ast`, not
+    grepped: docstrings and comments are INVISIBLE to the parser, so every
+    assertion below is about executed code (the 17th-instance rule: a substring
+    check over a file this long is satisfied by its own module docstring)."""
+    import ast
+    levers = _levers_src = (ROOT / "iron/designs/bench_attention_lever.py").read_text(encoding="utf-8")
+    tree = ast.parse(levers)
+    # 1) the six named terms are SUBSCRIPT-AUGMENT targets (split["x"] += ...),
+    #    which only an instrumented accumulation produces.
+    acc = {c.value for n in ast.walk(tree) if isinstance(n, ast.AugAssign)
+           and isinstance(n.target, ast.Subscript) and isinstance(n.target.slice, ast.Constant)
+           for c in [n.target.slice] if isinstance(c.value, str)}
+    for term in ("rep_permute", "scores_mm", "mask_add", "softmax", "ctx_mm",
+                 "ctx_permute", "sdpa_fused"):
+        assert term in acc, f"{term} no longer accumulated"
+    # 2) timing happens INSIDE the layer loop (in-situ), not around the call:
+    #    find the `for ly in model["layers"]` loop and require perf_counter inside.
+    layer_loops = [n for n in ast.walk(tree) if isinstance(n, ast.For)
+                   and isinstance(n.target, ast.Name) and n.target.id == "ly"]
+    assert layer_loops, "no `for ly in ...` layer loop -- the copy drifted from frozen"
+    # the harness aliases `t = time.perf_counter`; the loop calls t(). Accept the
+    # alias but REQUIRE that it IS perf_counter, or this check is vacuous.
+    alias = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+             and isinstance(n.value, ast.Attribute) and n.value.attr == "perf_counter"]
+    assert alias, "no `t = time.perf_counter` alias"
+    names = {tg.id for n in alias for tg in n.targets if isinstance(tg, ast.Name)}
+    for loop in layer_loops:
+        pc = [x for x in ast.walk(loop) if isinstance(x, ast.Call)
+              and ((isinstance(x.func, ast.Attribute) and x.func.attr == "perf_counter")
+                   or (isinstance(x.func, ast.Name) and x.func.id in names))]
+        assert pc, "the perf_counter alias is never CALLED in the layer loop -- timing not in-situ"
+        rope = [x for x in ast.walk(loop) if isinstance(x, ast.Call)
+                and isinstance(x.func, ast.Name) and x.func.id == "apply_rope"]
+        assert len(rope) == 2, f"apply_rope called {len(rope)}x in the loop (frozen: q AND k)"
+    # 3) the fused arm: SDPA WITH an attn_mask keyword (not is_causal: the
+    #    production path carries a padding mask, and the mask-free variant is
+    #    exactly what manufactured the 1.60x over-claim).
+    sdpa = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute) and n.func.attr == "scaled_dot_product_attention"]
+    assert sdpa, "no SDPA call"
+    # The DEFAULT arm must be the MASKED one (what the real path needs); `is_causal`
+    # may exist ONLY as an explicit variant behind a flag, never as the sole route
+    # (probed: making is_causal the only call made the record's 1.27x -- a figure
+    # the real path cannot reach -- look like the measured win).
+    masked = [n for n in sdpa if any(k.arg == "attn_mask" for k in n.keywords)]
+    causal = [n for n in sdpa if any(k.arg == "is_causal" for k in n.keywords)]
+    assert masked, "SDPA lost the attn_mask= arm (the real path's only shape)"
+    assert causal, "the is_causal VARIANT arm is gone -- Sec.8.1 cites it"
+    # The fp32 arm's TWO load-bearing lines, pinned as CODE (deleting either
+    # was invisible to every earlier assertion): the attn_mask must be WIDENED
+    # when cast=fp32 (SDPA rejects a bf16 attn_mask against an fp32 query --
+    # measured as a RuntimeError), and the fused OUTPUT must be cast BACK to
+    # bf16 (the frozen Linear's _n2t .view(int16) would otherwise double the
+    # last dim -> `no compiled qwen GEMM for K=4096 N=1024`, measured on the
+    # first fp32 device run).
+    # `ast.If` AND `ast.IfExp`: the mask widening is written as a TERNARY
+    # (`m.float() if cast == "fp32" else m`), so an If-only scan saw nothing
+    # -- the same class of miss as grepping for a shape the code does not use.
+    cast_ifs = [n for n in ast.walk(tree)
+                if isinstance(n, (ast.If, ast.IfExp))
+                and any(isinstance(x, ast.Name) and x.id == "cast" for x in ast.walk(n.test))]
+    assert len(cast_ifs) >= 2, f"only {len(cast_ifs)} cast-gated branch(es)"
+    # Each operation pinned BY ITS OPERANDS, never by "contains a float call":
+    # a probe showed the widened check was satisfied by the cast branch's own
+    # `q.float()` calls -- the WRONG line -- so deleting the mask widening left
+    # the guard green. The RECEIVER must be named: widening calls `m.float()`
+    # (m = the attention MASK); castback calls `attn.to(...)` (attn = the FUSED
+    # OUTPUT that the frozen Linear's _n2t then mis-reads as int16).
+    def recv_call(node, attr, recv_name):
+        return [x for x in ast.walk(node) if isinstance(x, ast.Call)
+                and isinstance(x.func, ast.Attribute) and x.func.attr == attr
+                and isinstance(x.func.value, ast.Name) and x.func.value.id == recv_name]
+    widened = [n for n in cast_ifs if recv_call(n, "float", "m")]
+    castback = [n for n in cast_ifs if recv_call(n, "to", "attn")]
+    assert widened and castback, \
+        f"fp32 arm lost mask-widening ({len(widened)}) or output castback ({len(castback)})"
+    # and the flag that gates it must be an OPTION, not unconditional:
+    assert "--mask" in _levers_src and '"causal"' in _levers_src, \
+        "the is_causal arm is no longer gated behind --mask"
+    # The record prints a 4-ROW VARIANT MATRIX; the harness must be able to
+    # PRODUCE exactly those four combinations, else the record's rows are
+    # not reproducible from the artifact (probed: dropping "fp32" from --cast
+    # choices left every row's NUMBER green).
+    opts = {}
+    for name in ("cast", "mask"):
+        m = re.search(rf'add_argument\("--{name}", choices=\(([^)]*)\), default="([^"]+)"\)', levers)
+        assert m, f"--{name} option vanished or changed shape"
+        opts[name] = [c.strip().strip('"') for c in m.group(1).split(",") if c.strip()]
+    combos = {f"{c}/{m}" for c in opts["cast"] for m in opts["mask"]}
+    recorded = {f"{c}/{m}" for c, m, *_ in re.findall(r"cast=(\w+) mask=(\w+)", _sec8())}
+    assert combos == recorded, (combos, recorded)
+    assert opts["cast"] == ["bf16", "fp32"] and opts["mask"] == ["attn", "causal"], opts
+    # 4) device backend, and pyxrt's system-site append BELOW the torch import
+    #    (#111 family: hoisting it shadows the venv torch with Arch's build).
+    mods = {a.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in [n]}
+    assert "qwen_backend" in mods, "no QwenBf16Backend import -- GEMMs not on device"
+    torch_i = next(i for i, n in enumerate(tree.body)
+                   if isinstance(n, (ast.Import, ast.ImportFrom))
+                   and any(a.name == "torch" for a in n.names))
+    sp_i = next(i for i, n in enumerate(tree.body)
+                if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+                and "site-packages" in ast.dump(n.value))
+    assert torch_i < sp_i, "system site-packages append must stay BELOW the torch import"
+    # 5) the shared primitives come FROM the frozen module (no local copy that
+    #    can silently drift), but the frozen FORWARD itself is NOT imported:
+    #    timing a COPY of the body is the design; importing forward would time
+    #    the wrong, non-instrumented body while everything above stays green.
+    qf = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+          and n.module == "qwen_forward" for a in n.names}
+    assert {"apply_rope", "rmsnorm"} <= qf, "primitives no longer imported frozen"
+    assert "forward" not in qf, "frozen forward imported -- measurement is not of the copy"
+    # NEGATIVE CONTROL: ast would also catch the 1.60x trap directly -- if the
+    # arms collapse to the SAME arithmetic the span ratio is vacuous; require
+    # the eager arm still contains a softmax CALL and the fused arm does not.
+    soft = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute) and n.func.attr == "softmax"]
+    assert soft, "eager arm lost torch.softmax -- arms no longer differ"
+
+    # THE fidelity claim, pinned as ONE definition: the harness's eager arm
+    # carries the SAME MULTISET of tensor operations as the frozen forward's
+    # attention block, scoped symmetrically on both sides to the statements
+    # between the first `repeat_interleave` and the last `reshape` (frozen:
+    # the layer loop body; harness: the `arm == "eager"` branch). Timer
+    # statements (AugAssign into the split dict) are skipped. A dropped step,
+    # an added cast or a swapped operand is RED on EITHER side.
+    # MULTISET, not sequence: chained-call positions tie on col_offset
+    # (`(attn @ v).permute().reshape()` written as ONE statement vs TWO
+    # statements yields a different ORDER but the same ops), so an ORDER pin
+    # would cry wolf on correct code. The arithmetic-critical fact -- the span
+    # has TWO matmuls -- is carried by the "@" count in the same counter.
+    def _block_ops(src, eager_branch):
+        tree = ast.parse(src)
+        stmts = None
+        if eager_branch:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If) and isinstance(node.test, ast.Compare) \
+                        and getattr(node.test.left, "id", None) == "arm" \
+                        and getattr(node.test.comparators[0], "value", None) == "eager":
+                    stmts = list(node.body)
+                    break
+        else:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.For) and getattr(node.target, "id", None) == "ly":
+                    stmts = list(node.body)
+                    break
+        assert stmts is not None, "block scoping failed: neither loop nor branch found"
+        def ops_of(st):
+            # timer accumulations (`split[...] += t() - t0`) are instrumentation,
+            # not the block: skip the whole statement, or its BinOp leaks a
+            # `sub` token (measured: 5 of them).
+            if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Subscript):
+                return []
+            out = []
+            for x in ast.walk(st):
+                if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute):
+                    out.append(x.func.attr)
+                elif isinstance(x, ast.BinOp):
+                    # MatMult counted as "@" (the span's TWO GEMMs), and EVERY
+                    # other operator too: a probe showed the mask-add line
+                    # (`scores + causal + (1.0-ext)*-1e4`) contributed ZERO tokens
+                    # under a calls+matmul-only rule, so arithmetic drift INSIDE
+                    # the block was invisible. Operators are part of the block.
+                    out.append("@" if isinstance(x.op, ast.MatMult)
+                               else type(x.op).__name__.lower())
+                elif isinstance(x, ast.UnaryOp):
+                    out.append(type(x.op).__name__.lower())
+            return out
+        per = [ops_of(st) for st in stmts]
+        first = next((i for i, o in enumerate(per) if "repeat_interleave" in o), None)
+        last = max((i for i, o in enumerate(per) if "reshape" in o), default=None)
+        assert first is not None and last is not None and last >= first, per[:8]
+        counter = Counter(tok for chunk in per[first:last + 1] for tok in chunk)
+        return counter
+    fz = _block_ops(QWEN.read_text(encoding="utf-8"), False)
+    lv = _block_ops(levers, True)
+    assert fz == lv, ("eager arm drifted from the frozen block",
+                      dict(fz - lv), dict(lv - fz))
+    assert fz["@"] == 2, f"the span must hold BOTH matmuls, found {fz['@']} \u2111 scores and ctx"
+
+
+def test_the_record_keeps_the_158_correction_visible():
+    """The '1.60x larger lever' prose claim (twice, never measured) is corrected
+    at source in Sec.8 with the micro-bench-vs-in-situ gap NAMED, and Sec.8 is
+    marked as the host-side counterpart to Sec.7's device-side headroom."""
+    new = (ROOT / "iron/results/fused-attention-bound-measurements.md").read_text(encoding="utf-8")
+    assert "1.60x" in _sec8() and "micro-bench" in _sec8()
+    assert "overstates" in _sec8()
+    # Sec.7's device headroom must still be readable next to the new rejection:
+    # the two numbers bound DIFFERENT sides and a reader must not merge them.
+    assert "3.5" in new[:new.index("## 8.")] and "1.27x" in new[new.index("## 8."):]
+    # NEGATIVE CONTROL: a test that only greps "158" passes on a section that
+    # records the opposite verdict; pin the words that carry the decision.
+    assert "Verdict: REJECTED" in new[new.index("## 8."):]

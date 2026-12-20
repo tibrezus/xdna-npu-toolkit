@@ -339,3 +339,133 @@ reason for not attempting it is gone; and it is no longer closed, so **it is the
 open item going forward**. `tests/test_attention_adoption.py` pins the corrected
 constants and the two retracted claims device-free; no adoption has been made.
 
+## 8. #158: the HOST side of the span -- fused torch SDPA -- also bound, and REJECTED
+
+Sec.0-7 bounded the device routes against a host baseline; nobody had measured
+whether the host baseline itself can be beaten by fusing its own 6 eager ops (the
+shape every comparable toolchain converges on: TensorRT fused attention, ONNX
+Runtime's attention subgraph fusion, LiteRT `MultiHeadAttention`, oneDNN/ZenDNN
+SDPA, MNN). Prose claimed twice it was "the likely larger lever" -- on a
+mask-free micro-bench that reported 1.60x. That claim was wrong, and wrong twice
+over: wrong in size, and wrong about what the fusion costs.
+
+### 8.1 The measurement: in-situ, device-GEMM-backed, one session per arm
+
+`iron/designs/bench_attention_lever.py` (the reproducible home; Sec.5's split had
+no committed artifact, which is why this table is NEW, not a re-quote). Same
+frozen-forward body, same `QwenBf16Backend` GEMMs, best-of-3 interleaved, inputs
+prepared outside the timing:
+
+Three INDEPENDENT sessions of the committed artifact (the ratio itself is spread-
+sensitive, so ONE session cannot stand as THE measurement — the exact hazard #156
+fixed for the GEMM tables; caught the same day in my OWN new section):
+
+```
+session A: eager 5462 fwd  spans rep_permute=88 scores_mm=215 mask_add=53 softmax=49 ctx_mm=48 ctx_permute=30
+           sdpa  5298 fwd  sdpa_fused=394    span eager 482  sdpa 394  ratio 1.22x
+session B: eager 5520 fwd  rep_permute=92 scores_mm=199 mask_add=54 softmax=48 ctx_mm=44 ctx_permute=26
+           sdpa  5456 fwd  sdpa_fused=436    span eager 463  sdpa 436  ratio 1.06x
+session C: eager 5388 fwd  rep_permute=88 scores_mm=202 mask_add=55 softmax=46 ctx_mm=42 ctx_permute=26
+           sdpa  5245 fwd  sdpa_fused=381    span eager 459  sdpa 381  ratio 1.21x
+cos(eager,sdpa) 0.99918 x4 in EVERY session   max|emb| 4.51e-03 in EVERY session
+```
+
+The SPREAD on the RATIO: 1.22 / 1.06 = **1.15x within-session spread across
+sessions** (best/worst of the three same-run ratios). The span SHARE is
+stable (463-482 / 5388-5520 = 8.4-8.9%) because both arms share the same
+GEMM total; the ratio swings because the SDPA span itself does (381-436
+ms). cos is EXACTLY reproducible (0.99918, 4.51e-03 three times over) so
+the equivalence finding is solid; the SPEED finding is a RANGE, and the
+verdict below rests on the range's best end.
+
+WHY ONLY THE BEST END DECIDES: a rejection that quoted the WORST ratio
+(1.06x) would be beaten by a future run showing 1.27x; rejecting on the
+MOST FAVORABLE measured ratio (1.27x, the `is_causal` variant) is the only
+framing that is ROBUST to the spread. Every ratio in the 1.06-1.27x range
+saves <=2% of the forward (Sec.8.4's sizing law), so the spread CANNOT
+change the verdict — and the test re-derives exactly that.
+
+The four variants, RUN FROM THE ARTIFACT (`--cast {bf16,fp32} --mask {attn,causal}`)
+so this table is reproducible instead of a prose quote of a scratch probe:
+
+```
+cast=bf16 mask=attn    eager 417  sdpa 338  ratio 1.23x   cos 0.99918  max|emb| 4.51e-03
+cast=bf16 mask=causal  eager 434  sdpa 332  ratio 1.31x   cos 0.99918  max|emb| 4.51e-03
+cast=fp32 mask=attn    eager 440  sdpa 399  ratio 1.10x   cos 0.99916  max|emb| 4.76e-03
+cast=fp32 mask=causal  eager 429  sdpa 393  ratio 1.09x   cos 0.99916  max|emb| 4.76e-03
+```
+
+THE fp32 cos FIGURE IS CORRECTED IN PLACE: an earlier line here wrote fp32 cos
+0.99667 and ratios 1.12x/1.15x, taken from an isolated numpy probe that ran the
+WHOLE body fp32, downstream GEMMs included. In-situ on the frozen bf16 contract,
+fp32 measures 0.99916 (max|emb| 4.76e-3 against bf16's 4.51e-3) -- only MARGINALLY
+worse than bf16. The fp32 arm's cost is therefore SPEED (1.09-1.10x against bf16's
+1.23-1.31x) plus materialising the [B,NQ,S,S] attn_mask at 2x bytes, NOT a large
+accuracy loss. The 0.99667 number is named here as the PROVENANCE of what the
+earlier probe measured, never as an in-situ result.
+
+`cos(eager,eager)=1.00000000` -- eager is bit-deterministic run-to-run, so the
+0.99916-0.99918 deltas are attributable to the fusion, not to noise.
+
+### 8.2 Why the micro-bench overclaimed a third time
+
+The 1.60x figure came from an isolated 6-op-vs-SDPA lambda at [64,16,64,128]
+tensors. In-situ: 1.22x. Same failure direction as Sec.5's scores_mm (2x) and
+#156's 24x-vs-2.3x: **the same expression measured outside its context overstates
+the win**; here the extra inflation is that the micro-bench used `is_causal` with
+all-ones ext, while the real path carries a padding `attn_mask` that forces an
+extra materialised [B,NQ,S,S] broadcast tensor per layer. Mechanism checked by
+profiler: BOTH `attn_mask=` and `is_causal=` resolve to
+`aten::_scaled_dot_product_flash_attention_for_cpu` -- the padding mask does NOT
+knock SDPA off its fused path; the cost difference is the mask tensor, not a
+backend switch.
+
+### 8.3 Arithmetic, not precision, is what the fusion costs
+
+The frozen span runs q,k at float32 (apply_rope's LUT promotes them -- Sec.4's
+dtype finding) and casts scores to bf16 only for `ctx_mm`. SDPA demands ONE dtype
+for q/k/v, so either q,k DROP to bf16 (in-situ cos 0.99918) or v WIDENS to fp32
+(in-situ cos 0.99916 -- Sec.8.1 corrects the 0.99667 that an isolated whole-fp32
+probe produced). BOTH directions CHANGE the arithmetic slightly and NEITHER
+preserves eager's, but the difference between them is SPEED and MASK BYTES (the
+fp32 arm also materialises the [B,NQ,S,S] attn_mask at 2x bytes), NOT a large
+accuracy loss -- which is why the verdict below rests on cost, not on cos.
+
+### 8.4 Verdict: REJECTED, with the sizing that closes the whole lever
+
+The host span is 8.4-8.9% of a device-GEMM-backed forward (482/5462, 463/5520,
+459/5388 -- the three Sec.8.1 sessions, each a SAME-RUN pair). Sec.5's separate
+earlier split gave 394/5048-474/5650 = 7.8-8.4%, the same order, cited as a
+different measurement, never averaged with these. Best measured span win
+1.31x (Sec.8.1's artifact matrix: `cast=bf16 mask=causal`) on that share =>
+**<=2% whole-forward**. The three primary-shape sessions' own ratios span
+1.06-1.22x (spread 1.15x), and EVERY ratio measured anywhere in this section --
+1.06x through the 1.31x best variant -- saves <=2% of the forward, so the
+spread cannot flip the verdict. The rejection is stated on the FAVORABLE end
+for that reason (a rejection resting on the WORST ratio would be beaten by a
+future run showing a better one). Equivalence does NOT decide
+this one: the published bf16-NPU path was itself ADOPTED at cos 0.9992-0.9995
+(`serve/BENCHMARK.md` Sec.1), so 0.99918 (bf16 arm) is at this repo's own
+precedent, and a rejection claimed on the cos bar would be a half-true claim
+(the fp32 arm's in-situ cos 0.99916 is no worse than the adopted precedent's
+floor either -- Sec.8.1 corrects the 0.99667 to its isolated-probe provenance --
+so NEITHER arm can carry a cost-verdict on accuracy grounds). The rejection rests
+solely on cost: <=2% forward, against machinery the change would have to ADD --
+an engine-level forward copy whose only permitted difference is the block, plus
+an AST drift guard, because ADR-0001 freezes `serve/` (ADR-0002 is the import
+seam, not the freeze; named precisely because conflating them was the shape of
+an earlier half-true claim). Not
+adopted; #21's on-device fused kernel (3.5-4.1x on the same span, unbuilt) remains
+the larger prize, and its sizing is now bounded by this section: even it lands at
+~10% whole-forward on these shapes because the span share, not its speed, caps
+the payoff.
+
+The forward TOTALS (5462 vs 5298) are within the session's own spread and are NOT
+cited as evidence; the SAME-RUN span ratio decides, and the cos column is
+documented, not the decision criterion (Sec.8.4 puts the precedent: 0.9992-0.9995 was
+accepted for the NPU path).
+
+`build_attention_gemms.sh` / `bench_attention_lever.py` are device-bound, no CI
+job (matching their siblings). Decision facts pinned device-free in
+`tests/test_attention_adoption.py`.
+
