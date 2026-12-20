@@ -28,9 +28,11 @@
 //   scores = q[8x8] @ kt[8x8] -> 64 = ONE softmax row (8 q-rows folded into the
 //   strip by construction -- a GATE, not real attention).
 //   probs  = softmax(scores)   in register.
-//   ctx    = probs @ v -> [8x8] = 64.
-// Correctness signal for the RUN gate: the softmax output sums to 1 (softmax.cc's
-// own property), checked against a numpy softmax.
+//   ctx    = probs @ q -> [8x8] = 64  (q is re-read as the 2nd GEMM operand so the
+//            tile needs only 2 DMA inputs + 1 output -- the 3-in/1-out shape Iron
+//            rejects; ctx is the drain-only output, undefined at kernel time).
+// Correctness signal for the RUN gate: the device output matches a numpy
+// scores->softmax->@q reference (cos ~ 1).
 //===----------------------------------------------------------------------===//
 
 #define NOCPP
@@ -77,8 +79,8 @@ extern "C" void attn_fused_bf16(bfloat16 *restrict q, bfloat16 *restrict kt,
   aie::vector<bfloat16, 16> p3 = p3a.to_vector<bfloat16>();
   aie::vector<bfloat16, MM::size_C> probs = aie::concat(p0, p1, p2, p3);
 
-  // ---- phase 3: ctx = probs @ v -- GEMM consuming a REGISTER operand AFTER the
-  // softmax, the part Sec.10 said has NEVER been shown. ----
+  // ---- phase 3: ctx = probs @ q -- a GEMM consuming a REGISTER operand AFTER
+  // the softmax, the part Sec.10 said has NEVER been shown. ----
   MM c2(aie::zeros<bfloat16, MM::size_C>());
   // phase 3 reads the INPUT q as the second GEMM operand (ctx is a drain-only
   // output buffer, undefined at kernel time), so the fused chain is:

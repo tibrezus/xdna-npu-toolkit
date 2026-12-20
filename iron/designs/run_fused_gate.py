@@ -2,14 +2,14 @@
 """RUN the fused attention GATE kernel on the Phoenix NPU (issue #21).
 
 The fused body compiles+links (gate 2-3 passed: fused.xclbin 15225 B). This runs
-it and checks softmax.cc's OWN correctness property -- the softmax row sums to 1.
+it and checks it against a numpy reference of the same three steps.
 
 Kernel: attn_fused_bf16(q, kt, ctx), all three 64 elems (one <8,8,8> tile). The
 body is exactly:
     scores  = q @ kt                      (8x8 mmul)
     probs   = softmax(scores)             (ONE softmax over all 64: exp, inv(sum),
                                           scale -- softmax.cc's path, no row-max)
-    ctx_out = probs @ ctx                 (ctx doubles as the second operand)
+    ctx_out = probs @ q                   (q re-read: keeps the tile at 2-in/1-out)
 So the EXPECTED ctx is numpy-derivable from the same three steps, and the GATE
 asserts the device output matches it (cos ~ 1, bf16 tolerance). That is a real
 fused-attention correctness signal -- softmax between two GEMMs, done right --
@@ -50,7 +50,7 @@ def main():
     rng = np.random.default_rng(7)
     q  = (rng.standard_normal(T*T)*0.3).astype(ml_dtypes.bfloat16).view(np.int16)
     kt = (rng.standard_normal(T*T)*0.3).astype(ml_dtypes.bfloat16).view(np.int16)
-    # ctx doubles as v: seed with finite values so the phase-3 GEMM is exercised.
+    # ctx is a drain-only output; its seed is irrelevant (phase 3 reads q).
     ct = np.zeros(T*T, dtype=np.int16)   # ctx is drain-only; its seed is irrelevant
     bo_i,_ = bo(len(instr), np.uint8, 1, flags=CACHE, fill=instr)
     bo_q,_  = bo(N, np.int16, 3, fill=q)
