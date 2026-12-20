@@ -639,6 +639,18 @@ def _sec10():
     # them would manufacture a buildable-kernel claim from a compile fact.
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 10. #21:")
+    j = rec.index("## 11. #21:")
+    return rec[i:j]
+
+
+def _sec11():
+    # Sec.11 is the FIRST fused attention body on XDNA1: it compiles, links and
+    # runs (cos 0.999994). These guards pin the three toolchain constraints it
+    # measured AND the anti-overclaim: correctness + expression is proven, but
+    # the sustained 263 GOP/s is NOT measured (the gate is one 8x8 tile, dispatch-
+    # bound), so 114 ms stays a cost-model floor.
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 11. #21:")
     return rec[i:]
 
 
@@ -1091,6 +1103,45 @@ def test_sec10_does_not_claim_a_fused_artifact_exists():
     # AND it must NOT assert the fused body itself compiled -- it only shows the
     # PRIMITIVES lower. 'interleaving ... has never been timed' is the tell.
     assert "never been timed" in s10 or "never been" in s10
+
+
+def test_sec11_names_the_three_gates_and_the_cos_they_passed_at():
+    """Sec.11's whole claim is that the fused body passes COMPILE, LINK, RUN.
+    Pin all three names + the measured cos, and re-derive the cos from the
+    runner that produces it (the record cannot quote a figure its script
+    does not assert)."""
+    s11 = _sec11()
+    assert "COMPILE" in s11 and "LINK" in s11 and "RUN" in s11
+    cos = _one(r"cos ([\d.]+) vs numpy", "sec11 run cos", s11)
+    assert cos > 0.99, cos
+    # the runner asserts the SAME threshold, and is the one home of the figure:
+    r = (ROOT / "iron/designs/run_fused_gate.py").read_text(encoding="utf-8")
+    assert "cos > 0.99" in r and "probs @ qf" in r
+
+
+def test_sec11_keeps_the_three_toolchain_constraints_measured():
+    """Each constraint cost a compile/link failure to find, and each would be
+    re-discovered as a blocker if the record stopped naming it: the on-register
+    eltwise (keep_in_registers), the 3-in/1-out DMA rejection, the extern C."""
+    s11 = _sec11()
+    assert "keep_in_registers" in s11 and "G_BITCAST" in s11
+    assert "3 input/1 output" in s11 or "3-in/1-out" in s11
+    assert 'extern "C"' in s11 and "mangling" in s11
+    # the mechanism, not just the symptom: the eltwise fix is conv2dk1's pattern
+    assert "conv2dk1" in s11 and "IN-REGISTER" in s11
+
+
+def test_sec11_does_not_overclaim_the_sustained_rate():
+    """The gate is ONE 8x8 tile (1024 MAC) so it is DISPATCH-bound: the record
+    must keep saying the sustained 263 GOP/s / 114 ms floor is STILL a cost-model
+    floor, not a measurement. A rewrite that let 'compiles/links/runs' imply
+    'reaches the floor' is the recurring half-true-claim class."""
+    s11 = _sec11()
+    assert "DISPATCH-bound" in s11
+    assert "cost-model floor" in s11
+    assert "NOT built" in s11 or "NOT the sustained" in s11
+    # the measurement is reported with its mmul and spread, not as a GOP/s rate:
+    assert "1024 MAC" in s11 and "1.86x" in s11
 
 
 def test_the_mmul_tile_set_names_the_max_the_recipe_relies_on():
