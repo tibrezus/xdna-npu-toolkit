@@ -94,7 +94,8 @@ def measure(xclbin: str, insts: str, M: int, K: int, N: int, out_bf16: bool,
         bo_c.sync(FROM_DEV, M * N * item, 0)
         got = c_arr.view(ml_dtypes.bfloat16 if out_bf16 else out_dtype
                          ).astype(np.float32).reshape(M, N).copy()
-        ref = (A_src.astype(np.float32) @ B_src.astype(np.float32)).reshape(M, N)
+        ref = (A_src.astype(np.float32).reshape(M, K)
+               @ B_src.astype(np.float32).reshape(K, N))
         if out_bf16:
             ref = ref.astype(ml_dtypes.bfloat16).astype(np.float32)
         num = np.dot(got.ravel(), ref.ravel())
