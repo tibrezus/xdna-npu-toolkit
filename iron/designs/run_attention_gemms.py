@@ -117,7 +117,13 @@ def measure(xclbin: str, insts: str, M: int, K: int, N: int, out_bf16: bool,
     for t in ts:
         hist[round(t * 1e3, 1)] = hist.get(round(t * 1e3, 1), 0) + 1
     bands = sorted(hist.items())
-    mmul = 2.0 * M * K * N / 512.0
+    # MMUL uses the RECORD's definition so the rates are comparable to Sec.7.3's
+    # 263 GOP/s: one MAC is ONE count, printed in millions (rb_s = 1024*128*512
+    # = 67.1, which is exactly the 67.1 MMUL Sec.3 and Sec.7.4 both quote), and
+    # the record's "GOP/s" is MMUL/ms -- check: 4096*3072*1024/22.9 ms = 563,
+    # matching its 562 GOP/s anchor. A second definition of the same symbol here
+    # would be a second home that drifts.
+    mmul = M * K * N / 1e6
     traffic = (M * K + K * N + M * N) * item
     return dict(M=M, K=K, N=N, hist=bands, mmul=mmul, traffic_mb=traffic / 2**20,
                 min_ms=ts[0] * 1e3, med_ms=ts[len(ts) // 2] * 1e3, max_ms=ts[-1] * 1e3,
@@ -134,17 +140,26 @@ def main() -> int:
     #       512 cols = 8 kv-heads x 64 ctx -> 8 useful units + 8x holes.
     shapes = [("unit", 128, 128, 64, 1),
               ("rb_s", 1024, 128, 512, 8),
-              ("rb_v", 1024, 512, 128, 8)]
+              ("rb_v", 1024, 512, 128, 8),
+              # #21 item-2's design point: the 8 units of ONE kv head stacked along
+              # M with a SHARED k-strip -> zero holes; 8 units' work, 1 call.
+              ("flat", 1024, 128, 64, 8),
+              ("flat_v", 1024, 64, 128, 8)]
     print(f"shape {'':6s} MxK@KxN      min   med   max ms  spread  us/unit  cos  "
           f"MMUL  GB/s")
     for tag, M, K, N, units in shapes:
         r = measure(f"{out}/{tag}.xclbin", f"{out}/{tag}.insts.bin",
                     M, K, N, out_bf16=True, samples=samples, verify=True)
         gbs = (r["traffic_mb"] * 2**20) / (r["med_ms"] * 1e-3) / 1e9
+        gop = r["mmul"] / r["med_ms"]
         print(f"{tag:6s} {M}x{K}@{K}x{N}  {r['min_ms']:.3f} {r['med_ms']:.3f} "
               f"{r['max_ms']:.3f}  {r['spread']:.2f}x  {r['med_ms']*1e3/units:6.1f} "
-              f"{r['cos']:.6f} {r['mmul']:.1f} {gbs:.2f} GB/s  {r['samples']} smples  "
-              f"insts {r['insts_bytes']} B")
+              f"{r['cos']:.6f} {r['mmul']:.1f} MMUL {gop:.0f} GOP/s {gbs:.2f} GB/s  "
+              f"{r['samples']} smples insts {r['insts_bytes']} B")
+        # the DISTRIBUTION, not the summary: which of these shapes is bimodal
+        # and how wide its tight band is, is what a later session must be able
+        # to compare against without re-deriving it from min/max.
+        print("        samples ms: " + " ".join(f"{k}x{n}" for k, n in r["hist"]))
         print("    samples ms: " + " ".join(f"{k}x{n}" for k, n in r["hist"]))
     return 0
 

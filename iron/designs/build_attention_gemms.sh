@@ -171,6 +171,14 @@ build_dma || rc=1
 build_placed rb_s  -M 1024 -K 128  -N 512 -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 build_placed rb_v  -M 1024 -K 512  -N 128 -m 64 -n 32 --n-aie-cols 4 || rc=1
 build unit   -M 128  -K 128  -N 64   -m 32 -k 64 -n 32 --n-aie-cols 1 || rc=1
+# ZERO-HOLE M-STACK (#21 item 2's design point, no new C++). route B flattens the
+# kv-heads along N, which forces the NKV=8 hole waste. The 2 query heads that
+# SHARE one kv head, and a BATCH of them, can instead stack along M: rows
+# become (2 q-heads x S x batch) and B stays the SAME [K,N] k-strip, so no
+# MAC is wasted -- what is paid instead is re-DMA of B per row-tile, a BANDWIDTH
+# cost, not a hole cost. flat = 8 units' rows of ONE kv head in ONE call.
+build flat    -M 1024 -K 128  -N 64   -m 64 -k 64 -n 32 --n-aie-cols 1 || rc=1
+build flat_v  -M 1024 -K 64   -N 128  -m 64 -k 64 -n 32 --n-aie-cols 1 || rc=1
 build rb_s   -M 1024 -K 128  -N 512  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 build rb_v   -M 1024 -K 512  -N 128  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 exit $rc
