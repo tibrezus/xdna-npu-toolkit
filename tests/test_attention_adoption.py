@@ -1072,6 +1072,22 @@ def test_the_harness_builds_the_zero_hole_shapes_the_record_prices():
         assert hit, f"no `build {tag} ... {dims}` command line in the harness: {body}"
 
 
+def test_the_fused_gate_artifacts_are_built_by_the_harness_not_asserted_in_prose():
+    """Sec.11 names three gate artifacts (attn_fused.o / fused.xclbin /
+    fused.insts.bin). A harness that only MENTIONS them would let the record's
+    sizes rest on a one-off manual sequence -- the attributable-numbers failure
+    ADR-0001 exists to prevent. Pin the build_fused step as REAL logical lines:
+    it must compile attn_fused.cc, archive lut_based_ops.cpp with it (getExpBf16
+    is extern in the header and DEFINED in the .cpp, Sec.0), and aiecc-lower."""
+    h = HARNESS.read_text(encoding="utf-8")
+    body = [" ".join(part for part in line.replace(chr(92) + chr(10), " ").split())
+            for line in h.splitlines() if not line.lstrip().startswith("#")]
+    assert any(re.search(r"^\s*build_fused\b", ln) for ln in body), \
+        "harness does not CALL build_fused"
+    for fact in ["attn_fused.cc", "lut_based_ops.cpp", "kernels.a", "fused.xclbin"]:
+        assert any(fact in ln for ln in body), f"harness build_fused lacks {fact}"
+
+
 def test_hole_removal_is_free_so_the_emitter_has_no_problem_to_solve():
     """#21 item 2 (custom stride-0 GQA emitter) was motivated by the NKV=8 hole
     WASTE. Sec.9 measures that removing the waste changes no wall time, so the

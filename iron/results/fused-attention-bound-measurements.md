@@ -592,10 +592,13 @@ COEXIST in one lowered body that runs on 5 AIE cols? The answer is now MEASURED
 YES. `iron/designs/attn_fused.cc` is that body; `iron/designs/fused_gate.py` is
 the minimal Iron design that calls it; `run_fused_gate.py` executes and checks it.
 
+All three artifacts are reproduced by `build_attention_gemms.sh`'s `build_fused`
+step (harness exit 0), so these sizes are attributable, not one-off:
+
 **The three gates, in order, all pass:**
 
 ```
-COMPILE  clang++ --target=aie2-none-unknown-elf  ->  attn_fused.o  2684 B   exit 0
+COMPILE  clang++ --target=aie2-none-unknown-elf  ->  attn_fused.o  2648 B   exit 0
 LINK     aiecc --aie-generate-xclbin             ->  fused.xclbin 15241 B + 420 B insts
 RUN      pyxrt, kernel completes                 ->  cos 0.999994 vs numpy
 ```
