@@ -497,7 +497,14 @@ flatten's `NKV=8` waste was never costing device seconds -- time is a **per-call
 floor** that the GEMM's arithmetic does not fill at these row counts, and the
 `247 GOP/s` Sec.7.4 attributes to the device is what `rb_s` happens to reach ONLY
 because its holes are dense MACs; strip the holes and the rate collapses to
-`28 GOP/s` at the same cost. That RETRACTS the Sec.7.5 framing -- "route B
+`28 GOP/s` at the same cost.
+
+The floor is not constant in M: Sec.7.6's route-A unit costs `0.098 ms/call` at
+`M=128` while `rb_s`/`flat` cost `0.27-0.30 ms/call` at `M=1024`. Per-call wall
+grows sub-linearly with M (`1024/128 = 8x` rows, `0.27/0.098 = 2.8x` time), so
+bigger row-counts DO amortize -- just not enough to cross the host at these
+shapes; that is the quantity a fused design would have to beat, not a flat
+cost. That RETRACTS the Sec.7.5 framing -- "route B
 still loses, and the flatten's NKV=8 hole waste is real" -- the waste is real in
 MAC terms and irrelevant in time terms; what binds is `~0.27-0.30 ms/call` at
 `M=1024`, exactly as Sec.7.6's unit-loop number showed from the other end
