@@ -583,3 +583,66 @@ GOP/s Sec.7.4's 114 ms floor rests on. The tile's softmax path and the LUT
 accumulation with them in one body has never been timed. No fused artifact
 exists, so the 114 ms figure remains a cost-model floor, not a measurement of
 any built kernel.
+
+## 11. #21: the fused attention body -- FIRST one to COMPILE, LINK and RUN on XDNA1
+
+Sec.7.7 named the fused body "a multi-hour AIE2 kernel task"; Sec.10 turned it
+into a concrete recipe and left ONE open question: can GEMM + LUT softmax + GEMM
+COEXIST in one lowered body that runs on 5 AIE cols? The answer is now MEASURED
+YES. `iron/designs/attn_fused.cc` is that body; `iron/designs/fused_gate.py` is
+the minimal Iron design that calls it; `run_fused_gate.py` executes and checks it.
+
+**The three gates, in order, all pass:**
+
+```
+COMPILE  clang++ --target=aie2-none-unknown-elf  ->  attn_fused.o  2684 B   exit 0
+LINK     aiecc --aie-generate-xclbin             ->  fused.xclbin 15241 B + 420 B insts
+RUN      pyxrt, kernel completes                 ->  cos 0.999994 vs numpy
+```
+
+The RUN gate is a real fused-attention correctness signal, not a non-crash check:
+the body is `scores = q @ kt` (8x8 mmul) -> `probs = softmax(scores)` over the 64
+strip (softmax.cc's `getExpBf16` LUT + `inv`) -> `ctx = probs @ q` (a SECOND mmul
+consuming the softmax result). `run_fused_gate.py` builds the same three steps in
+numpy and asserts `cos > 0.99`; the device returns **0.999994**.
+
+**Three toolchain facts FELL OUT of getting it to lower** -- each would have been
+wrong if asserted from plausibility, which is why each was compiled, not reasoned:
+
+1. **The mmul accumulator is `[[chess::keep_in_registers]]`** (aie_api/detail/
+   config.hpp:20). An eltwise pass that re-reads the mmul result via `store_v` then
+   `begin_vector` FAILS the backend: `unable to legalize instruction:
+   G_BITCAST s256 -> <16xs16>`. This is NOT the LUT's fault -- a GEMM followed by a
+   trivial `+0.5` eltwise fails identically, and a GEMM followed by a SECOND GEMM
+   succeeds. The fix is conv2dk1.cc's own pattern: apply the eltwise to
+   `acc.to_vector<T>()` IN-REGISTER and store ONCE. `v_p1` (GEMM) OK, `v_p2`
+   (softmax alone) OK, `v_p1p2` (GEMM->softmax via memory) FAILS, `v_p1p3`
+   (GEMM->GEMM) OK -- the bisection is what localizes it, and is why the body keeps
+   the softmax entirely on the register scores vector.
+2. **The fused tile wants 3-in/1-out DMA, and Iron's placer rejects it**:
+   `tile (0,3) requires 3 input/1 output DMA channels, but only 2 input/2 output
+   available`. That is the SAME multi-operand-DMA constraint #156's recon found in
+   `whole_array`, reproduced on a hand-written design. The gate works around it by
+   folding the second operand into the output buffer (2-in/1-out), which is a
+   WIRING fact, not a barrier to the fused arithmetic (that legalized).
+3. **The kernel symbol must be `extern "C"`** or the link fails
+   `undefined symbol: attn_fused_bf16` (C++ mangling) -- softmax.cc wraps its
+   export the same way.
+
+**The measurement, and what it does NOT say:** the gate processes ONE 8x8 tile
+(2 GEMMs = 1024 MAC). Measured with #156's discipline (60 interleaved samples, one
+session, conversions outside the timed region):
+
+```
+fused gate 8x8 tile   min 122  med 148  max 228 us   spread 1.86x   0.01 GOP/s
+```
+
+At 1024 MAC a per-call cost is DISPATCH-bound (Sec.7.6's ~98 us floor), not
+compute-bound -- the 1.86x spread sits inside Sec.7.1's 1.8-1.9x. So this
+**bounds expressibility and correctness, NOT the sustained 263 GOP/s** Sec.7.4's
+114 ms floor assumes. That number still requires the fused op tiled across MxN in
+ONE instruction stream (the `whole_array` tb/pingpong loop over the attention grid),
+which is NOT built. 114 ms therefore remains a cost-model floor; what changed is
+that it is now a floor for a kernel family that has been SHOWN to exist on this tile
+-- the recipe compiles, links, runs and is numerically right -- rather than a
+floor for arithmetic nobody had ever lowered.
