@@ -610,6 +610,17 @@ def test_the_harness_builds_the_two_new_constants():
 def _sec8():
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 8. #158:")
+    j = rec.index("## 9. #21:")
+    return rec[i:j]
+
+
+def _sec9():
+    # Sec.9 is #21's zero-hole M-stack measurement. The flat/rb_s equality and
+    # the 545 ms whole-batch price are MEASURED, so they live in the record; these
+    # tests PARSE them and RE-DERIVE the arithmetic so the prose cannot silently
+    # disagree with the shapes its own build script emits (one-home discipline).
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 9. #21:")
     return rec[i:]
 
 
@@ -972,3 +983,71 @@ def test_the_record_keeps_the_158_correction_visible():
     # NEGATIVE CONTROL: a test that only greps "158" passes on a section that
     # records the opposite verdict; pin the words that carry the decision.
     assert "Verdict: REJECTED" in new[new.index("## 8."):]
+
+
+# --------------------------------------------------------------------------- #
+# #21 Sec.9 -- the zero-hole M-stack, measured. What is pinned: the EQUALITY
+# (hole removal costs nothing), the whole-batch PRICE (M-stack loses), and that
+# the SHAPES behind both are actually BUILT by the harness, not asserted.
+# --------------------------------------------------------------------------- #
+def test_zero_hole_mstack_costs_the_same_as_the_holey_flatten():
+    """The #21 finding: `flat` (ZERO GQA holes, 1/8 the arithmetic) and `rb_s`
+    (8x holes) take the SAME wall time, so the flatten's hole waste never cost
+    device seconds. Parse both modal ms from the record and assert the equality
+    holds -- it is the fact that makes the whole on-device lever fusion-only."""
+    s9 = _sec9()
+    rb = _one(r"rb_s[^\n]*?modal +([\d.]+) ms", "rb_s modal ms", s9)
+    fl = _one(r"flat +[^\n]*?modal +([\d.]+) ms", "flat modal ms", s9)
+    # SAME cost within the sampling noise: flat must NOT be cheaper by any margin
+    # a reader would act on, and must not have drifted to a new, slower shape.
+    assert 0.90 < fl / rb < 1.30, ("flat vs rb_s no longer same-cost", fl, rb)
+    # NEGATIVE CONTROL: if the record's flat row changed to a cheaper number the
+    # equality claim would be false and this test red -- not the count of rows.
+
+
+def test_mstack_loses_at_the_honest_whole_batch_price():
+    """One `flat` call covers 16 batch heads, so B=64 needs 4 per (layer,kv).
+    The record's 545 ms/forward must equal that recomputation from its OWN
+    modal ms values -- the prose cannot quote a price its shapes do not support."""
+    s9 = _sec9()
+    rb = _one(r"rb_s[^\n]*?modal +([\d.]+) ms", "rb_s modal ms", s9)
+    fl = _one(r"flat +[^\n]*?modal +([\d.]+) ms", "flat modal ms", s9)
+    fv = _one(r"flat_v +[^\n]*?modal +([\d.]+) ms", "flat_v modal ms", s9)
+    L, NKV, B, S = 28, 8, 64, 64
+    row_calls = B // (1024 // S)              # 1024 rows cover 16 batch heads
+    price = L * NKV * row_calls * (fl + fv)
+    # the record prints the price as "= 545 ms/forward"; parse it, don't recall
+    # it -- a RECALL could not detect the record changing its own price.
+    cited = _one(r"\) ms = (\d+) ms/forward", "cited M-stack ms", s9)
+    assert abs(price - cited) < 6, ("recomputed vs cited price", price, cited)
+    # and it must LOSE to the host span the same section names (394-474 ms):
+    assert price > 474
+
+
+def test_the_harness_builds_the_zero_hole_shapes_the_record_prices():
+    """flat [1024,128]@[128,64] and flat_v [1024,64]@[64,128] must be real
+    build lines, not prose the record invented -- a harness that only MENTIONS
+    them in comments would let the 545 ms price rest on an unbuilt shape."""
+    h = HARNESS.read_text(encoding="utf-8")
+    # strip comments then fold backslash continuations to LOGICAL lines so a
+    # comment or a def cannot satisfy this (the vacuous-guard fix from #155).
+    body = [" ".join(part for part in line.replace(chr(92) + chr(10), " ").split())
+            for line in h.splitlines() if not line.lstrip().startswith("#")]
+    for tag, dims in [("flat", "1024 -K 128 -N 64"), ("flat_v", "1024 -K 64 -N 128")]:
+        hit = [ln for ln in body if re.search(rf"build +{tag}\b", ln)
+               and dims in ln.replace("  ", " ")]
+        assert hit, f"no `build {tag} ... {dims}` command line in the harness: {body}"
+
+
+def test_hole_removal_is_free_so_the_emitter_has_no_problem_to_solve():
+    """#21 item 2 (custom stride-0 GQA emitter) was motivated by the NKV=8 hole
+    WASTE. Sec.9 measures that removing the waste changes no wall time, so the
+    emitter optimises a quantity the device does not charge for. Pinned as the
+    CONTRADICTION the record must keep stating, not the MMUL identity (which
+    stays true) -- the test that would go red if a rewrite re-claimed hole
+    removal as the on-device win."""
+    s9 = _sec9()
+    assert "hole removal" in s9 and "NOT the lever" in s9
+    # the retraction names its target so a reader cannot miss which prior claim
+    # it retracts (Sec.7.5's "hole waste is real" framing):
+    assert "retract" in s9.lower() and "7.5" in s9

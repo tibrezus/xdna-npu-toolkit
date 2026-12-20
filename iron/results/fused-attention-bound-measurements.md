@@ -489,6 +489,7 @@ samples per shape in one session, conversions outside the timed region).
 ```
 rb_s   1024x128 @ 128x512  modal 0.272 ms  67.1 MMUL  247 GOP/s  (8x holes)
 flat   1024x128 @ 128x64   modal 0.303 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
+flat_v 1024x64  @ 64x128   modal 0.305 ms   8.4 MMUL   28 GOP/s  (ZERO holes)
 ```
 
 **The structural finding: 8x hole removal costs NOTHING.** `flat` carries 8x less
