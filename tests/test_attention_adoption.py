@@ -1010,7 +1010,10 @@ def test_mstack_loses_at_the_honest_whole_batch_price():
     The record's 545 ms/forward must equal that recomputation from its OWN
     modal ms values -- the prose cannot quote a price its shapes do not support."""
     s9 = _sec9()
-    rb = _one(r"rb_s[^\n]*?modal +([\d.]+) ms", "rb_s modal ms", s9)
+    # presence guard: the record must still carry the rb_s modal (the price
+    # itself uses flat + flat_v, but a record that dropped the rb_s row would
+    # desync the two tests reading the same table).
+    _one(r"rb_s[^\n]*?modal +([\d.]+) ms", "rb_s modal ms", s9)
     fl = _one(r"flat +[^\n]*?modal +([\d.]+) ms", "flat modal ms", s9)
     fv = _one(r"flat_v +[^\n]*?modal +([\d.]+) ms", "flat_v modal ms", s9)
     L, NKV, B, S = 28, 8, 64, 64
