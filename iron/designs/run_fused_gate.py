@@ -66,10 +66,10 @@ def main():
     got = c_arr.view(ml_dtypes.bfloat16).astype(np.float32).reshape(T,T).copy()
     print(f"ctx finite={np.isfinite(got).all()} nonzero={(got!=0).sum()}/{T*T}")
     print(f"ctx[0,:4]={got[0,:4]}  |max|={np.abs(got).max():.4f}")
-    # expected: scores=q@kt ; probs=softmax over the 64 strip ; ctx=probs@ct
+    # expected: scores=q@kt ; probs=softmax over the 64 strip ; ctx=probs@q
+    # (ct is the drain-only output buffer; it is NOT an operand -- phase 3 reads q)
     qf = q.view(ml_dtypes.bfloat16).astype(np.float32).reshape(T, T)
     ktf = kt.view(ml_dtypes.bfloat16).astype(np.float32).reshape(T, T)
-    ctf = ct.view(ml_dtypes.bfloat16).astype(np.float32).reshape(T, T)
     scores = (qf @ ktf)
     ex = np.exp(scores.ravel() - scores.max())       # max-shift = numerically safe
     probs = (ex / ex.sum()).reshape(T, T)

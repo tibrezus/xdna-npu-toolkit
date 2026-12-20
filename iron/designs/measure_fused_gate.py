@@ -83,7 +83,7 @@ def main():
     print(f"fused gate  {T}x{T} tile  2 GEMMs {mmul*1e6:.0f} MAC")
     print(f"  min {ts[0]*1e6:.0f}  med {med*1e6:.0f}  max {ts[-1]*1e6:.0f} us   "
           f"spread {ts[-1]/ts[0]:.2f}x  {gop:.2f} GOP/s  ({samples} samples)")
-    print(f"  samples us: " + " ".join(f"{k}x{n}" for k,n in sorted(hist.items())[:12]))
+    print("  samples us: " + " ".join(f"{k}x{n}" for k,n in sorted(hist.items())[:12]))
     # The sustained-rate question this CANNOT answer (dispatch dominates a 1024-MAC
     # tile); state it so the record does not overclaim.
     print(f"  (NOTE) 1024 MAC in ~{med*1e6:.0f}us = dispatch-bound, NOT a sustained "
