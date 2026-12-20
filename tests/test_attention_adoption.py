@@ -1107,16 +1107,30 @@ def test_sec10_does_not_claim_a_fused_artifact_exists():
 
 def test_sec11_names_the_three_gates_and_the_cos_they_passed_at():
     """Sec.11's whole claim is that the fused body passes COMPILE, LINK, RUN.
-    Pin all three names + the measured cos, and re-derive the cos from the
-    runner that produces it (the record cannot quote a figure its script
-    does not assert)."""
+    Pin all three as TABLE ROWS (line-anchored) -- a bare `"COMPILE" in s11`
+    passes on the section HEADING alone, which is the vacuous-guard class: a
+    rewrite that deleted the gate table would leave this green. Re-derive the
+    cos from the runner that produces it (the record cannot quote a figure its
+    script does not assert)."""
     s11 = _sec11()
-    assert "COMPILE" in s11 and "LINK" in s11 and "RUN" in s11
-    cos = _one(r"cos ([\d.]+) vs numpy", "sec11 run cos", s11)
+    assert re.search(r"^COMPILE\s+\S+.*->\s*attn_fused\.o\s+\d+ B\s+exit 0$", s11, re.M), \
+        "no COMPILE gate ROW (heading alone must not satisfy this)"
+    assert re.search(r"^LINK\s+.*->\s*fused\.xclbin\s+\d+ B", s11, re.M), \
+        "no LINK gate ROW naming the xclbin size"
+    assert re.search(r"^RUN\s+.*->\s*cos [\d.]+ vs numpy$", s11, re.M), \
+        "no RUN gate ROW with its cos"
+    # _one()'s findall has no re.M, so the RUN-row cos is pulled with an explicit
+    # MULTILINE search rather than a second, differently-anchored pattern.
+    m = re.search(r"^RUN\s+.*?cos ([\d.]+) vs numpy\s*$", s11, re.M)
+    assert m, "no RUN gate row carrying its cos"
+    cos = float(m.group(1))
     assert cos > 0.99, cos
-    # the runner asserts the SAME threshold, and is the one home of the figure:
+    # the runner asserts the SAME threshold, as a FULL expression (a substring
+    # pin on `probs @ qf` would stay green on `probs @ qf * 0`):
     r = (ROOT / "iron/designs/run_fused_gate.py").read_text(encoding="utf-8")
-    assert "cos > 0.99" in r and "probs @ qf" in r
+    assert "cos > 0.99" in r
+    assert re.search(r"^\s*ref = probs @ qf\s*(?:#.*)?$", r, re.M), \
+        "runner's reference expression is not the bare `probs @ qf`"
 
 
 def test_sec11_keeps_the_three_toolchain_constraints_measured():
