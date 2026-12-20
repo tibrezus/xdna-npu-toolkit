@@ -551,9 +551,14 @@ carried as assumptions -- because every prior "not available" in this record tha
 was asserted without compiling (#76's toolchain blocker, Sec.3's softmax
 "unavailability") later turned out to be the wrong reason.
 
-**(1) The softmax PRIMITIVES lower on this tile.** `aie_kernels/aie2/softmax.cc`
-compiles standalone for `--target=aie2-none-unknown-elf` (clang exit 0) with the
-same include set `build_attention_gemms.sh` uses for the GEMMs. So the fused
+**(1) The softmax PRIMITIVES lower on this tile.** Two DISTINCT facts, kept apart
+because merging them would manufacture a claim the probe does not support: Sec.0
+already showed softmax LOWERS and RUNS (a real `softmax.xclbin`, cos 0.999858),
+and the new probe here shows `aie_kernels/aie2/softmax.cc` additionally COMPILES
+standalone at `--target=aie2-none-unknown-elf` (clang exit 0, a `.o`, NOT an
+xclbin -- lowering also needs `aiecc`). Both are true; the compile probe adds
+nothing to the lowering fact and is recorded only to show the headers resolve
+at this target with the GEMMs' include set. So the fused
 body's hardest-looking ingredient -- LUT-based bf16 exp plus the `shift_bytes`
 row reduction -- is NOT the unknown; Sec.0's softmax xclbin already ran
 (the cos 0.999858 Sec.0 records for that xclbin), and this is the same op family. What has NEVER been shown is a
