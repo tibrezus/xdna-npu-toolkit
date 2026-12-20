@@ -109,9 +109,17 @@ def measure(xclbin: str, insts: str, M: int, K: int, N: int, out_bf16: bool,
         once()
         ts.append(time.perf_counter() - t0)
     ts.sort()
+    # A 3 ms max against a 0.27 ms median is NOT a spread, it is a SECOND
+    # MODE. Summarising with min/med/max hides whether the shape is one
+    # tight band with rare stalls or bimodal, and #156's discipline is that
+    # the distribution, not the median, is what gets quoted.
+    hist = {}
+    for t in ts:
+        hist[round(t * 1e3, 1)] = hist.get(round(t * 1e3, 1), 0) + 1
+    bands = sorted(hist.items())
     mmul = 2.0 * M * K * N / 512.0
     traffic = (M * K + K * N + M * N) * item
-    return dict(M=M, K=K, N=N, mmul=mmul, traffic_mb=traffic / 2**20,
+    return dict(M=M, K=K, N=N, hist=bands, mmul=mmul, traffic_mb=traffic / 2**20,
                 min_ms=ts[0] * 1e3, med_ms=ts[len(ts) // 2] * 1e3, max_ms=ts[-1] * 1e3,
                 spread=ts[-1] / ts[0], samples=len(ts), cos=cos, insts_bytes=instr_bytes)
 
@@ -137,6 +145,7 @@ def main() -> int:
               f"{r['max_ms']:.3f}  {r['spread']:.2f}x  {r['med_ms']*1e3/units:6.1f} "
               f"{r['cos']:.6f} {r['mmul']:.1f} {gbs:.2f} GB/s  {r['samples']} smples  "
               f"insts {r['insts_bytes']} B")
+        print("    samples ms: " + " ".join(f"{k}x{n}" for k, n in r["hist"]))
     return 0
 
 
