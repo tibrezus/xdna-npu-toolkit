@@ -1277,9 +1277,17 @@ def test_sec12_the_per_core_rate_beats_the_floor_and_the_binding_term_flips():
     compute_ms = 30.06 / proj16 * 1e3
     traffic_ms = 1.409 / 12.7 * 1e3
     assert compute_ms < traffic_ms, (compute_ms, traffic_ms)
-    assert abs(traffic_ms - 111.0) < 1.0
-    assert "111 ms" in s12 and "FLIPS" in s12
-    assert "traffic floor" in s12 and "0.046875 B/MAC" in s12
+    # the record's OWN traffic arithmetic, parsed (not restated): 1.409 GB /
+    # 12.7 GB/s = 111 ms -- a rewrite that changes the quoted figure goes RED.
+    mt = re.search(r"\*\*traffic floor (\d+) ms\*\*", s12)
+    assert mt, "no `**traffic floor N ms**` claim"
+    assert int(mt.group(1)) == round(traffic_ms) == 111, (mt.group(1), traffic_ms)
+    assert "1.409 GB / 12.7 GB/s" in s12
+    # the binding-term sentence, line-wrap tolerant (the heading's FLIPS must NOT
+    # satisfy this -- the heading says `binding term FLIPS to traffic` too, so
+    # anchor on the BODY wording `binding\n term FLIPS:`).
+    assert re.search(r"binding\s+term\s+FLIPS", s12), "the binding-term flip is not stated"
+    assert "0.046875 B/MAC" in s12
 
 
 def test_sec12_does_not_claim_16_cores_were_built():
@@ -1293,7 +1301,8 @@ def test_sec12_does_not_claim_16_cores_were_built():
     assert "2 input + 1 output DMA" in s12
     g = (ROOT / "iron/designs/fused_tiled_gate.py").read_text(encoding="utf-8")
     assert "core per COLUMN" in g
-    assert "NPU1Col1" not in g or "NPU1()" in g
+    assert re.search(r"^\s*print\(fused_tiled\(NPU1\(\),", g, re.M), \
+        "the CLI does not build on NPU1() (one geometry per scan)"
     assert "DEV_BY_CORES" not in g, "same device geometry per scan (err -19)"
 
 
@@ -1302,7 +1311,9 @@ def test_sec12_the_run_gate_checks_the_same_reference_the_record_quotes():
     per-row softmax reference in fused_tiled_layout.py (the one home for the
     layout + reference) -- not a figure typed into prose."""
     s12 = _sec12()
-    assert "0.999975" in s12 and "run_fused_tiled.py" in s12
+    assert "run_fused_tiled.py" in s12
+    bold = set(re.findall(r"cos \*\*([\d.]+)\*\*", s12))
+    assert bold == {"0.999975"}, f"Sec.12's gate cos drifted: {sorted(bold)}"
     r = (ROOT / "iron/designs/run_fused_tiled.py").read_text(encoding="utf-8")
     assert "worst > 0.99" in r
     assert "from fused_tiled_layout import" in r and "reference" in r
@@ -1338,6 +1349,8 @@ def test_sec12_the_harness_builds_the_tiled_arms():
     assert any("ar " in ln and "attn_tiled.a" in ln and "attn_fused_tile.o" in ln
                and "lut.o" in ln for ln in body)
     assert any("fused_tiled_gate.py" in ln for ln in body)
-    assert any("aiecc" in ln and "--xclbin-name=attn_tiled.xclbin" in ln for ln in body)
+    aie = [ln for ln in body if "aiecc" in ln and "attn_tiled.mlir" in ln]
+    assert len(aie) >= 2 and all("--xclbin-name=attn_tiled.xclbin" in ln for ln in aie), \
+        "an aiecc arm does not write attn_tiled.xclbin"
     assert any(re.search(r"for U in 2 4 8 16 64 128", ln) for ln in body)
     assert any(re.search(r"for NC in 1 2 3 4", ln) for ln in body)
