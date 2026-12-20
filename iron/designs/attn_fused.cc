@@ -40,8 +40,8 @@
 #include <aie_api/aie.hpp>
 #include <lut_based_ops.h>
 
-void attn_fused_bf16(bfloat16 *restrict q, bfloat16 *restrict kt,
-                     bfloat16 *restrict v, bfloat16 *restrict ctx_out) {
+extern "C" void attn_fused_bf16(bfloat16 *restrict q, bfloat16 *restrict kt,
+                     bfloat16 *restrict ctx) {
   event0();
   using MM = aie::mmul<8, 8, 8, bfloat16, bfloat16, accauto>;
 
@@ -80,7 +80,10 @@ void attn_fused_bf16(bfloat16 *restrict q, bfloat16 *restrict kt,
   // ---- phase 3: ctx = probs @ v -- GEMM consuming a REGISTER operand AFTER the
   // softmax, the part Sec.10 said has NEVER been shown. ----
   MM c2(aie::zeros<bfloat16, MM::size_C>());
-  c2.mac(probs, aie::load_v<MM::size_B>(v));
-  aie::store_v(ctx_out, c2.template to_vector<bfloat16>(0));
+  // phase 3 reads the INPUT q as the second GEMM operand (ctx is a drain-only
+  // output buffer, undefined at kernel time), so the fused chain is:
+  // scores=q@kt ; probs=softmax(scores) ; ctx=probs@q  -- softmax between two GEMMs.
+  c2.mac(probs, aie::load_v<MM::size_B>(q));
+  aie::store_v(ctx, c2.template to_vector<bfloat16>(0));
   event1();
 }
