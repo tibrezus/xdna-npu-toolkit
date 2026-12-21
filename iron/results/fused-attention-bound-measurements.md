@@ -649,3 +649,123 @@ which is NOT built. 114 ms therefore remains a cost-model floor; what changed is
 that it is now a floor for a kernel family that has been SHOWN to exist on this tile
 -- the recipe compiles, links, runs and is numerically right -- rather than a
 floor for arithmetic nobody had ever lowered.
+
+## 12. #21: the TILED fused body -- sustained rate MEASURED; the floor holds, its binding term FLIPS to traffic
+
+Sec.11 ended: "114 ms remains a cost-model floor; it is now a floor for a kernel
+family SHOWN to exist on this tile". The step left open was tiling the body across
+M x N and driving it from ONE instruction stream so the SUSTAINED rate could be
+measured instead of modelled. That is done here. `iron/designs/attn_fused_tile.cc`
+is the tiled body, `fused_tiled_gate.py` the Iron design, `fused_tiled_layout.py`
+the blocked layout + numpy reference (one home), `run_fused_tiled.py` the
+correctness gate and `measure_fused_tiled.py` the two scans. All artifacts
+reproduce from `build_attention_gemms.sh`'s `build_fused_tiled` step (harness
+exit 0): attn_fused_tile.o 4672 B, attn_tiled.a 11452 B, and one xclbin per arm:
+u2 17145 B / u4 18985 B / u8..u128 16297 B, all 420 B of instructions; c1..c4
+16297 / 25881 / 35609 / 45465 B with 420 / 824 / 1228 / 1632 B of instructions
+(~404 B per core). The instruction stream does NOT grow with the tile count --
+the loops are real loops, not unrolled tiles, so whole_array's program-memory
+failure mode does not apply.
+
+**The tiled body, in one instruction stream.** One tile is 8 query rows x S=64
+keys x HD=128 in blocked 8x8 layout:
+
+```
+phase 1  scores = q @ kt     8 key-blocks x 16 k-steps = 128 mmul.mac
+phase 2  softmax PER ROW     64 exps per row over the 8 key-blocks; the ROW SUM
+                             is one extra <8,8,8> mmul against an all-ones B
+                             (element (r,c) = row r's sum) -> inv -> scale IN PLACE
+phase 3  ctx = probs @ v     16 hd-blocks x 8 k-steps   = 128 mmul.mac
+= 256 mmul.mac = 131072 MAC per m-tile, + 1 row-sum mmul (+0.39% of MACs).
+unit = 16 m-tiles = 2.097152 MMUL (Sec.7.4's unit), DMA = 96 KB/unit
+(Q 32 KB, KV 32 KB, C 32 KB) = 0.046875 B/MAC = 1.409 GB/forward.
+```
+
+The tiling is what keeps the arithmetic intensity right: the unit's KV stays
+RESIDENT in L1 (32 KB, depth-1 ObjectFifo) across its 16 m-tiles, while q and ctx
+stream per m-tile (2 KB, depth-2 ping-pong). Re-DMA'ing KV per m-tile would pay
+0.275 B/MAC and be DMA-bound; resident it pays 0.046875 B/MAC -- exactly the
+record's traffic model. The runtime sequence is 3 DMA tasks per core whose taps
+carry the repeat counts in the dims (whole_array's compact-sequence shape), so
+the whole design is 420 B of instructions at 1 core for ANY unit count.
+
+**The RUN gate** (`run_fused_tiled.py`): cos **0.999975** against the numpy
+reference of the same three steps (per-RUN softmax, no row max -- softmax.cc does
+none either), units 2..256 across every arm (worst 0.999969). Two measurements
+fell out of getting it right: (1) a first run produced NaN because the default
+worker stack (3328 B) is smaller than the 8 live 64-vector blocks + spills; with
+`stack_size=0x4000` (16 KB) and the exp blocks scaled IN PLACE (no second 8-block
+live set) the output is finite and cos 0.999975. L1 budget then 32 + 4 + 4 KB +
+16 KB stack = 56 KB (measured separately: 30 KB x 2 buffers allocates, 32 KB x 2
+does not -> ~60 KB usable per core). (2) The shim tile has 2 input + 1 output DMA
+channels and this design uses all three (KV in, Q in, C out), so a second core in
+the SAME column is rejected (`no ShimNOCTile has sufficient DMA capacity for 0
+input/1 output channels`); the multi-core arm therefore places one core per
+COLUMN (4 columns = NPU1's 4).
+
+**Session A -- units scan on 1 core** (60 samples/arm, interleaved, one session,
+inputs packed + synced outside the timed region):
+
+```
+units  min_us  med_us  max_us  spread  med_GOP/s
+    2     504     832    3531   7.01x     5.04
+    4     678     892    3708   5.47x     9.41
+    8     895    1046    3969   4.44x    16.03
+   16    1610    1807    4562   2.83x    18.57
+   64    6081    6383    9057   1.49x    21.03
+  128   11888   12392   13888   1.17x    21.66
+FIT  t(ms) = 448.6 us + 93.07 us/unit   (R^2 0.9992 over 6 arms)
+sustained (slope) rate = 22.5 GOP/s on ONE core
+dispatch intercept      = 448.6 us/launch
+```
+
+The fit is the point: a single-size measurement folds the launch intercept into
+the rate (the Sec.7.6 trap). The slope -- 93.07 us/unit = 22.5 GOP/s -- is the
+sustained cost; the raw median rate at units=128 is 21.66 GOP/s. The 448.6 us
+intercept is the single-shot launch cost (Sec.2 measured 0.38 ms/call
+single-shot against 0.0984 ms amortized run_many), not the amortized floor. An
+earlier 40-sample session of the same scan gave 22.9 GOP/s (slope) and 433.8 us
+intercept -- 2 % apart on the RATE (this is a stability check on a rate, not an
+ms comparison across sessions).
+
+**Session B -- core-count scan** (64 units per core, 60 samples/arm, interleaved):
+
+```
+cores  units   MMUL   med_us  spread  agg_GOP/s  per_core  efficiency
+    1     64  134.22     6521   1.38x      20.58     20.58      1.00
+    2    128  268.44     6612   1.38x      40.60     20.30      0.99
+    3    192  402.65     6772   1.36x      59.46     19.82      0.96
+    4    256  536.87     6921   1.41x      77.57     19.39      0.94
+```
+
+Per-core rates here are RAW (they carry the ~0.45 ms launch intercept), so the
+efficiency column -- 0.99 / 0.96 / 0.94 -- is the linear-scaling evidence across
+columns, not the rate to quote.
+
+### What the numbers say
+
+1. **The fused body sustains 22.5 GOP/s per core.** The 263 GOP/s the 114 ms
+   floor rests on is a 16-CORE aggregate: rb_s was built `--n-aie-cols 4` and
+   rb_s.mlir has 16 `aie.core` (a fact Sec.7.4 never stated -- recorded here
+   because the per-core comparison is undefined without it) = **16.44 GOP/s per
+   core**. The fused body's per-core rate is therefore **1.37x the floor's
+   per-core rate**.
+2. **At 4 cores (measured):** 77.6 GOP/s -> **388 ms/forward** against the
+   394-474 ms host span = 1.02-1.22x faster, and 3.4x above the 114 ms floor.
+3. **At 16 cores (projected):** 16 x 22.5 = 361 GOP/s -> compute **83 ms/forward**
+   (97 ms if the 4-core arm's 0.94 efficiency is applied, 310 GOP/s). Either way
+   the compute term is BELOW the **traffic floor 111 ms** (1.409 GB / 12.7 GB/s,
+   and this design's traffic IS 1.409 GB/forward by construction). The binding
+   term FLIPS: at 361 GOP/s the design would need 16.9 GB/s against the measured
+   12.7 GB/s asymptote, so a fused kernel cannot go below ~111 ms without moving
+   fewer bytes. Forward price of the fused route ~111 ms = 3.5-4.3x faster than
+   the host span, and the 114 ms floor STANDS with its compute term now the
+   smaller of the two.
+
+**What is NOT built: 16 cores.** Four cores is the whole measured design; the
+other three core rows per column need the mem-tile (L2) funnel whole_array uses
+(ObjectFifo split/forward/join) to get around the shim's 2-in/1-out DMA channel
+limit. So per-core linear scaling across COLUMNS is measured (0.94-0.99 to 4
+columns), across ROWS within a column it is not, and the 16-core 111 ms price is
+a projection -- the measured facts stop at 4 cores / 388 ms. Closing the gap is
+one more build (the mem-tile funnel), not another measurement of this one.

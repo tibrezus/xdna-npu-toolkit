@@ -651,6 +651,18 @@ def _sec11():
     # bound), so 114 ms stays a cost-model floor.
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 11. #21:")
+    # bounded at Sec.12: Sec.11's anti-overclaim tests must not be satisfied by
+    # Sec.12's prose about the sustained rate it DID measure.
+    j = rec.index("## 12. #21:")
+    return rec[i:j]
+
+
+def _sec12():
+    # Sec.12 is the TILED fused body: the sustained rate IS measured now, and the
+    # floor's binding term flips from compute to traffic. Bounded to EOF (Sec.12
+    # is the last section); its numbers are RE-DERIVED from its own tables.
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 12. #21:")
     return rec[i:]
 
 
@@ -1204,3 +1216,141 @@ def test_the_mmul_tile_set_names_the_max_the_recipe_relies_on():
                                             r, s, t)
     # and the record must explicitly say the naive 16x16x16 is UNDEFINED:
     assert "NO `<16,16,16>`" in s10 or "undefined" in s10
+
+
+# --------------------------------------------------------------------------- #
+# Sec.12: the TILED fused attention body -- sustained rate measured, and the
+# floor's binding term flips from compute to traffic. Every number below is
+# RE-DERIVED from Sec.12's own tables (never restated): rewrite a table row and
+# the pin moves with it; break the arithmetic and the test goes RED.
+# --------------------------------------------------------------------------- #
+
+def _sec12_units_rows():
+    rows = re.findall(
+        r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)x\s+([\d.]+)$", _sec12(), re.M)
+    assert len(rows) == 6, f"expected the 6 units-scan arms, found {len(rows)}"
+    return [(int(u), int(med), float(sp), float(gop))
+            for u, _mn, med, _mx, sp, gop in rows]
+
+
+def test_sec12_re_derives_the_sustained_rate_from_its_own_units_table():
+    """The slope of t(U) is the sustained rate -- a single-size measurement folds
+    the 448 us launch intercept into it (Sec.7.6's trap). Re-fit the table and
+    require the record's quoted a, b, R^2 and rate to be that fit, not a number
+    from anywhere else."""
+    rows = _sec12_units_rows()
+    us = np.array([r[0] for r in rows], float)
+    med = np.array([r[1] for r in rows], float)           # us
+    for u, m, _sp, gop in rows:                           # each row's own rate
+        assert abs(gop - u * 2.097152 / (m / 1e3)) < 0.02, (u, m, gop)
+    a, b = np.linalg.lstsq(np.vstack([np.ones_like(us), us]).T, med, rcond=None)[0]
+    r2 = 1.0 - float(((med - (a + b * us)) ** 2).sum()) / float(((med - med.mean()) ** 2).sum())
+    s12 = _sec12()
+    m = re.search(r"FIT\s+t\(ms\) = ([\d.]+) us \+ ([\d.]+) us/unit\s+\(R\^2 ([\d.]+)", s12)
+    assert m, "no FIT line in Sec.12"
+    qa, qb, qr2 = (float(x) for x in m.groups())
+    assert abs(qa - a) < 1.0, (qa, a)
+    assert abs(qb - b) < 0.1, (qb, b)
+    assert abs(qr2 - r2) < 5e-4, (qr2, r2)
+    rate = 2.097152 / (qb / 1e3)                          # MMUL / ms = GOP/s
+    m2 = re.search(r"sustained \(slope\) rate = ([\d.]+) GOP/s", s12)
+    assert m2, "no sustained-rate line"
+    assert abs(float(m2.group(1)) - rate) < 0.1, (m2.group(1), rate)
+
+
+def test_sec12_the_per_core_rate_beats_the_floor_and_the_binding_term_flips():
+    """Sec.7.4's 263 GOP/s is a 16-CORE aggregate (rb_s --n-aie-cols 4, 16
+    aie.core) -- never stated before Sec.12. Re-derive: per-core floor 263/16,
+    measured slope 22.5 -> 1.37x; 16-core projection 361 GOP/s -> compute 83 ms,
+    BELOW the 111 ms traffic floor, so traffic binds."""
+    s12 = _sec12()
+    assert "16-CORE aggregate" in s12 and "aie.core" in s12 and "16" in s12
+    floor_per_core = 263.0 / 16.0
+    rows = _sec12_units_rows()
+    us = np.array([r[0] for r in rows], float)
+    med = np.array([r[1] for r in rows], float)
+    _a, b = np.linalg.lstsq(np.vstack([np.ones_like(us), us]).T, med, rcond=None)[0]
+    rate = 2.097152 / (b / 1e3)
+    assert rate > floor_per_core, (rate, floor_per_core)
+    assert abs(rate / floor_per_core - 1.37) < 0.05, rate / floor_per_core
+    proj16 = 16.0 * rate
+    compute_ms = 30.06 / proj16 * 1e3
+    traffic_ms = 1.409 / 12.7 * 1e3
+    assert compute_ms < traffic_ms, (compute_ms, traffic_ms)
+    # the record's OWN traffic arithmetic, parsed (not restated): 1.409 GB /
+    # 12.7 GB/s = 111 ms -- a rewrite that changes the quoted figure goes RED.
+    mt = re.search(r"\*\*traffic floor (\d+) ms\*\*", s12)
+    assert mt, "no `**traffic floor N ms**` claim"
+    assert int(mt.group(1)) == round(traffic_ms) == 111, (mt.group(1), traffic_ms)
+    assert "1.409 GB / 12.7 GB/s" in s12
+    # the binding-term sentence, line-wrap tolerant (the heading's FLIPS must NOT
+    # satisfy this -- the heading says `binding term FLIPS to traffic` too, so
+    # anchor on the BODY wording `binding\n term FLIPS:`).
+    assert re.search(r"binding\s+term\s+FLIPS:", s12), "the binding-term flip is not stated"
+    assert "0.046875 B/MAC" in s12
+
+
+def test_sec12_does_not_claim_16_cores_were_built():
+    """What was MEASURED is 1 core (slope) and 4 cores (one per column); the
+    16-core 111 ms price is a PROJECTION. The record must keep saying so, name
+    the shim DMA limit that stopped a 2nd core per column, and the design must
+    actually be one-worker-per-column on NPU1."""
+    s12 = _sec12()
+    assert "NOT built: 16 cores" in s12
+    assert "projection" in s12
+    assert "2 input + 1 output DMA" in s12
+    g = (ROOT / "iron/designs/fused_tiled_gate.py").read_text(encoding="utf-8")
+    assert "core per COLUMN" in g
+    assert re.search(r"^\s*print\(fused_tiled\(NPU1\(\),", g, re.M), \
+        "the CLI does not build on NPU1() (one geometry per scan)"
+    assert "DEV_BY_CORES" not in g, "same device geometry per scan (err -19)"
+
+
+def test_sec12_the_run_gate_checks_the_same_reference_the_record_quotes():
+    """The record's cos 0.999975 must be the gate's OWN assertion, against the
+    per-row softmax reference in fused_tiled_layout.py (the one home for the
+    layout + reference) -- not a figure typed into prose."""
+    s12 = _sec12()
+    assert "run_fused_tiled.py" in s12
+    bold = set(re.findall(r"cos \*\*([\d.]+)\*\*", s12))
+    assert bold == {"0.999975"}, f"Sec.12's gate cos drifted: {sorted(bold)}"
+    r = (ROOT / "iron/designs/run_fused_tiled.py").read_text(encoding="utf-8")
+    assert "worst > 0.99" in r
+    assert "from fused_tiled_layout import" in r and "reference" in r
+    lay = (ROOT / "iron/designs/fused_tiled_layout.py").read_text(encoding="utf-8")
+    assert "ex / ex.sum(axis=1, keepdims=True)" in lay, "row-softmax reference drifted"
+    assert "def pack_kv" in lay and "def unpack_ctx" in lay
+
+
+def test_sec12_the_design_keeps_kv_resident_and_the_stack_big_enough():
+    """Two facts the tiled design would silently lose: KV resident in L1 across
+    the unit's 16 m-tiles (what keeps traffic at 0.046875 B/MAC), and the 16 KB
+    worker stack (the default 3328 B produced NaN -- 8 live 64-vector blocks)."""
+    s12 = _sec12()
+    assert "3328" in s12 and "0x4000" in s12 and "NaN" in s12
+    g = (ROOT / "iron/designs/fused_tiled_gate.py").read_text(encoding="utf-8")
+    assert "stack_size=0x4000" in g
+    assert "depth=1" in g and "KV_TILE = 16384" in g
+    k = (ROOT / "iron/designs/attn_fused_tile.cc").read_text(encoding="utf-8")
+    assert "aie::broadcast<bfloat16, 64>" in k, "the row-sum ones-mmul is gone"
+
+
+def test_sec12_the_harness_builds_the_tiled_arms():
+    """Sec.12's artifact sizes must come from the committed harness, not a
+    one-off: build_fused_tiled must compile attn_fused_tile.cc, archive it with
+    lut.o into attn_tiled.a, emit fused_tiled_gate.py and aiecc each arm. The
+    assertions are on COMMAND lines (a `^build_fused_tiled` match would be
+    satisfied by the DEFINITION line -- the vacuous-guard class from Sec.11)."""
+    raw = HARNESS.read_text(encoding="utf-8").replace("\\\n", " ")
+    body = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
+    assert any(re.search(r"^\s*build_fused_tiled\s*\|\|", ln) for ln in body), \
+        "harness does not CALL build_fused_tiled"
+    assert any("-c " in ln and "attn_fused_tile.cc" in ln and "-o " in ln for ln in body)
+    assert any("ar " in ln and "attn_tiled.a" in ln and "attn_fused_tile.o" in ln
+               and "lut.o" in ln for ln in body)
+    assert any("fused_tiled_gate.py" in ln for ln in body)
+    aie = [ln for ln in body if "aiecc" in ln and "attn_tiled.mlir" in ln]
+    assert len(aie) >= 2 and all("--xclbin-name=attn_tiled.xclbin" in ln for ln in aie), \
+        "an aiecc arm does not write attn_tiled.xclbin"
+    assert any(re.search(r"for U in 2 4 8 16 64 128", ln) for ln in body)
+    assert any(re.search(r"for NC in 1 2 3 4", ln) for ln in body)

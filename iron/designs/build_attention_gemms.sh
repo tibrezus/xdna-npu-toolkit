@@ -187,6 +187,56 @@ build_fused() {
   echo "  built: $d/fused.xclbin ($(wc -c <"$d/fused.xclbin") B) $d/fused.insts.bin ($(wc -c <"$d/fused.insts.bin") B) attn_fused.o ($(wc -c <"$d/attn_fused.o") B)"
 }
 
+build_fused_tiled() {
+  # Sec.12: the TILED fused attention body. One design per `units` value (the
+  # worker loop count and the DMA taps' repeat dims are compile-time), all from
+  # the SAME kernel object: attn_fused_tile.o + lut.o -> attn_tiled.a, then
+  # fused_tiled_gate.py <units> -> aiecc. The U scan is what measure_fused_tiled.py
+  # fits (t = a + b*U) to separate dispatch from the sustained rate.
+  local d="$OUT/fused-tiled"; mkdir -p "$d"
+  echo "=== fused-tiled (Sec.12: tiled fused attention, units scan) ==="
+  local cc="$PEANO_INSTALL_DIR/bin/clang++"
+  local inc="-I$MLIR_AIE_DIR/include -I$MLIR_AIE/include -I$MLIR_AIE_DIR/aie_runtime_lib/AIE2"
+  if ! "$cc" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
+        -c "$(dirname "${BASH_SOURCE[0]}")/attn_fused_tile.cc" -o "$d/attn_fused_tile.o" 2>"$d/cc.err"; then
+    echo "  attn_fused_tile.cc does NOT COMPILE for AIE2:"; grep -m2 'error:' "$d/cc.err"; return 1
+  fi
+  if ! "$cc" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
+        -c "$MLIR_AIE_DIR/aie_runtime_lib/AIE2/lut_based_ops.cpp" -o "$d/lut.o" 2>"$d/lut.err"; then
+    echo "  lut_based_ops.cpp does NOT COMPILE:"; grep -m2 'error:' "$d/lut.err"; return 1
+  fi
+  ( cd "$d" && ar rcs attn_tiled.a attn_fused_tile.o lut.o ) || { echo "  ar failed"; return 1; }
+  local U
+  for U in 2 4 8 16 64 128; do
+    mkdir -p "$d/u$U"
+    cp "$d/attn_tiled.a" "$d/u$U/"
+    if ! ( cd "$(dirname "${BASH_SOURCE[0]}")" && python3 fused_tiled_gate.py "$U" ) > "$d/u$U/attn_tiled.mlir" 2>"$d/u$U/emit.err"; then
+      echo "  u$U: emitter failed:"; sed -n '1,3p' "$d/u$U/emit.err"; return 1
+    fi
+    if ! ( cd "$d/u$U" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+          --no-xchesscc --no-xbridge --xclbin-name=attn_tiled.xclbin \
+          --npu-insts-name=attn_tiled.insts.bin attn_tiled.mlir ) >"$d/u$U/aiecc.log" 2>&1; then
+      echo "  u$U: LINK/LOWER fails:"; grep -m2 -iE 'error|Failed' "$d/u$U/aiecc.log"; return 1
+    fi
+    echo "  u$U: $(wc -c <"$d/u$U/attn_tiled.xclbin") B xclbin, $(wc -c <"$d/u$U/attn_tiled.insts.bin") B insts"
+  done
+  # core-count scan: one core per column (4 columns = NPU1), 64 units per core.
+  local NC UPC=${FUSED_TILED_UPC:-64}
+  for NC in 1 2 3 4; do
+    mkdir -p "$d/c$NC"; cp "$d/attn_tiled.a" "$d/c$NC/"
+    echo $((UPC * NC)) > "$d/c$NC/units"
+    if ! ( cd "$(dirname "${BASH_SOURCE[0]}")" && python3 fused_tiled_gate.py $((UPC * NC)) --cores "$NC" ) > "$d/c$NC/attn_tiled.mlir" 2>"$d/c$NC/emit.err"; then
+      echo "  c$NC: emitter failed:"; sed -n '1,3p' "$d/c$NC/emit.err"; return 1
+    fi
+    if ! ( cd "$d/c$NC" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+          --no-xchesscc --no-xbridge --xclbin-name=attn_tiled.xclbin \
+          --npu-insts-name=attn_tiled.insts.bin attn_tiled.mlir ) >"$d/c$NC/aiecc.log" 2>&1; then
+      echo "  c$NC: LINK/LOWER fails:"; grep -m2 -iE 'error|Failed' "$d/c$NC/aiecc.log"; return 1
+    fi
+    echo "  c$NC: $(wc -c <"$d/c$NC/attn_tiled.xclbin") B xclbin, $(wc -c <"$d/c$NC/attn_tiled.insts.bin") B insts, $((UPC * NC)) units"
+  done
+}
+
 rc=0
 # availability, MEASURED not inferred: the ml/softmax example selects aie_kernels/aie2
 # for devicename=npu (its Makefile), and aie2/softmax.cc exports softmax_bf16. If this
@@ -213,4 +263,6 @@ build flat_v  -M 1024 -K 64   -N 128  -m 64 -k 64 -n 32 --n-aie-cols 1 || rc=1
 build_fused || rc=1
 build rb_s   -M 1024 -K 128  -N 512  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 build rb_v   -M 1024 -K 512  -N 128  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
+# Sec.12: the tiled fused attention body -- the units scan the sustained-rate fit uses.
+build_fused_tiled || rc=1
 exit $rc
