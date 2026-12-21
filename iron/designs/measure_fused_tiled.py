@@ -232,7 +232,7 @@ def mode_cores(d, samples):
             base = agg
         print(f"{nc:>5} {units:>6} {units*UNITS_MMUL:>8.2f} {med*1e6:>9.0f} "
               f"{ts[-1]/ts[0]:>7.2f} {agg:>10.2f} {agg/nc:>9.2f}  {_hist(ts)}")
-    print(f"\nSCALING  (per-core rate vs the 1-core arm, and the forward price)")
+    print("\nSCALING  (per-core rate vs the 1-core arm, and the forward price)")
     for nc in arms:
         units, ts0, _, _ = data[nc]
         ts = sorted(ts0)
@@ -254,14 +254,14 @@ def mode_cores(d, samples):
     print(f"  16-core projection from the {best}-core arm: {proj16:.0f} GOP/s -> "
           f"compute {FORWARD_MMUL / proj16 * 1e3:.0f} ms, traffic {TRAFFIC_MS:.0f} ms "
           f"-> {fwd16:.0f} ms/forward")
-    print(f"  (16 cores need the mem-tile funnel: this build is 1 core/column,")
+    print("  (16 cores need the mem-tile funnel: this build is 1 core/column,")
     print(f"   {best} columns = {best} cores; a 2nd core in a column needs the shim's")
-    print(f"   DMA channels the whole_array mem-tile path provides -- NOT built.)")
+    print("   DMA channels the whole_array mem-tile path provides -- NOT built.)")
     print(f"  floor per-core rate: {FLOOR_PER_CORE_GOP:.1f} GOP/s "
           f"({FLOOR_GOP:.0f} over {FLOOR_CORES} cores)")
-    print(f"  NOTE the per-core column is RAW (it includes the fixed launch")
-    print(f"  intercept the units-scan fit separates out as `a`); the multi-core")
-    print(f"  EFFICIENCY it shows is what the projection above uses.")
+    print("  NOTE the per-core column is RAW (it includes the fixed launch")
+    print("  intercept the units-scan fit separates out as `a`); the multi-core")
+    print("  EFFICIENCY it shows is what the projection above uses.")
     return 0
 
 
