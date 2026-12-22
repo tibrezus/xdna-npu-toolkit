@@ -27,7 +27,7 @@ import subprocess
 
 import pytest
 
-from engine import bench, cli as engine_cli
+from engine import bench
 from xdna_npu import cli as npu_cli, embed, enable, validate, verdict
 from xdna_npu.detect import NpuDevice
 from xdna_npu.timeouts import MODEL_RUN_TIMEOUT, PROBE_TIMEOUT
