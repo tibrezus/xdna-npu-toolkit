@@ -153,7 +153,7 @@ fact here and forbids it inside the block.
 - **Test** `python -m pytest -q tests` — CI's pass step, verbatim, so the
   local mirror cannot disagree with CI about what running the suite means.
   CI-side checks are pinned, not silently dropped: the coverage ratchet
-  `--cov-fail-under=91.78` (#104; #119, #124, #134 and #146 raised it to the
+  `--cov-fail-under=92.83` (#104; #119, #124, #134 and #146 raised it to the
   measurement on their trees; #127's tree move is why #124 re-measured; #134
   ends that same step with `scripts/check_coverage_slack.py`, which fails when
   the floor sits more than one statement under the measurement, and #141

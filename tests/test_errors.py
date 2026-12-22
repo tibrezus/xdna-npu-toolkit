@@ -563,11 +563,11 @@ def test_the_blind_catch_inventory_is_exactly_the_eight_documented_sites():
     health/pool/submit). A NEW documented blind catch must amend this list
     and ADR-0005; an undocumented one fails the test above."""
     assert documented_blind_sites() == sorted([
-        ("engine/backends.py",
+        ("engine/auto.py",
          "# blind: third-party backend init fails in ANY way (torch"),
-        ("engine/backends.py",
+        ("engine/auto.py",
          "# blind: measuring a candidate runs arbitrary model code; any"),
-        ("engine/backends.py",
+        ("engine/auto.py",
          "# blind: degrade-don't-raise contract -- a device/adapter"),
         ("engine/cli.py",
          "# blind: benching a backend runs arbitrary model/init code; \"unavailable\""),

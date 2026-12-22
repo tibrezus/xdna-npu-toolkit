@@ -76,8 +76,9 @@ distinct xclbins and 96 `hw_context` objects at once (measured, see
 `iron/results/npu-capability-coverage.md`); what amdxdna *does* do is serialise
 kernel execution, so extra contexts buy no overlap.
 `minilm` and `qwen3-0.6b` are compiled and ready. Adding a model = compile its
-GEMM shapes with IRON + write an adapter in `engine/backends.py` (see the
-`_MinilmAdapter` / `_QwenAdapter` patterns).
+GEMM shapes with IRON + add a family factory in `engine/backends.py` that returns
+`(tokenizer, forward)` and register it in `_NPU_FAMILIES` (see `_bert384_family`
+/ `_qwen_family`), plus a `ModelSpec` in `engine/models.py`.
 
 ## The honest performance picture (this machine)
 
@@ -198,7 +199,9 @@ Qwen3-0.6B at `$QWEN_WEIGHTS` or the HF cache. Compiled GEMM xclbins at
 ```
 engine/
   cli.py        argparse subcommands + llama.cpp-style banner/timings
-  backends.py   CpuBackend (any HF), NpuBackend (adapter dispatch), AutoBackend (calibrate)
+  backends.py   the data plane: Cpu/Gpu/NpuBackend, NpuModelAdapter + _NPU_FAMILIES, batching
+  auto.py       AutoBackend (calibrate + keep/drop pool + fallback)
+  npu_geometry.py  the published bf16 xclbin geometry (NPU_COMPILED_M / BATCH)
   server.py     stdlib OpenAI-compatible /v1/embeddings
   models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter)
 ```

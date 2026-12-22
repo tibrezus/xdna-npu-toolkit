@@ -22,7 +22,8 @@ import numpy as np
 import pytest
 import torch
 
-from engine import backends, cli, models, server
+from engine import backends, cli, models, npu_geometry, server
+from engine.auto import AutoBackend
 from engine.models import ModelSpec
 from xdna_npu.errors import StackNotReadyError
 
@@ -77,7 +78,7 @@ def test_registry_invariants():
         assert s.normalize is True, s.alias
         assert s.dim > 0 and s.max_seq > 0, s.alias
         if s.npu:
-            assert s.npu in backends._NPU_ADAPTERS, (s.alias, s.npu)
+            assert s.npu in backends._NPU_FAMILIES, (s.alias, s.npu)
 
 
 def test_bert384_family_declares_shared_kernels():
@@ -89,10 +90,12 @@ def test_bert384_family_declares_shared_kernels():
 
 
 def test_resolve_registered_vs_arbitrary():
-    spec, arbitrary = models.resolve("minilm")
-    assert not arbitrary and spec.npu == "bert384"
-    spec, arbitrary = models.resolve("intfloat/multilingual-e5-small")
-    assert arbitrary and spec.npu is None and spec.hf_id == spec.alias
+    """#166: resolve() returns the ModelSpec alone -- `npu is None` is what
+    marks an arbitrary HF id (the dropped bool had no production reader)."""
+    spec = models.resolve("minilm")
+    assert spec.npu == "bert384" and spec.alias == "minilm"
+    spec = models.resolve("intfloat/multilingual-e5-small")
+    assert spec.npu is None and spec.hf_id == spec.alias
 
 
 def test_xdna_home_drives_weight_paths(monkeypatch, tmp_path):
@@ -134,14 +137,15 @@ def test_xdna_home_stays_the_literal_default_when_home_is_undeterminable(monkeyp
 
 
 def test_weights_resolution_precedence(monkeypatch, tmp_path):
-    adapter = backends._Bert384Adapter(ModelSpec(
-        alias="minilm", hf_id="x", dim=384, max_seq=64,
-        pooling="mean", normalize=True, npu="bert384"))
+    # #166: the bert384 resolver is a module-level helper (the adapters are one
+    # NpuModelAdapter over per-family factories now); name stays `_resolve_weights`
+    # so CONTEXT.md# and ADR-0002# keep citing one token.
+    resolve_weights = backends._resolve_weights
     # 1. spec.weights_dir wins when the safetensors file is really there
     local = tmp_path / "local"
     (local).mkdir()
     (local / "model.safetensors").write_text("x")
-    assert adapter._resolve_weights(ModelSpec(
+    assert resolve_weights(ModelSpec(
         alias="minilm", hf_id="x", dim=384, max_seq=64, pooling="mean",
         normalize=True, npu="bert384", weights_dir=str(local))) == str(local)
     # 2. no local dir -> XDNA_WEIGHTS_<ALIAS>
@@ -149,13 +153,13 @@ def test_weights_resolution_precedence(monkeypatch, tmp_path):
     envdir.mkdir()
     (envdir / "model.safetensors").write_text("x")
     monkeypatch.setenv("XDNA_WEIGHTS_MINILM", str(envdir))
-    assert adapter._resolve_weights(_spec_without_weights("minilm")) == str(envdir)
+    assert resolve_weights(_spec_without_weights("minilm")) == str(envdir)
     # 3. no local dir, no env -> HF cache (no network in tests)
     monkeypatch.delenv("XDNA_WEIGHTS_MINILM", raising=False)
     import huggingface_hub
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         lambda **kw: "HF-CACHE", raising=False)
-    assert adapter._resolve_weights(_spec_without_weights("minilm")) == "HF-CACHE"
+    assert resolve_weights(_spec_without_weights("minilm")) == "HF-CACHE"
 
 
 # ─── pooling ──────────────────────────────────────────────────────────────────
@@ -271,7 +275,7 @@ def test_npu_backend_refuses_model_without_kernels(monkeypatch):
     is faked present so this test asserts the *kernel* contract and passes on a
     machine with no NPU (and on a CI runner that has one)."""
     monkeypatch.setattr(backends, "npu_available", lambda: True)
-    spec = models.resolve("some/org-random-model")[0]
+    spec = models.resolve("some/org-random-model")
     with pytest.raises(RuntimeError, match="no compiled NPU kernels"):
         backends.NpuBackend(spec)
 
@@ -290,7 +294,7 @@ def test_auto_picks_the_measured_winner(monkeypatch):
                         lambda spec, **kw: FakeBackend(spec, sleep=0.02))
     monkeypatch.setattr(backends, "NpuBackend", lambda spec, **kw: FakeBackend(spec))
     monkeypatch.setattr(backends, "npu_available", lambda: True)
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     auto.warmup()
     assert auto._choice == "npu", "calibration should pick the faster backend"
 
@@ -303,7 +307,7 @@ def test_auto_falls_back_to_cpu_when_npu_breaks(monkeypatch, capsys):
     def boom(spec_arg):
         raise RuntimeError("Allocate AIE resource failed")
     monkeypatch.setattr(backends, "NpuBackend", boom)
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     auto.warmup()
     assert auto._choice == "cpu"
     assert "npu unavailable" in capsys.readouterr().err
@@ -318,9 +322,9 @@ def test_auto_candidates_reflect_the_machine(monkeypatch):
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     spec = models.REGISTRY["minilm"]
-    assert backends.AutoBackend(spec)._candidates() == ["cpu", "gpu", "npu"]
+    assert AutoBackend(spec)._candidates() == ["cpu", "gpu", "npu"]
     # unregistered model: no NPU kernels -> no npu candidate
-    assert backends.AutoBackend(models.resolve("some/org-x")[0])._candidates() == [
+    assert AutoBackend(models.resolve("some/org-x"))._candidates() == [
         "cpu", "gpu"]
 
 
@@ -336,10 +340,10 @@ def test_auto_picks_the_gpu_when_it_measures_fastest(monkeypatch):
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     auto.warmup()
     assert auto._choice == "gpu", "the accelerator measured fastest -> it must win"
-    assert auto.embed(["hello"]) is not None and auto._last_choice == "gpu"
+    assert auto.embed(["hello"]) is not None and auto.chosen == "gpu"
 
 
 def test_auto_keeps_only_backends_worth_keeping(monkeypatch):
@@ -352,7 +356,7 @@ def test_auto_keeps_only_backends_worth_keeping(monkeypatch):
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: False)
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     auto.warmup()
     assert "npu" not in auto._pool, f"10x-slower backend must not stay live: {auto._pool}"
 
@@ -372,19 +376,19 @@ def test_auto_drops_a_backend_that_fails_at_runtime(monkeypatch):
     monkeypatch.setattr(backends, "GpuBackend", lambda spec, **kw: Flaky(spec))
     monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
     monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: True)
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     # force gpu to win calibration by measuring it as fast, then failing later
-    monkeypatch.setattr(backends.AutoBackend, "_calibrate", lambda self: "gpu")
+    monkeypatch.setattr(AutoBackend, "_calibrate", lambda self: "gpu")
     auto.warmup()
     auto._pool = {"gpu": Flaky(spec), "cpu": FakeBackend(spec)}
     assert auto.embed(["hello"]) is not None
-    assert "gpu" not in auto._pool and auto._last_choice == "cpu"
+    assert "gpu" not in auto._pool and auto.chosen == "cpu"
 
 
 def test_auto_defaults_to_cpu_without_warmup(monkeypatch):
     spec = models.REGISTRY["minilm"]
     monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
-    assert backends.AutoBackend(spec).embed(["hi"]) is not None
+    assert AutoBackend(spec).embed(["hi"]) is not None
 
 
 # ─── server: single worker + micro-batching ─────────────────────────────────
@@ -795,25 +799,27 @@ def test_compiled_m_has_one_home():
     so `x = 64` passes `x is b` against a computed 64. That is why guard 1 is
     textual.
     """
-    b = backends.NPU_BATCH
-    assert b == backends.NPU_COMPILED_M // backends.NPU_MAX_SEQ
+    b = npu_geometry.NPU_BATCH
+    assert b == npu_geometry.NPU_COMPILED_M // npu_geometry.NPU_MAX_SEQ
 
-    # consumers only: backends.py is the single source and legitimately writes
-    # `NPU_MAX_SEQ = 64`; the point is that no OTHER file re-declares it.
-    for path in ("engine/server.py", "engine/cli.py"):
+    # consumers only: engine/npu_geometry.py is the single source (#166) and
+    # legitimately writes `NPU_MAX_SEQ = 64`; the point is that no OTHER file
+    # re-declares it (backends/server/cli import it).
+    for path in ("engine/server.py", "engine/cli.py", "engine/backends.py"):
         code = "".join(ln for ln in open(path) if not ln.lstrip().startswith("#"))
         assert "= 64" not in code, f"{path} restates the batch literal"
     # and the source itself keeps exactly ONE such declaration
-    src = open("engine/backends.py").read()
+    src = open("engine/npu_geometry.py").read()
     decl = [ln for ln in src.splitlines()
             if not ln.lstrip().startswith("#") and "= 64" in ln]
     assert len(decl) == 1 and "NPU_MAX_SEQ" in decl[0], (
         f"single source must hold exactly one literal: {decl}")
 
-    assert not hasattr(backends._Bert384Adapter, "BATCH"), (
+    # the collapsed adapter and the family factories carry no batch constant
+    assert not hasattr(backends.NpuModelAdapter, "BATCH"), (
         "adapter re-gains its own batch constant")
-    assert not hasattr(backends._QwenAdapter, "BATCH"), (
-        "adapter re-gains its own batch constant")
+    for fam in (backends._bert384_family, backends._qwen_family):
+        assert not hasattr(fam, "BATCH"), f"{fam.__name__} re-gains a batch constant"
 
     drv = inspect.signature(backends.embed_in_batches).parameters["batch"].default
     assert drv is b, "driver must default to the single source"
@@ -825,8 +831,8 @@ def test_npu_geometry_matches_measured_kernel_provenance():
     serve/bf16_backend.py:26 ROOTS), not to a preference. A change here means
     the kernels were recompiled at a different M -- that is a new design, and
     iron/designs/ must say so."""
-    assert backends.NPU_COMPILED_M == 4096
-    assert backends.NPU_MAX_SEQ == 64
+    assert npu_geometry.NPU_COMPILED_M == 4096
+    assert npu_geometry.NPU_MAX_SEQ == 64
 
 
 def test_every_registered_npu_model_passes_geometry():
@@ -835,14 +841,14 @@ def test_every_registered_npu_model_passes_geometry():
     by an AssertionError inside frozen device code."""
     for s in models.REGISTRY.values():
         if s.npu:
-            backends.check_npu_geometry(s)   # must not raise
+            npu_geometry.check_npu_geometry(s)   # must not raise
 
 
 def test_geometry_check_rejects_wrong_seq():
     s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=128,
                   pooling="mean", normalize=True, npu="bert384")
     with pytest.raises(RuntimeError, match="max_seq=128"):
-        backends.check_npu_geometry(s)
+        npu_geometry.check_npu_geometry(s)
 
 
 def test_npu_backend_checks_geometry_before_touching_a_kernel(monkeypatch):
@@ -873,8 +879,8 @@ def test_geometry_gate_runs_after_the_kernels_guard(monkeypatch):
     Mutation probe: hoisting check_npu_geometry above the npu-is-None guard
     fails this test."""
     monkeypatch.setattr(backends, "npu_available", lambda: True)
-    spec = models.resolve("some/org-random-model")[0]
-    assert spec.max_seq != backends.NPU_MAX_SEQ, "test needs a seq-mismatched spec"
+    spec = models.resolve("some/org-random-model")
+    assert spec.max_seq != npu_geometry.NPU_MAX_SEQ, "test needs a seq-mismatched spec"
     with pytest.raises(RuntimeError, match="no compiled NPU kernels"):
         backends.NpuBackend(spec)
 
@@ -1091,12 +1097,19 @@ def test_driver_empty_input_never_calls_the_device():
     assert out.shape == (0, 4) and fwd.shapes == []
 
 
-def test_adapters_delegate_to_the_single_driver():
-    """The 88 % duplication is gone structurally: neither adapter owns a loop."""
-    for cls in (backends._Bert384Adapter, backends._QwenAdapter):
-        src = inspect.getsource(cls)
-        assert "while i <" not in src, f"{cls.__name__} re-gains its own loop"
-        assert "embed_in_batches" in src, f"{cls.__name__} must call the driver"
+def test_the_family_seam_is_the_only_orchestration():
+    """#166: the family seam is (tokenizer, forward) from a factory; the ONE
+    NpuModelAdapter owns the load + embed_in_batches loop, and no family owns a
+    loop of its own."""
+    src = inspect.getsource(backends.NpuModelAdapter)
+    assert "while i <" not in src, "NpuModelAdapter re-gains its own loop"
+    assert "embed_in_batches" in src, "NpuModelAdapter must call the driver"
+    for fam in (backends._bert384_family, backends._qwen_family):
+        fsrc = inspect.getsource(fam)
+        assert "while i <" not in fsrc, f"{fam.__name__} re-gains its own loop"
+        assert "embed_in_batches" not in fsrc, f"{fam.__name__} must not drive batching"
+        assert "return tok, forward" in fsrc or "return tok, run_forward" in fsrc, \
+            f"{fam.__name__} must return (tokenizer, forward)"
 
 
 def test_driver_matches_the_pre_refactor_loop_exactly():
@@ -1203,3 +1216,107 @@ def test_backends_imports_the_seam_it_relies_on():
     assert "_frozen_seam" in src, "backends.py lost its seam import"
     for name in ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward"):
         assert f"from {name} import" in src, f"expected frozen import of {name}"
+
+
+# ─── #166: the NPU family seam (one adapter over (tokenizer, forward)) ───────
+
+def test_one_npu_adapter_over_a_family_factory(monkeypatch):
+    """The family seam is `(tokenizer, forward)`: a fake family drives the ONE
+    NpuModelAdapter end-to-end with no device, and the family is built ONCE even
+    when warmup() and embed() both run (the old interface said "call load(),
+    then embed()" and embed() loaded again)."""
+    spec = models.REGISTRY["minilm"]
+    calls = []
+
+    class FakeTok:
+        def __call__(self, texts, **kw):
+            return {"input_ids": np.zeros((len(texts), 4), np.int64),
+                    "attention_mask": np.ones((len(texts), 4), np.int64)}
+
+    def fake_family(s):
+        calls.append(s.alias)
+        return FakeTok(), lambda ids, mask: np.ones((len(ids), 384), np.float32)
+
+    monkeypatch.setitem(backends._NPU_FAMILIES, "bert384", fake_family)
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    npu = backends.NpuBackend(spec)
+    npu.warmup()                       # loads once
+    out = npu.embed(["a", "b"])        # must NOT rebuild the family
+    npu.embed(["c"])                   # nor on the next call
+    assert out.shape == (2, 384)
+    assert calls == ["minilm"], "the family must be built once per adapter"
+
+    # the pre-#166 per-family adapter classes are gone: ONE adapter
+    assert not hasattr(backends, "_Bert384Adapter")
+    assert not hasattr(backends, "_QwenAdapter")
+    assert not hasattr(backends, "_NpuAdapter")
+    assert isinstance(npu._adapter, backends.NpuModelAdapter)
+
+
+def test_the_fake_family_is_the_only_thing_a_new_model_supplies(monkeypatch):
+    """Registering a new family is ONE function returning (tokenizer, forward);
+    the adapter's embed path then runs through embed_in_batches (padded to the
+    compiled batch, sliced back to the caller's rows)."""
+    spec = models.REGISTRY["minilm"]
+    seen = []
+
+    class FakeTok:
+        def __call__(self, texts, **kw):
+            return {"input_ids": np.zeros((len(texts), 4), np.int64),
+                    "attention_mask": np.ones((len(texts), 4), np.int64)}
+
+    def fake_family(s):
+        def forward(ids, mask):
+            seen.append(ids.shape[0])
+            return np.ones((ids.shape[0], 384), np.float32)
+        return FakeTok(), forward
+
+    monkeypatch.setitem(backends._NPU_FAMILIES, "bert384", fake_family)
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    out = backends.NpuBackend(spec).embed(["only-one"])
+    assert out.shape == (1, 384)
+    assert seen == [npu_geometry.NPU_BATCH], (
+        "the forward must be called once, padded to the compiled batch")
+
+
+def test_auto_chosen_is_the_public_interface(monkeypatch):
+    """#166: the CLI reports `auto-><backend>` through the public `chosen`
+    property, not by reading a private `_last_choice`."""
+    spec = models.REGISTRY["minilm"]
+    monkeypatch.setattr(backends, "CpuBackend", lambda spec, **kw: FakeBackend(spec))
+    monkeypatch.setattr(backends, "npu_available", lambda: False)
+    monkeypatch.delenv("XDNA_DISABLE_GPU", raising=False)
+    monkeypatch.setattr(backends.torch.cuda, "is_available", lambda: False)
+    a = AutoBackend(spec)
+    assert a.chosen == "cpu", "nothing calibrated yet -> cpu fallback"
+    a.warmup()
+    a.embed(["hi"])
+    assert a.chosen == "cpu"
+    assert not hasattr(a, "_last_choice"), "private attr must not be the interface"
+
+
+def test_frozen_serve_imports_stay_in_backends_only():
+    """ADR-0002 survives #166: the families moved (into functions) but every
+    bare import of a frozen serve/ module in engine/ still sits in
+    engine/backends.py -- the ONE consumer site -- and the sys.path shim is
+    imported from engine/_frozen_seam.py in that same file only."""
+    import ast
+    from pathlib import Path
+    frozen = {"bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward",
+              "fast_kernel"}
+    importers, shim = {}, []
+    for f in sorted(Path("engine").glob("*.py")):
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.module in frozen:
+                    importers.setdefault(f.name, []).append(node.module)
+                for a in node.names:
+                    if a.name == "_frozen_seam":
+                        shim.append(f.name)
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name in frozen:
+                        importers.setdefault(f.name, []).append(a.name)
+    assert set(importers) == {"backends.py"}, importers
+    assert shim == ["backends.py"], shim
