@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .detect import NpuDevice
+from .enable import LIMITS_DROPIN as MEMLOCK_DROPIN  # one home for the path is enable.py
 from .timeouts import PROBE_TIMEOUT
 
 PASS, FAIL, WARN, INFO = "PASS", "FAIL", "WARN", "INFO"
@@ -38,6 +39,13 @@ class Check:
 
 # XRT mmaps 64MiB+ DMA buffers; >= 256 MiB is enough for typical workloads.
 MEMLOCK_PASS_BYTES = 256 * 1024 * 1024
+
+
+def memlock_dropin_installed() -> bool:
+    """Is the memlock drop-in on disk? A drop-in that exists while THIS
+    session's limit is still low is the re-login case (#177): limits.d is read
+    at login, so the file being present does not change the running shell."""
+    return os.path.exists(MEMLOCK_DROPIN)  # noqa: PTH110  -- a system-path existence probe; Path.exists() would re-encode the same stat and the module's other probes use os.path
 
 
 def memlock_limit() -> int:
@@ -70,10 +78,15 @@ def memlock_check() -> Check:
     if ml >= MEMLOCK_PASS_BYTES:  # >=256 MiB: enough for typical workloads
         return Check("memlock (RLIMIT_MEMLOCK)", Status.PASS,
                      f"{ml // 1024 // 1024} MiB")
+    if memlock_dropin_installed():
+        hint = (f"{MEMLOCK_DROPIN} is installed but NOT active in this session — "
+                "re-login (or start a new login shell) to apply it.")
+    else:
+        hint = ("Run `sudo xdna-npu enable` to install "
+                "/etc/security/limits.d/99-amd-npu.conf, then re-login.")
     return Check("memlock (RLIMIT_MEMLOCK)", Status.FAIL,
                  f"{ml // 1024 // 1024} MiB ({ml} bytes) -- too low; "
-                 "XRT mmap of DMA buffers fails with EAGAIN",
-                 "Run `sudo xdna-npu enable` to install /etc/security/limits.d/99-amd-npu.conf, then re-login.")
+                 "XRT mmap of DMA buffers fails with EAGAIN", hint)
 
 
 def _pacman_installed(pkg: str) -> bool | None:

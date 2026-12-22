@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from xdna_npu import cli, embed as embed_mod, machine, runner as runner_mod
+from xdna_npu import cli, embed as embed_mod, machine, probe as probe_mod, runner as runner_mod
 from xdna_npu.detect import NpuDevice
 from xdna_npu.embed import EpProbe, AMD_PKGS
 from xdna_npu.errors import StackNotReadyError
@@ -87,10 +87,53 @@ def ok_result(**over):
     return EmbedResult(**kw)
 
 
+# --- `probe` (#177) -------------------------------------------------------------
+
+def _probe_report(failed: bool = False):
+    from xdna_npu.probe import ProbeReport, ProbeResult
+    statuses = [("device", "pass", "ok"),
+                ("memlock", "fail" if failed else "pass", "detail")]
+    rows = [ProbeResult(pid, st, det, "" if st == "pass" else "why") for pid, st, det in statuses]
+    return ProbeReport(device=fake_dev(), probes=rows)
+
+
+def test_probe_json_prints_one_document_and_maps_exit_code(capsys, monkeypatch):
+    monkeypatch.setattr(cli, "probe_report", lambda: _probe_report())
+    rc, out, _ = run_main(capsys, ["probe", "--json"])
+    assert rc == 0
+    data = json.loads(out)
+    assert [p["id"] for p in data["probes"]] == ["device", "memlock"]
+    assert data["device"]["xdna_gen"] == "XDNA 1"
+    monkeypatch.setattr(cli, "probe_report", lambda: _probe_report(failed=True))
+    rc, _, _ = run_main(capsys, ["probe", "--json"])
+    assert rc == 1
+
+
+def test_probe_text_renders_status_detail_and_reason(capsys, monkeypatch):
+    monkeypatch.setattr(cli, "probe_report", lambda: _probe_report(failed=True))
+    rc, out, _ = run_main(capsys, ["probe"])
+    assert rc == 1
+    assert "Capability probe" in out
+    assert "[pass] device" in out and "[fail] memlock" in out
+    assert "→ why" in out
+
+
+def test_probe_defaults_to_probe_report(capsys, monkeypatch):
+    monkeypatch.setattr(probe_mod, "detect", lambda: fake_dev())
+    monkeypatch.setattr(probe_mod, "memlock_check",
+                        lambda: Check("memlock (RLIMIT_MEMLOCK)", Status.PASS, "unlimited"))
+    rc, out, _ = run_main(capsys, ["probe", "--json"])
+    assert rc == 0
+    data = json.loads(out)
+    ids = [p["id"] for p in data["probes"]]
+    assert ids[:4] == ["device", "aie_array", "firmware", "memlock"]
+    assert all(p["source"] != "live" or p["status"] != "fail" for p in data["probes"])
+
+
 # --- parser surface -------------------------------------------------------------
 
 SUBCOMMANDS = ["doctor", "detect", "validate", "enable", "embed-check", "embed-setup",
-               "embed-status", "embed-export", "embed-run", "status"]
+               "embed-status", "embed-export", "embed-run", "probe", "status"]
 
 
 def test_help_lists_every_subcommand(capsys):

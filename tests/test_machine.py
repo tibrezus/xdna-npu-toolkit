@@ -103,6 +103,7 @@ def test_engine_info_and_validate_print_the_same_memlock_verdict(
                "small": (64 * 1024 * 1024, 64 * 1024 * 1024)}[arm]
         monkeypatch.setattr(resource, "getrlimit", lambda res: val)
 
+    monkeypatch.setattr(validate, "memlock_dropin_installed", lambda: False)
     chk = validate.memlock_check()
     monkeypatch.setattr(ioctl, "find_device_node", lambda: None)
     monkeypatch.setattr(ecli, "gpu_name", lambda: "")
