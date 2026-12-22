@@ -318,7 +318,7 @@ CI_ONLY_TEST_STEPS = {
     # deleting it from the step goes RED rather than silently loosening
     # the ratchet.
     "python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing "
-    "--cov-report=json:cov.json --cov-fail-under=93.14 tests",
+    "--cov-report=json:cov.json --cov-fail-under=94.06 tests",
     "python scripts/check_coverage_slack.py --json cov.json",
     # entry-point smokes need the console scripts installed; locally the same
     # surface is exercised by tests/test_cli.py (xdna-npu) and
