@@ -31,18 +31,18 @@ PHX embedding model today; to compile your own you need that installer.
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .timeouts import PROBE_TIMEOUT
+# the interpreter/site-packages probes moved to xdna_npu/stack.py (#169); the
+# names stay importable from here (embed's public surface cited by CONTEXT.md
+# and used by tests) and the fact set is stack.stack_facts().
+from .stack import (REQUIRED_PY, ep_env, find_python312, lib_dirs,  # noqa: F401
+                    site_packages_of, stack_facts)
 
-# Python that the AMD cp312 wheels require.
-REQUIRED_PY = "3.12"
 AMD_INDEX = "https://pypi.amd.com/ryzenai_llm/1.7.1/linux/simple/"
 # Bound for the `embed-setup` install subprocess (cli.cmd_embed_setup, which
 # imports this like it imports AMD_INDEX -- one home for install facts, #94).
@@ -138,76 +138,6 @@ class EpProbe:
     deployment_only: bool
 
 
-def find_python312() -> str | None:
-    """Find a CPython 3.12 interpreter (system or uv-managed)."""
-    if (3, 12) == (sys.version_info.major, sys.version_info.minor):
-        return sys.executable
-    # S607 (#96): resolve the system candidate ONCE via shutil.which, probe
-    # AND return that absolute path. The old shape probed the bare
-    # `python3.12` and returned it bare, re-racing $PATH on every downstream
-    # invocation -- the interpreter that was validated and the one that
-    # later ran could be different binaries. which() -> None is the
-    # "candidate absent" arm the OSError catch used to surface (#101).
-    system_py = shutil.which("python3.12")
-    if system_py:
-        try:
-            out = subprocess.run([system_py, "--version"], capture_output=True,  # noqa: S603 -- argv[0]=shutil.which('python3.12') absolute (S607 pass) + a fixed --version probe
-                                 text=True, timeout=PROBE_TIMEOUT)
-            version = (out.stdout + out.stderr).strip().split(" ")[-1]
-            if version.startswith("3.12"):
-                return system_py
-        except (OSError, subprocess.SubprocessError):
-            # Missing binary (OSError) or a hung probe (SubprocessError) means
-            # "this candidate does not exist usefully" -- the uv lookup below is
-            # the degrade. A broken python3.12 that raises anything else is a bug
-            # worth seeing (#101).
-            pass
-    # uv-managed
-    uv = shutil.which("uv")
-    if uv:
-        try:
-            # S607 (#96): `uv` was already resolved to an absolute path above
-            # -- invoke THAT, not the bare name (which would re-race $PATH
-            # and let a decoy `uv` answer for the real one).
-            base = subprocess.run([uv, "python", "dir"],  # noqa: S603 -- argv[0]=shutil.which('uv') absolute (S607 pass) + fixed `python dir` subcommand
-                                  capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            # Missing uv (OSError) or a hung probe (SubprocessError) means
-            # "no usable uv": fall through to the default search dir (#101).
-            base = ""
-        base = base or os.path.expanduser("~/.local/share/uv/python")  # noqa: PTH111  -- Path.home() raises in arbitrary-uid containers (no $HOME, uid absent from passwd); os.path keeps the literal `~` and the glob below finds nothing, the pre-#96 degrade (pinned in tests/test_embed.py)
-        for p in sorted(str(p) for p in Path(base).glob("cpython-3.12*/bin/python3.12")):
-            return p
-    return None
-
-
-def site_packages_of(python: str) -> str | None:
-    try:
-        out = subprocess.run([python, "-c", "import site;print(site.getsitepackages()[0])"],  # noqa: S603 -- argv[0]=the validated interpreter path (find_python312 output), fixed `-c` site-probe script
-                             capture_output=True, text=True, timeout=PROBE_TIMEOUT).stdout.strip()
-        return out or None
-    except (OSError, subprocess.SubprocessError):
-        return None   # unprovable interpreter -> caller treats stack as absent
-
-
-def lib_dirs(site: str) -> list[str]:
-    """The directories that must be on LD_LIBRARY_PATH for the EP to load."""
-    return [
-        str(Path(site) / "voe" / "lib"),
-        str(Path(site) / "onnxruntime" / "capi"),
-        str(Path(site) / "ryzenai_dynamic_dispatch" / "lib"),
-    ]
-
-
-def ep_env(python: str) -> dict[str, str]:
-    """Build the environment (LD_LIBRARY_PATH + DD_ROOT) needed for the EP."""
-    site = site_packages_of(python) or ""
-    env = dict(os.environ)
-    env["LD_LIBRARY_PATH"] = ":".join(lib_dirs(site) + [env.get("LD_LIBRARY_PATH", "")])
-    env["DD_ROOT"] = str(Path(site) / "ryzenai_dynamic_dispatch")
-    return env
-
-
 def probe_ep(python: str | None = None) -> EpProbe:
     """Instantiate the VitisAI EP against the live NPU and report the result.
 
@@ -215,17 +145,15 @@ def probe_ep(python: str | None = None) -> EpProbe:
     initializes on *this* hardware. Safe to call as any user with device access
     (the memlock fix from ``xdna-npu enable`` should be applied first).
     """
-    python = python or find_python312()
     msgs: list[str] = []
+    facts = stack_facts(python)          # ONE site probe; the gate is named (#169)
+    python, site = facts.python, facts.site
     if not python:
         msgs.append(f"No CPython {REQUIRED_PY} found (the AMD wheels are cp312). "
                     f"Install one: `uv python install {REQUIRED_PY}` or your distro's python3.12.")
         return EpProbe(False, False, [], False, msgs, False)
 
-    site = site_packages_of(python)
-    not_installed = not site or not (Path(site) / "voe").is_dir()
-
-    if not_installed:
+    if not facts.ep_probeable:          # probe_ep's gate: voe present
         if not site:
             msgs.append(f"Unable to find site-packages directory for {python}")
         else:
@@ -233,7 +161,7 @@ def probe_ep(python: str | None = None) -> EpProbe:
                         "`xdna-npu embed-setup` (or see README) to install it from pypi.amd.com.")
         return EpProbe(False, False, [], False, msgs, False)
 
-    env = ep_env(python)
+    env = ep_env(site)                   # takes the SITE the facts already probed
     tmp = tempfile.mkdtemp(prefix="xdna-probe-")
     probe = _EP_PROBE_FRAGMENT
     # build a tiny throwaway model in-process first

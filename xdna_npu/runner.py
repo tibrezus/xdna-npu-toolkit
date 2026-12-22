@@ -59,10 +59,13 @@ from .embed import (
     MARKER_INPUTS,
     MARKER_OUTPUTS,
     MARKER_TOKERR,
+    marker_payload,
+)
+from .stack import (
+    custom_op_lib,
     ep_env,
     find_python312,
-    marker_payload,
-    site_packages_of,
+    stack_facts,
 )
 from .errors import StackNotReadyError
 from .timeouts import MODEL_RUN_TIMEOUT
@@ -169,10 +172,6 @@ class EmbedResult:
     io: dict[str, list[str]] = field(default_factory=dict)
 
 
-def _custom_op_lib(site: str) -> str:
-    return str(Path(site) / "voe" / "lib" / "libcustom_op_library.so")
-
-
 def _vaip_config(path: Path, device: str) -> str:
     cfg = json.loads(json.dumps(VAIP_CONFIG_DEVICE_PHX))
     cfg["passes"][1]["device"] = device
@@ -240,7 +239,7 @@ so = ort.SessionOptions()
 so.add_session_config_entry("dd_root", os.environ["DD_ROOT"])
 so.add_session_config_entry("dd_cache", {cache!r})
 try:
-    so.register_custom_ops_library({_custom_op_lib(site)!r})
+    so.register_custom_ops_library({custom_op_lib(site)!r})
 except Exception as e:
     print({MARKER_ERROR!r} + " custom_op: " + str(e)[:300]); raise SystemExit(2)
 s = ort.InferenceSession({compiled!r}, so,
@@ -263,7 +262,8 @@ def run_on_npu(text: str, cfg: EmbedConfig, python: str | None = None) -> EmbedR
     prerequisite is missing.
     """
     python = python or _py_in_this_or_py312()
-    site = site_packages_of(python)
+    facts = stack_facts(python)          # ONE site probe (#169)
+    site = facts.site or ""
     compiled = cfg.model_dir / cfg.compiled_onnx
     if not compiled.exists():
         return EmbedResult(
@@ -274,7 +274,7 @@ def run_on_npu(text: str, cfg: EmbedConfig, python: str | None = None) -> EmbedR
                   "account-gated installer (see wiki: Compile-Embeddings).",
         )
 
-    env = ep_env(python)
+    env = ep_env(site)                   # takes the SITE the facts already probed
     vaip = _vaip_config(cfg.model_dir / "vitisai_config.json", cfg.device)
     cache = str(cfg.cache_dir)
     script = _npu_session_script(str(compiled), vaip, cache, site)
@@ -508,17 +508,19 @@ def _parse_embed_run(proc: subprocess.CompletedProcess, text: str, *, device: st
 # --- CLI-facing entry ----------------------------------------------------------
 
 def status() -> dict:
-    """Report NPU-run readiness without actually running (for `embed status`)."""
-    py = find_python312()
-    site = site_packages_of(py) if py else None
-    has_dd = bool(site and (Path(site) / "ryzenai_dynamic_dispatch").is_dir())
-    has_cop = bool(site and Path(_custom_op_lib(site)).exists())
+    """Report NPU-run readiness without actually running (for `embed status`).
+
+    Reads ONE fact set (`stack.stack_facts`); the gate is `installed`
+    (dynamic-dispatch kernels + custom-op library), which is deliberately not
+    `probe_ep`'s `ep_probeable` (`voe` only) -- see CONTEXT.md #169."""
+    facts = stack_facts()
     return {
-        "python3.12": py,
-        "vitisai_stack_installed": has_dd and has_cop,
-        "custom_op_lib": _custom_op_lib(site) if site else None,
+        "python3.12": facts.python,
+        "vitisai_stack_installed": facts.installed,
+        "custom_op_lib": facts.custom_op_lib,
         "note": ("Ready to RUN a pre-compiled PHX embedding model. "
-                 "Compiling your own still needs AMD's installer.") if has_dd
+                 "Compiling your own still needs AMD's installer.")
+                if facts.has_dynamic_dispatch
                 else "Run `xdna-npu embed-setup` first.",
     }
 

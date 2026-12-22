@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-from xdna_npu import embed
+from xdna_npu import embed, stack
 from xdna_npu.timeouts import PROBE_TIMEOUT
 
 # sys.version_info is a NAMEDTUPLE (a tuple subclass) whose members pytest's
@@ -29,7 +29,7 @@ def _not_312():
 
 
 def test_find_python312_consistent():
-    p = embed.find_python312()
+    p = stack.find_python312()
     if p is None:
         return
     r = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=10)
@@ -37,7 +37,7 @@ def test_find_python312_consistent():
 
 
 def test_site_packages_of_current():
-    sp = embed.site_packages_of(sys.executable)
+    sp = stack.site_packages_of(sys.executable)
     assert sp and os.path.isdir(sp)
 
 
@@ -77,25 +77,25 @@ def test_find_python312_resolved_probe_failure_still_degrades_to_uv(monkeypatch,
                                                stdout=str(tmp_path / "uvbase"),
                                                stderr="")
 
-        monkeypatch.setattr(embed.sys, "version_info", _not_312())
+        monkeypatch.setattr(stack.sys, "version_info", _not_312())
         monkeypatch.setattr(embed.subprocess, "run", run)
-        monkeypatch.setattr(embed.shutil, "which",
+        monkeypatch.setattr(stack.shutil, "which",
                             lambda n: "/opt/py312" if n == "python3.12" else "/usr/bin/uv")
-        assert embed.find_python312() == str(managed), exc
+        assert stack.find_python312() == str(managed), exc
 
 
 def test_find_python312_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
     """The catch is (OSError, SubprocessError), NOT Exception: a broken
     candidate surfaces as a bug rather than vanishing into the uv degrade
     (#101 -- narrowing is what makes the taxonomy observable)."""
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
     def run(cmd, *a, **k):
         raise RuntimeError("unexpected")
     monkeypatch.setattr(embed.subprocess, "run", run)
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: "/opt/py312" if n == "python3.12" else None)
     with pytest.raises(RuntimeError):
-        embed.find_python312()
+        stack.find_python312()
 
 
 def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path):
@@ -113,8 +113,8 @@ def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path
     managed.parent.mkdir(parents=True, exist_ok=True)
     managed.write_text("")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: None if n == "python3.12" else "/usr/bin/uv")
     for exc in (FileNotFoundError("uv"),
                 subprocess.TimeoutExpired(cmd=["/usr/bin/uv", "python", "dir"],
@@ -122,7 +122,7 @@ def test_uv_probe_failure_falls_back_to_the_default_uv_dir(monkeypatch, tmp_path
         def run(cmd, *a, _exc=exc, **k):
             raise _exc
         monkeypatch.setattr(embed.subprocess, "run", run)
-        assert embed.find_python312() == str(managed), exc
+        assert stack.find_python312() == str(managed), exc
 
 
 def test_uv_arm_pins_the_rendered_dir_when_uv_python_dir_is_relative(monkeypatch, tmp_path):
@@ -136,15 +136,15 @@ def test_uv_arm_pins_the_rendered_dir_when_uv_python_dir_is_relative(monkeypatch
     managed.parent.mkdir(parents=True)
     managed.write_text("")                          # only its path is globbed
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: None if n == "python3.12" else "/usr/bin/uv")
 
     def run(cmd, *a, **k):
         return subprocess.CompletedProcess(cmd, 0, stdout=".", stderr="")
 
     monkeypatch.setattr(embed.subprocess, "run", run)
-    assert embed.find_python312() == "cpython-3.12.1/bin/python3.12"
+    assert stack.find_python312() == "cpython-3.12.1/bin/python3.12"
 
 
 def test_uv_default_dir_survives_an_undeterminable_home(monkeypatch):
@@ -157,28 +157,28 @@ def test_uv_default_dir_survives_an_undeterminable_home(monkeypatch):
     glob matches nothing and the lookup answers None. No exception."""
     monkeypatch.delenv("HOME", raising=False)
     monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: None if n == "python3.12" else "/usr/bin/uv")
 
     def run(cmd, *a, **k):
         raise FileNotFoundError("uv dir probe vanished")
 
     monkeypatch.setattr(embed.subprocess, "run", run)
-    assert embed.find_python312() is None
+    assert stack.find_python312() is None
 
 
 def test_uv_probe_failure_does_not_swallow_an_unrelated_error(monkeypatch):
     """Same arm, other side of the narrowing: uv raising anything outside
     (OSError, SubprocessError) is a bug and must surface, not degrade."""
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: None if n == "python3.12" else "/usr/bin/uv")
     def run(cmd, *a, **k):
         raise RuntimeError("uv exploded")
     monkeypatch.setattr(embed.subprocess, "run", run)
     with pytest.raises(RuntimeError):
-        embed.find_python312()
+        stack.find_python312()
 
 
 def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):
@@ -189,7 +189,7 @@ def test_site_packages_of_degrades_on_a_hung_interpreter(monkeypatch):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
 
     monkeypatch.setattr(embed.subprocess, "run", run)
-    assert embed.site_packages_of("/some/python3.12") is None
+    assert stack.site_packages_of("/some/python3.12") is None
 
 
 # ─── S607 (#96): the resolved absolute path is what runs ───────────────────
@@ -216,11 +216,11 @@ def test_find_python312_probes_and_returns_the_resolved_interpreter(monkeypatch,
                         f': > "{tmp_path / "decoy-ran"}"\necho "Python 2.7.18"\n')
     real = _executable(tmp_path / "real-bin" / "python3.12", 'echo "Python 3.12.7"\n')
     monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: str(real) if n == "python3.12" else None)
     # The env interpreter is 3.12 and would short-circuit; force the lookup.
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    found = embed.find_python312()                  # REAL subprocesses
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    found = stack.find_python312()                  # REAL subprocesses
     assert found == str(real)                       # resolved absolute, not the bare name
     assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
 
@@ -237,10 +237,10 @@ def test_find_python312_invokes_the_resolved_uv_not_a_path_decoy(monkeypatch, tm
     managed.parent.mkdir(parents=True)
     managed.write_text("")                          # only its path is globbed
     monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: str(real_uv) if n == "uv" else None)
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    found = embed.find_python312()                  # REAL subprocesses
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    found = stack.find_python312()                  # REAL subprocesses
     assert found == str(managed)                    # the real uv's interpreter
     assert not (tmp_path / "decoy-ran").exists()    # the decoy never executed
 
@@ -265,18 +265,20 @@ def test_find_python312_uv_arm_returns_the_lowest_sorted_managed_python(monkeypa
     for managed in (managed9, managed7, managed8):
         managed.parent.mkdir(parents=True)
         managed.write_text("")                      # only its path is globbed
-    monkeypatch.setattr(embed.shutil, "which",
+    monkeypatch.setattr(stack.shutil, "which",
                         lambda n: str(real_uv) if n == "uv" else None)
-    monkeypatch.setattr(embed.sys, "version_info", _not_312())
-    found = embed.find_python312()                  # REAL subprocesses
+    monkeypatch.setattr(stack.sys, "version_info", _not_312())
+    found = stack.find_python312()                  # REAL subprocesses
     assert found == str(managed7), found            # 3.12.7 sorts before 3.12.8/9
     assert isinstance(found, str), type(found)
 
 
 def test_ep_env_shape():
-    env = embed.ep_env(sys.executable)
-    assert "voe" + os.sep + "lib" in env["LD_LIBRARY_PATH"]
-    assert "ryzenai_dynamic_dispatch" in env["DD_ROOT"]
+    """#169: ep_env takes the SITE (not the interpreter) so it never re-probes
+    site_packages_of -- both callers already hold the site from stack_facts()."""
+    env = stack.ep_env("/site")
+    assert "/site/voe/lib" in env["LD_LIBRARY_PATH"]
+    assert env["DD_ROOT"] == "/site/ryzenai_dynamic_dispatch"
 
 
 def _fake_site(tmp):
@@ -286,7 +288,7 @@ def _fake_site(tmp):
 
 
 def test_probe_timeout_handled(tmp_path):
-    with mock.patch.object(embed, "site_packages_of", return_value=_fake_site(tmp_path)), \
+    with mock.patch.object(stack, "site_packages_of", return_value=_fake_site(tmp_path)), \
          mock.patch.object(embed.subprocess, "run",
                            side_effect=subprocess.TimeoutExpired(cmd="x", timeout=240)):
         p = embed.probe_ep(python="python3.12")
@@ -319,7 +321,7 @@ def test_probe_parses_stub_and_cleans_tmp(tmp_path):
         made.append(path)
         return path
 
-    with mock.patch.object(embed, "site_packages_of", return_value=site), \
+    with mock.patch.object(stack, "site_packages_of", return_value=site), \
             mock.patch.object(tempfile, "mkdtemp", _mkdtemp):
         p = embed.probe_ep(python=str(stub))
     assert p.vitisai_available and p.session_initialized
