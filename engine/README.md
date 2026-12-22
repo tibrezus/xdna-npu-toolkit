@@ -202,6 +202,7 @@ engine/
   backends.py   the data plane: Cpu/Gpu/NpuBackend, NpuModelAdapter + _NPU_FAMILIES, batching
   auto.py       AutoBackend (calibrate + keep/drop pool + fallback)
   npu_geometry.py  the published bf16 xclbin geometry (NPU_COMPILED_M / BATCH)
-  server.py     stdlib OpenAI-compatible /v1/embeddings
+  embeddings.py the POST /v1/embeddings contract (validation/pool/shape)
+  server.py     stdlib HTTP server: micro-batch worker, pool, thin handler
   models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter)
 ```

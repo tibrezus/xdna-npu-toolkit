@@ -1,0 +1,205 @@
+"""#167: the OpenAI embeddings contract is a module, not the HTTP handler.
+
+Device-free: a fake pool drives `handle_embeddings` directly (no socket, no
+port) -- the contract used to be reachable only through `http_server`, and the
+coalesced batch size rode a private attribute stashed on a `Future`.
+"""
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from engine import server
+from engine.embeddings import (ApiProblem, EmbeddingsRequest, Limits,
+                               handle_embeddings, parse_request)
+from engine.server import BatchOutcome
+
+ROOT = Path(__file__).parent.parent
+
+
+class FakeWorker:
+    backend_name = "fake"
+
+    def __init__(self, fail: bool = False, batch_size: int = 3):
+        self.calls = []
+        self.fail = fail
+        self.batch_size = batch_size
+
+    def submit(self, texts):
+        self.calls.append(list(texts))
+        if self.fail:
+            raise RuntimeError("kernel exploded")
+        return BatchOutcome(vecs=np.ones((len(texts), 384), np.float32),
+                            wall_ms=1.25, batch_size=self.batch_size)
+
+
+class FakePool:
+    default_alias = "minilm"
+    default_backend = "cpu"
+
+    def __init__(self, worker=None, dim: int = 384, load_error=None):
+        self.worker = worker or FakeWorker()
+        self.dim = dim
+        self.load_error = load_error
+        self.gets = []
+
+    def get(self, alias, backend):
+        self.gets.append((alias, backend))
+        if self.load_error:
+            raise self.load_error
+
+        class _Spec:
+            dim = self.dim
+        return self.worker, _Spec()
+
+
+LIM = Limits(max_items=4, max_chars=16)
+
+
+def test_handle_embeddings_200_shape():
+    pool = FakePool()
+    status, out = handle_embeddings(
+        {"input": ["hello", "world"], "model": "minilm"}, pool, LIM)
+    assert status == 200
+    assert out["object"] == "list" and out["model"] == "minilm"
+    assert [d["index"] for d in out["data"]] == [0, 1]
+    assert out["usage"]["prompt_tokens"] == out["usage"]["total_tokens"] > 0
+    assert out["xdna_meta"] == {"backend": "fake", "batch_size": 3,
+                                "wall_ms": 1.25, "dim": 384}
+    assert pool.gets == [("minilm", "cpu")], "defaults come from the pool"
+    assert pool.worker.calls == [["hello", "world"]]
+
+
+def test_handle_embeddings_base64_and_dimensions_slice():
+    pool = FakePool()
+    status, out = handle_embeddings(
+        {"input": ["one"], "encoding_format": "base64", "dimensions": 8},
+        pool, LIM)
+    assert status == 200
+    raw = base64.b64decode(out["data"][0]["embedding"])
+    assert len(raw) == 8 * 4          # float32, truncated to `dimensions`
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("nope", 400),                                  # non-dict body
+    ({"model": "minilm"}, 400),                     # missing input
+    ({"input": []}, 400),                           # empty input
+    ({"input": [1, 2]}, 400),                       # non-string item
+    ({"input": "x" * 17}, 413),                     # over the char cap
+    ({"input": ["a"] * 5}, 413),                    # over the item cap
+    ({"input": ["x"], "encoding_format": "msgpack"}, 400),
+    ({"input": ["x"], "backend": "mps"}, 400),      # unknown backend
+])
+def test_parse_request_rejects_with_the_openai_error(body, expected):
+    p = parse_request(body, LIM, "minilm", "cpu")
+    assert isinstance(p, ApiProblem), p
+    assert p.status == expected
+    status, payload = p.response()
+    assert status == expected
+    assert payload["error"]["code"] == expected
+    assert payload["error"]["message"]
+
+
+def test_parse_request_accepts_and_defaults():
+    req = parse_request({"input": "solo"}, LIM, "minilm", "cpu")
+    assert isinstance(req, EmbeddingsRequest)
+    assert req.texts == ["solo"] and req.alias == "minilm"
+    assert req.backend == "cpu" and req.fmt == "float" and req.dims is None
+
+
+def test_handle_embeddings_problem_returns_without_touching_the_pool():
+    pool = FakePool()
+    status, payload = handle_embeddings({"input": []}, pool, LIM)
+    assert status == 400 and payload["error"]["code"] == 400
+    assert pool.gets == [], "a rejected request must not load a backend"
+
+
+def test_handle_embeddings_503_and_500_carry_the_reason():
+    pool = FakePool(load_error=RuntimeError("no kernels"))
+    status, payload = handle_embeddings({"input": ["x"]}, pool, LIM)
+    assert status == 503 and "no kernels" in payload["error"]["message"]
+    assert payload["error"]["type"] == "service_unavailable"
+
+    pool = FakePool(worker=FakeWorker(fail=True))
+    status, payload = handle_embeddings({"input": ["x"]}, pool, LIM)
+    assert status == 500 and "kernel exploded" in payload["error"]["message"]
+    assert payload["error"]["type"] == "inference_error"
+
+
+class _Eng:
+    name = "fake"
+
+    def embed(self, texts):
+        return np.ones((len(texts), 8), np.float32)
+
+
+def test_batchworker_returns_an_explicit_outcome_not_a_future_attribute():
+    m = server.Metrics()
+    w = server.BatchWorker(_Eng(), m, max_batch=8, window_ms=1.0, name="t")
+    try:
+        out = w.submit(["a", "b"])
+    finally:
+        w.stop()
+    assert isinstance(out, BatchOutcome)
+    assert out.vecs.shape == (2, 8)
+    assert out.batch_size == 2
+    assert out.wall_ms >= 0
+    assert w.backend_name == "fake"
+    assert not hasattr(out, "_xdna_batch_size")
+
+
+def test_pool_resolves_the_spec_once_per_key(monkeypatch):
+    """EnginePool.get resolves `alias` ONCE per (alias, backend) and reports its
+    live pairs through `running()` (the handler used to read `pool._workers`)."""
+    calls = []
+
+    def rec_resolve(alias):
+        calls.append(alias)
+
+        class _Spec:
+            dim = 4
+        return _Spec()
+
+    class Eng:
+        name = "fake"
+
+        def warmup(self):
+            pass
+
+        def embed(self, texts):
+            return np.ones((len(texts), 4), np.float32)
+
+    monkeypatch.setattr(server, "resolve", rec_resolve)
+    monkeypatch.setattr(server, "make_backend",
+                        lambda backend, spec, use_compile=False: Eng())
+    pool = server.EnginePool("minilm", "cpu", 8, 0.0)
+    try:
+        w1, s1 = pool.get("minilm", "cpu")
+        w2, s2 = pool.get("minilm", "cpu")
+        w3, _ = pool.get("minilm", "cpu")
+        assert pool.running() == [("minilm", "cpu")]
+    finally:
+        pool.stop_all()
+    assert w1 is w2 is w3 and s1 is s2
+    assert calls == ["minilm"], f"resolve() called {len(calls)} times for one key"
+
+
+def test_the_contract_lives_in_one_module_and_the_handler_is_an_adapter():
+    """The validation strings live ONLY in engine/embeddings.py; do_POST calls
+    handle_embeddings; and the server no longer stashes state on a Future or
+    reads the pool's private `_workers` (NEGATIVE CONTROL: move a validation
+    message back into server.py, or re-add `fut._xdna_batch_size`, and this
+    goes RED)."""
+    srv = (ROOT / "engine/server.py").read_text(encoding="utf-8")
+    emb = (ROOT / "engine/embeddings.py").read_text(encoding="utf-8")
+    for token in ("'input' is empty", "too many inputs",
+                  "encoding_format must be", "missing required field"):
+        assert token in emb, f"{token!r} is not in engine/embeddings.py"
+        assert token not in srv, f"{token!r} is restated in engine/server.py"
+    assert "handle_embeddings(body, pool, limits)" in srv
+    assert "_xdna_batch_size" not in srv
+    assert "pool._workers" not in srv
+    assert "attr-defined" not in srv

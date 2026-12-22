@@ -62,7 +62,7 @@ jobs:
       # `engine/cli.py` (the shipped `xdna-embed` layer, at 52 % on this tree --
       # 109 of 229 statements unexecuted, measured with the same command before
       # this change; it read 48 % on the older tree #119 was filed against).
-      # TOTAL is now 92.84 % (1776 of 1913 stmts), re-measured with this exact
+      # TOTAL is now 93.07 % (1826 of 1962 stmts), re-measured with this exact
       # command ON the rebased tree that carries it: the denominator moves with
       # every PR that adds production code, so a floor drafted on an older tree
       # is already stale when it lands (that is how 79 drifted 2.4 pt). That
@@ -74,7 +74,7 @@ jobs:
       # raw total exits 0 (the exit gate compares coverage's ROUNDED total) while
       # the banner prints "not reached" in the same green step, so a literal must
       # agree with BOTH comparators (mechanics (c) and (b), measured below). This
-      # tree's raw quotient is 92.83847, hence the literal 92.83. The agreement
+      # tree's raw quotient is 93.06830, hence the literal 93.06. The agreement
       # between the measurement line, the literal and the prose homes is ENFORCED,
       # not aspirational -- see
       # tests/test_agent_declared_commands.py::
@@ -137,7 +137,7 @@ jobs:
       # floor test imports it rather than re-deriving it, so the two cannot
       # disagree about what "fresh" means. A PR that adds well-covered
       # statements now goes RED here instead of silently loosening the ratchet.
-      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=92.83 tests && python scripts/check_coverage_slack.py --json cov.json
+      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=93.06 tests && python scripts/check_coverage_slack.py --json cov.json
 
   # The declared floor, RUN rather than inferred. #138: the packaging guard
   # proves the floor claim for tests/ + scripts/ by AST scan on ONE interpreter,
