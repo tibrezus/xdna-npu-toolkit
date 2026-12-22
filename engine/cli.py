@@ -169,7 +169,10 @@ def _compile_mode(args) -> bool:
 
 def cmd_bench(args):
     spec = resolve(args.model)
-    banner(args.model, args.backend)
+    json_out = getattr(args, "json", False)
+    verify = getattr(args, "verify", False)
+    if not json_out:
+        banner(args.model, args.backend)
     sizes = [int(s) for s in args.sizes.split(",")] if args.sizes else [1, 8, 32, 64]
     compiled = _compile_mode(args)
     sizes_csv = ",".join(str(s) for s in sizes)
@@ -177,7 +180,8 @@ def cmd_bench(args):
     if args.internal:
         # single-backend worker invoked by the parent: machine-readable rows
         # (JSON), never the table -- the table is the parent's to render (#168).
-        rows = bench.measure(make_backend, args.backend, spec, sizes, compiled)
+        rows = bench.measure(make_backend, args.backend, spec, sizes, compiled,
+                             verify=verify)
         for line in bench.rows_to_json(rows).splitlines():
             print(line)
         return
@@ -188,16 +192,31 @@ def cmd_bench(args):
     else:
         backends = [args.backend]
 
-    print(bench.HEADER)
-    print(bench.SEPARATOR)
+    if not json_out:
+        print(bench.HEADER)
+        print(bench.SEPARATOR)
+    all_rows = []
     for b in backends:
         if args.backend == "all":
             # subprocess for context isolation (one NPU backend per process)
-            rows = bench.run_subprocess(args.model, b, sizes_csv, compiled)
+            rows = bench.run_subprocess(args.model, b, sizes_csv, compiled,
+                                        verify=verify)
         else:
-            rows = bench.measure(make_backend, b, spec, sizes, compiled)
-        for line in bench.render_rows(rows):
-            print(line)
+            rows = bench.measure(make_backend, b, spec, sizes, compiled,
+                                 verify=verify)
+        all_rows.extend(rows)
+        if not json_out:
+            for line in bench.render_rows(rows):
+                print(line)
+        elif verify:
+            for r in rows:
+                if r.verify_cos_min is not None:
+                    print(f"verify {r.tag}: cos_min={r.verify_cos_min:.6f} "
+                          f"over {r.verify_texts} texts", file=sys.stderr)
+                    break
+    if json_out:
+        print(json.dumps(bench.report(spec, all_rows, args.backend, sizes,
+                                      compiled, verify), indent=2))
 
 
 def cmd_compile(args):
@@ -341,6 +360,12 @@ def build_parser():
     pb.add_argument("-m", "--model", default="qwen3-0.6b")
     pb.add_argument("-b", "--backend", default="cpu", choices=[*BACKENDS, "all"])
     pb.add_argument("--sizes", help="comma-separated batch sizes (default 1,8,32,64)")
+    pb.add_argument("--json", action="store_true",
+                    help="emit one JSON report document (schema xdna-embed-bench/1) "
+                         "instead of the table: rows carry samples + min/median/max spread")
+    pb.add_argument("--verify", action="store_true",
+                    help="also compute cos(backend, cpu) on a 4-text smoke batch "
+                         "(needs the CPU reference model available)")
     pb.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="benchmark the compiled (CUDA-graph) forward; rows are tagged "

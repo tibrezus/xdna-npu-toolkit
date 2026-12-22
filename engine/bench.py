@@ -13,7 +13,9 @@ reconstructs `BenchRow`s, and ONE renderer prints the table.
 from __future__ import annotations
 
 import json
+import math
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -23,6 +25,16 @@ from pathlib import Path
 from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
 
 SAMPLE = "dogs and cats play together in the sunny park on a warm afternoon"
+VERIFY_TEXTS = ("a dog runs in the park", "the cat sleeps on the sofa",
+                "machine learning on the NPU", "Paris is the capital of France")
+REPORT_SCHEMA = "xdna-embed-bench/1"
+REPORT_NOTES = (
+    "timings are from ONE session; never compare ms across sessions (#156)",
+    "ms_per_batch is the FASTEST of the samples; the spread fields carry min/median/max",
+    "a tag ending in +compiled is a torch.compile (CUDA-graph) row and is not "
+    "comparable with an eager row",
+    "verify_cos_min is min cos(backend, cpu) on the smoke batch when --verify was given",
+)
 HEADER = f"{'backend':<14} {'batch':>6} {'ms/text':>9} {'ms/batch':>9} {'dim':>5}"
 SEPARATOR = "-" * 47
 
@@ -37,6 +49,15 @@ class BenchRow:
     ms_per_batch: float | None = None
     dim: int | None = None
     unavailable: str = ""
+    # #180: sampling discipline + verification carried in the row itself, so
+    # the JSON report and the child protocol cannot lose them.
+    samples: int = 0
+    min_ms_per_batch: float | None = None
+    median_ms_per_batch: float | None = None
+    max_ms_per_batch: float | None = None
+    compiled: bool = False
+    verify_cos_min: float | None = None
+    verify_texts: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -46,7 +67,14 @@ class BenchRow:
         return cls(tag=d["tag"], batch=d.get("batch"),
                    ms_per_text=d.get("ms_per_text"),
                    ms_per_batch=d.get("ms_per_batch"), dim=d.get("dim"),
-                   unavailable=d.get("unavailable", ""))
+                   unavailable=d.get("unavailable", ""),
+                   samples=d.get("samples", 0),
+                   min_ms_per_batch=d.get("min_ms_per_batch"),
+                   median_ms_per_batch=d.get("median_ms_per_batch"),
+                   max_ms_per_batch=d.get("max_ms_per_batch"),
+                   compiled=d.get("compiled", False),
+                   verify_cos_min=d.get("verify_cos_min"),
+                   verify_texts=d.get("verify_texts", 0))
 
 
 def unavailable(tag: str, reason: str) -> BenchRow:
@@ -90,7 +118,36 @@ def rows_from_json(text: str) -> list[BenchRow]:
     return rows
 
 
-def measure(make_backend, b, spec, sizes, compiled: bool = False) -> list[BenchRow]:
+def cosine(a, b) -> float:
+    """Cosine similarity of two vectors as plain Python floats (stdlib only)."""
+    va = [float(x) for x in a]
+    vb = [float(x) for x in b]
+    num = sum(x * y for x, y in zip(va, vb))
+    da = math.sqrt(sum(x * x for x in va))
+    db = math.sqrt(sum(y * y for y in vb))
+    return 0.0 if da == 0.0 or db == 0.0 else num / (da * db)
+
+
+def verify_cos(make_backend, b: str, spec, eng):
+    """(min cos, n_texts) of backend `b` vs the cpu reference on VERIFY_TEXTS.
+
+    Deliberately does NOT catch: `measure` calls it inside its existing blind
+    try, so an unloadable backend or CPU reference becomes the unavailable row
+    with the reason and the blind-catch inventory stays exactly as documented."""
+    va = eng.embed(list(VERIFY_TEXTS))
+    if b == "cpu":
+        vb = va
+    else:
+        cpu = make_backend("cpu", spec)
+        if hasattr(cpu, "warmup"):
+            cpu.warmup()
+        vb = cpu.embed(list(VERIFY_TEXTS))
+    cos = [cosine(a, c) for a, c in zip(va, vb)]
+    return (min(cos) if cos else 0.0), len(VERIFY_TEXTS)
+
+
+def measure(make_backend, b, spec, sizes, compiled: bool = False,
+            verify: bool = False) -> list[BenchRow]:
     """Run `sizes` batches through backend `b` and return BenchRows.
 
     `make_backend` is the caller's factory (engine/cli.py passes its own
@@ -98,6 +155,7 @@ def measure(make_backend, b, spec, sizes, compiled: bool = False) -> list[BenchR
     try:
         eng = make_backend(b, spec, use_compile=compiled)
         eng.warmup()
+        vcos, vtexts = verify_cos(make_backend, b, spec, eng) if verify else (None, 0)
     # blind: benching a backend runs arbitrary model/init code; "unavailable"
     # is the row, the reason goes into the printed row itself
     except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
@@ -115,6 +173,7 @@ def measure(make_backend, b, spec, sizes, compiled: bool = False) -> list[BenchR
             eng.embed(texts)
             samples.append(time.time() - t0)
         dt = min(samples)
+        ms = [s * 1000 for s in samples]
         chosen = getattr(eng, "chosen", None) or getattr(eng, "name", b)
         tag = f"{b}->{chosen}" if b == "auto" and chosen else b
         if compiled:
@@ -122,12 +181,33 @@ def measure(make_backend, b, spec, sizes, compiled: bool = False) -> list[BenchR
             # and a benchmark that mixes them silently is worse than no data.
             tag += "+compiled"
         rows.append(BenchRow(tag=tag, batch=n, ms_per_text=dt * 1000 / n,
-                             ms_per_batch=dt * 1000, dim=eng.dim))
+                             ms_per_batch=dt * 1000, dim=eng.dim,
+                             samples=len(samples), min_ms_per_batch=min(ms),
+                             median_ms_per_batch=statistics.median(ms),
+                             max_ms_per_batch=max(ms), compiled=compiled,
+                             verify_cos_min=vcos, verify_texts=vtexts))
     return rows
 
 
+def report(spec, rows, backend: str, sizes, compiled: bool = False,
+           verify: bool = False) -> dict:
+    """The one machine-readable bench document (#180).
+
+    Schema pinned by tests/test_bench_report.py: `schema`, `model`, `request`,
+    `notes` (the honesty conventions travel with the numbers) and `rows`."""
+    return {
+        "schema": REPORT_SCHEMA,
+        "model": {"alias": spec.alias, "hf_id": spec.hf_id,
+                  "dim": spec.dim, "pooling": spec.pooling},
+        "request": {"backend": backend, "sizes": list(sizes),
+                    "compiled": bool(compiled), "verify": bool(verify)},
+        "notes": list(REPORT_NOTES),
+        "rows": [r.to_dict() for r in rows],
+    }
+
+
 def run_subprocess(model: str, backend: str, sizes_csv: str,
-                   compiled: bool = False) -> list[BenchRow]:
+                   compiled: bool = False, verify: bool = False) -> list[BenchRow]:
     """Run one (model, backend) combo in a fresh subprocess for context isolation.
 
     One NPU backend per process. Not because of a context-count limit (this box
@@ -148,6 +228,8 @@ def run_subprocess(model: str, backend: str, sizes_csv: str,
         # nested child agrees by construction.
         cmd.append("--compile")
         env["XDNA_TORCH_COMPILE"] = "1"
+    if verify:
+        cmd.append("--verify")
     try:
         out = subprocess.run(cmd, env=env, capture_output=True, text=True,  # noqa: S603 -- argv[0]=sys.executable (this interpreter), the rest argparse-built flags (model alias/backend validated upstream, sizes are ints re-joined from [int(s)...]) -- no caller string reaches a NEW binary; #99 timeout bound present
                              # parents[1], neither resolve() nor absolute(): no
