@@ -32,7 +32,7 @@ import sys
 import numpy as np
 import pytest
 
-from engine import cli, server as server_mod
+from engine import bench, cli, server as server_mod
 
 
 # --- helpers -------------------------------------------------------------------
@@ -347,21 +347,25 @@ def _completed(stdout="", stderr="", rc=0):
     return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
 
 
-def test_bench_worker_returns_only_data_rows(monkeypatch):
-    out = subprocess.CompletedProcess(
-        [], 0,
-        stdout="backend       batch   ms/text  ms/batch   dim\n"
-               "----...\n"
-               "cpu              1     0.500     0.500   384\n"
-               "cpu              8     0.600     4.800   384\n"
-               "\n",
-        stderr="")
-    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: out)
-    rows = cli._bench_one_subprocess("minilm", "cpu", "1,8")
-    assert rows == [
-        "cpu              1     0.500     0.500   384",
-        "cpu              8     0.600     4.800   384",
-    ], "header/separator/blank lines must be filtered out"
+def _row(tag, batch=2, dim=384):
+    return bench.BenchRow(tag=tag, batch=batch, ms_per_text=1.0,
+                          ms_per_batch=1.0 * batch, dim=dim)
+
+
+def test_bench_subprocess_reads_json_rows_not_the_printed_table(monkeypatch):
+    """#168: the child emits JSON rows; the parent reconstructs BenchRows.
+    NEGATIVE CONTROL: feed the old printed TABLE and the parse is a loud
+    protocol error (a row saying so), not a silent line-prefix filter."""
+    rows = [_row("cpu", 1), _row("cpu", 8)]
+    out = _completed(stdout=bench.rows_to_json(rows) + "\n")
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: out)
+    assert bench.run_subprocess("minilm", "cpu", "1,8") == rows
+
+    table = _completed(stdout="backend  batch  ms/text  ms/batch  dim\n"
+                              "cpu          1    0.500     0.500  384\n")
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: table)
+    got = bench.run_subprocess("minilm", "cpu", "1,8")
+    assert len(got) == 1 and got[0].unavailable.startswith("unreadable child output")
 
 
 def test_bench_worker_propagates_the_compile_mode(monkeypatch):
@@ -370,17 +374,17 @@ def test_bench_worker_propagates_the_compile_mode(monkeypatch):
 
     def fake_run(cmd, env=None, **kw):
         seen.append((cmd, env))
-        return _completed(stdout="cpu 1 0.5 0.5 384\n")
+        return _completed(stdout="")
 
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    cli._bench_one_subprocess("minilm", "cpu", "1", compiled=True)
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    bench.run_subprocess("minilm", "cpu", "1", compiled=True)
     cmd, env = seen[0]
     assert "--compile" in cmd, cmd
     assert "--internal" in cmd, cmd      # without it the child fans out again
     # forever: this is not style, the parent's whole subprocess-isolation design
     # depends on the child knowing it must run in-process (gate M21 survived).
     assert env["XDNA_TORCH_COMPILE"] == "1", env
-    cli._bench_one_subprocess("minilm", "cpu", "1", compiled=False)
+    bench.run_subprocess("minilm", "cpu", "1", compiled=False)
     cmd, env = seen[1]
     assert "--compile" not in cmd
     assert "XDNA_TORCH_COMPILE" not in env, "eager mode must not leak the env gate"
@@ -388,11 +392,21 @@ def test_bench_worker_propagates_the_compile_mode(monkeypatch):
 
 def test_bench_worker_failure_becomes_an_unavailable_row(monkeypatch):
     out = _completed(rc=3, stderr="Traceback ...\nRuntimeError: npu on fire\n")
-    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: out)
-    rows = cli._bench_one_subprocess("minilm", "npu", "1")
-    assert len(rows) == 1
-    assert rows[0].startswith("npu")
-    assert "unavailable" in rows[0] and "RuntimeError: npu on fire" in rows[0]
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: out)
+    rows = bench.run_subprocess("minilm", "npu", "1")
+    assert len(rows) == 1 and rows[0].tag == "npu"
+    line = bench.render_row(rows[0])
+    assert "unavailable" in line and "RuntimeError: npu on fire" in line
+
+
+def test_the_row_renderer_is_the_one_table_format():
+    """#168: ONE renderer prints both a measured row and an unavailable row;
+    the old code wrote the layout three times with two column widths (14 vs 10)."""
+    line = bench.render_row(_row("cpu", 8))
+    assert line == "cpu                 8     1.000       8.0   384"
+    miss = bench.render_row(bench.unavailable("npu", "no device"))
+    assert miss == "npu                 -         -         -  (unavailable: no device)"
+    assert bench.HEADER.startswith("backend"), bench.HEADER
 
 
 # --- bench: the command ---------------------------------------------------------
@@ -401,8 +415,8 @@ def test_bench_single_backend_runs_in_process(capsys, monkeypatch):
     monkeypatch.delenv("XDNA_TORCH_COMPILE", raising=False)
     factory, calls = backend_recorder()
     monkeypatch.setattr(cli, "make_backend", factory)
-    worker, wcalls = backend_recorder(["row-from-worker"])
-    monkeypatch.setattr(cli, "_bench_one_subprocess", worker)
+    worker, wcalls = backend_recorder([_row("cpu")])
+    monkeypatch.setattr(cli.bench, "run_subprocess", worker)
     rc, out, _ = run_main(capsys, ["bench", "-m", "minilm", "-b", "cpu",
                                    "--sizes", "2,4"])
     assert rc == 0
@@ -419,9 +433,9 @@ def test_bench_all_fans_out_one_subprocess_per_backend(capsys, monkeypatch):
 
     def fake_worker(model, backend, sizes_csv, compiled=False):
         calls.append((model, backend, sizes_csv, compiled))
-        return [f"row-{backend}"]
+        return [_row(f"row-{backend}")]
 
-    monkeypatch.setattr(cli, "_bench_one_subprocess", fake_worker)
+    monkeypatch.setattr(cli.bench, "run_subprocess", fake_worker)
     rc, out, _ = run_main(capsys, ["bench", "-m", "minilm", "-b", "all",
                                    "--sizes", "2,4"])
     assert rc == 0
@@ -436,8 +450,8 @@ def test_bench_all_skips_backends_the_machine_cannot_run(capsys, monkeypatch):
     """No accelerator + uncompiled model -> only cpu and auto are measured."""
     monkeypatch.setattr(cli, "gpu_available", lambda: False)
     calls = []
-    monkeypatch.setattr(cli, "_bench_one_subprocess",
-                        lambda m, b, s, compiled=False: calls.append(b) or [f"row-{b}"])
+    monkeypatch.setattr(cli.bench, "run_subprocess",
+                        lambda m, b, s, compiled=False: calls.append(b) or [_row(f"row-{b}")])
     rc, out, _ = run_main(capsys, ["bench", "-m", "some/org-x", "-b", "all"])
     assert rc == 0
     assert calls == ["cpu", "auto"], calls
@@ -448,12 +462,13 @@ def test_bench_internal_flag_is_the_parent_worker_mode(capsys, monkeypatch):
     """--internal (hidden) is how the parent bench re-exec drives ONE (model,
     backend) combo in-process: it must stay a single-backend, in-process run
     -- a worker that fanned back out into subprocesses would recurse forever.
+    It emits JSON ROWS (#168), never the table.
     """
     monkeypatch.delenv("XDNA_TORCH_COMPILE", raising=False)
     factory, calls = backend_recorder()
     monkeypatch.setattr(cli, "make_backend", factory)
-    worker, wcalls = backend_recorder(["row-from-worker"])
-    monkeypatch.setattr(cli, "_bench_one_subprocess", worker)
+    worker, wcalls = backend_recorder([_row("all")])
+    monkeypatch.setattr(cli.bench, "run_subprocess", worker)
     # `-b all` is the ONLY argument set that distinguishes the `if args.internal`
     # branch from the plain single-backend branch; with `-b cpu` the two paths
     # are identical, so the old invocation could not tell the guard removed
@@ -463,7 +478,10 @@ def test_bench_internal_flag_is_the_parent_worker_mode(capsys, monkeypatch):
     assert rc == 0
     assert len(calls) == 1 and calls[0][0] == "all", calls
     assert wcalls == [], "an internal worker must never re-fan-out into subprocesses"
-    assert "all" in out
+    # the child protocol is JSON rows, not the printed table
+    rows = bench.rows_from_json(out)
+    assert [r.tag for r in rows] == ["all"], rows
+    assert "backend" not in out, "the internal worker must not print the table header"
 
 
 def test_bench_compiled_rows_are_tagged(capsys, monkeypatch):

@@ -10,8 +10,6 @@
 from __future__ import annotations
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -25,16 +23,8 @@ from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu
                         compile_requested, npu_device_node)
 from .npu_geometry import NPU_BATCH
 from xdna_npu.errors import XdnaToolkitError
-from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
 from xdna_npu.validate import Status, memlock_check
-
-# Bound for the re-exec'd bench worker (`_bench_one_subprocess`). The child
-# loads torch + backend and runs the size sweep -- the same workload class as
-# runner.py's model runs. The NUMBER is not repeated here: it is MODEL_RUN_TIMEOUT
-# from xdna_npu/timeouts.py, the one home for cross-module bounds (an earlier
-# local copy claimed to "borrow" runner.py's 300 while duplicating the value --
-# a second home for one fact, #99 review). Without a bound a wedged backend
-# hangs `xdna-embed bench -b all` forever with no row and no diagnosis (#99).
+from . import bench
 
 from xdna_npu.ansi import BOLD, CYAN, DIM, GREEN, RED, YELLOW
 from xdna_npu.ansi import c as _c  # the one colour vocabulary (#98)
@@ -173,108 +163,37 @@ def _compile_mode(args) -> bool:
     return bool(args.use_compile)
 
 
-def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
-                          compiled: bool = False) -> list[str]:
-    """Run one (model, backend) combo in a fresh subprocess for context isolation.
-
-    One NPU backend per process. Not because of a context-count limit (this
-    box registers 24 xclbins / 96 hw_contexts at once, measured — see
-    `iron/results/npu-capability-coverage.md`) but because a warm NPU process
-    carries compiled-kernel and device state that would contaminate the next
-    combo's measurement. Each combo gets its own process.
-    """
-    # subprocess is imported at module scope so the launch is stubbable in
-    # tests (same reasoning as ioctl.find_device_node's module-scope glob).
-    py = sys.executable
-    cmd = [py, "-m", "engine.cli", "bench",
-           "-m", model, "-b", backend, "--sizes", sizes_csv, "--internal"]
-    # inherit the same env the parent runs with (sys.path etc. set by wrappers)
-    env = os.environ.copy()
-    if compiled:
-        # the mode travels as a flag on the child's argv (it is a bench subcommand
-        # arg), plus the env var so any nested child agrees by construction.
-        cmd.append("--compile")
-        env["XDNA_TORCH_COMPILE"] = "1"
-    try:
-        out = subprocess.run(cmd, env=env, capture_output=True, text=True,  # noqa: S603 -- argv[0]=sys.executable (this interpreter), the rest argparse-built flags (model alias/backend validated upstream, sizes are ints re-joined from [int(s)...]) -- no caller string reaches a NEW binary; #99 timeout bound present
-                             # parents[1], neither resolve() nor absolute(): no
-                             # symlink resolution, no normpath -- same decision
-                             # as the _frozen_seam sys.path entry.
-                             cwd=Path(__file__).parents[1],
-                             timeout=MODEL_RUN_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        # Same shape as the unavailable rows below: a hung backend must cost a
-        # diagnosable table row, not a hang or a traceback (#99).
-        return [f"{backend:<10} {'-':>6} {'-':>9} {'-':>9}  "
-                f"unavailable (no answer in {MODEL_RUN_TIMEOUT}s -- "
-                "hung backend?)"]
-    rows = [ln for ln in out.stdout.splitlines()
-            if ln.strip() and not ln.startswith(("backend", "---"))]
-    if not rows and out.returncode != 0:
-        avail = f"(stderr: {out.stderr.strip().splitlines()[-1][:50]})"
-        rows = [f"{backend:<10} {'-':>6} {'-':>9} {'-':>9}  unavailable {avail}"]
-    return rows
-
-
 def cmd_bench(args):
     spec = resolve(args.model)
     banner(args.model, args.backend)
     sizes = [int(s) for s in args.sizes.split(",")] if args.sizes else [1, 8, 32, 64]
-    sample = "dogs and cats play together in the sunny park on a warm afternoon"
-    print(f"{'backend':<14} {'batch':>6} {'ms/text':>9} {'ms/batch':>9} {'dim':>5}")
-    print("-" * 47)
-
     compiled = _compile_mode(args)
+    sizes_csv = ",".join(str(s) for s in sizes)
+
     if args.internal:
-        # single-backend worker invoked by the parent; runs in-process.
-        backends = [args.backend]
-    elif args.backend == "all":
+        # single-backend worker invoked by the parent: machine-readable rows
+        # (JSON), never the table -- the table is the parent's to render (#168).
+        rows = bench.measure(make_backend, args.backend, spec, sizes, compiled)
+        for line in bench.rows_to_json(rows).splitlines():
+            print(line)
+        return
+
+    if args.backend == "all":
         backends = ["cpu"] + (["gpu"] if gpu_available() else []) \
             + (["npu"] if spec.npu is not None else []) + ["auto"]
     else:
         backends = [args.backend]
 
-    sizes_csv = ",".join(str(s) for s in sizes)
+    print(bench.HEADER)
+    print(bench.SEPARATOR)
     for b in backends:
-        if args.internal or args.backend not in ("all",):
-            # in-process path (single backend)
-            for row in _bench_one_inproc(b, spec, sizes, sample, compiled):
-                print(row)
+        if args.backend == "all":
+            # subprocess for context isolation (one NPU backend per process)
+            rows = bench.run_subprocess(args.model, b, sizes_csv, compiled)
         else:
-            # subprocess for isolation
-            for row in _bench_one_subprocess(args.model, b, sizes_csv, compiled):
-                print(row)
-
-
-def _bench_one_inproc(b, spec, sizes, sample, compiled: bool = False):
-    rows = []
-    try:
-        eng = make_backend(b, spec, use_compile=compiled)
-        eng.warmup()
-    # blind: benching a backend runs arbitrary model/init code; "unavailable"
-    # is the row, the reason goes into the printed row itself
-    except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-        return [f"{b:<14} {'-':>6} {'-':>9} {'-':>9}  (unavailable: {str(e)[:30]})"]
-    for n in sizes:
-        texts = [sample] * n
-        warm = 4 if n <= 8 else 2
-        for _ in range(warm):
-            eng.embed(texts)
-        iters = max(3, 40 // max(n, 1))
-        samples = []
-        for _ in range(iters):
-            t0 = time.time()
-            eng.embed(texts)
-            samples.append(time.time() - t0)
-        dt = min(samples)
-        chosen = getattr(eng, "chosen", None) or getattr(eng, "name", b)
-        tag = f"{b}->{chosen}" if b == "auto" and chosen else b
-        if compiled:
-            # tag the mode: a compiled row is not comparable with an eager row
-            # and a benchmark that mixes them silently is worse than no data.
-            tag += "+compiled"
-        rows.append(f"{tag:<14} {n:>6} {dt*1000/n:>9.3f} {dt*1000:>9.1f} {eng.dim:>5}")
-    return rows
+            rows = bench.measure(make_backend, b, spec, sizes, compiled)
+        for line in bench.render_rows(rows):
+            print(line)
 
 
 def cmd_list(args):
