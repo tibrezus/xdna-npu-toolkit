@@ -168,7 +168,7 @@ def _pin_arms(monkeypatch, ml: int = -1, pacman: bool = True) -> None:
     Coverage of production lines must not depend on whether the machine happens
     to have pacman or unlimited memlock installed.
     """
-    monkeypatch.setattr(validate, "_memlock_limit", lambda: ml)
+    monkeypatch.setattr(validate, "memlock_limit", lambda: ml)
     monkeypatch.setattr(validate, "_pacman_installed", lambda pkg: pacman)
     monkeypatch.setattr(validate.shutil, "which",
                         lambda n: "/usr/bin/xrt-smi" if n == "xrt-smi" else None)
@@ -235,12 +235,12 @@ def test_memlock_limit_degrades_to_unknown(monkeypatch):
         raise OSError("getrlimit refused")
 
     monkeypatch.setattr("resource.getrlimit", refuse)
-    assert validate._memlock_limit() == -2
+    assert validate.memlock_limit() == -2
 
     # the other reachable arm: the stdlib module itself absent
     import sys
     monkeypatch.setitem(sys.modules, "resource", None)  # `import resource` -> ImportError
-    assert validate._memlock_limit() == -2
+    assert validate.memlock_limit() == -2
 
 
 # ─── S607 (#96): $PATH must not decide which binary runs ────────────────────
@@ -321,7 +321,7 @@ def test_all_four_memlock_arms_are_walked(monkeypatch):
     between covered and uncovered with ZERO code change -- the dev box has
     unlimited memlock, the CI container has 64 MiB -- so the statement count
     differed (local 90.90 %, CI 91.06 %) and no single coverage floor could be
-    fresh on both. Pinning _memlock_limit per arm covers all FOUR on EVERY
+    fresh on both. Pinning memlock_limit per arm covers all FOUR on EVERY
     machine, which is the precondition #134's slack detector needs."""
     seen = {}
     for ml in (-1, -2, 512 * 1024 * 1024, 8 * 1024 * 1024):

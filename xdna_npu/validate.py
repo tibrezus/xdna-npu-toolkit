@@ -36,7 +36,11 @@ class Check:
     hint: str = ""
 
 
-def _memlock_limit() -> int:
+# XRT mmaps 64MiB+ DMA buffers; >= 256 MiB is enough for typical workloads.
+MEMLOCK_PASS_BYTES = 256 * 1024 * 1024
+
+
+def memlock_limit() -> int:
     """Current RLIMIT_MEMLOCK (soft) in BYTES. Returns -1 if unlimited, -2 if unknown."""
     try:
         import resource
@@ -48,6 +52,28 @@ def _memlock_limit() -> int:
         # or the syscall refusing (OSError). -2 is the "could not conclude"
         # contract -- validate renders it as a WARN, never a FAIL (#101).
         return -2
+
+
+def memlock_check() -> Check:
+    """The ONE memlock assessment (#165): `xdna-npu validate` appends it and
+    `xdna-embed info` prints it.
+
+    Before #165 the threshold had two homes with two answers: validate passed at
+    >= 256 MiB while `xdna-embed info` called any finite limit a shortfall
+    ("UNLIMITED needed"). The engine now reads this Check instead."""
+    ml = memlock_limit()  # bytes, or -1 unlimited, -2 unknown
+    if ml == -1:
+        return Check("memlock (RLIMIT_MEMLOCK)", Status.PASS, "unlimited")
+    if ml == -2:
+        return Check("memlock (RLIMIT_MEMLOCK)", Status.WARN,
+                     "could not read; XRT mmap may fail with EAGAIN")
+    if ml >= MEMLOCK_PASS_BYTES:  # >=256 MiB: enough for typical workloads
+        return Check("memlock (RLIMIT_MEMLOCK)", Status.PASS,
+                     f"{ml // 1024 // 1024} MiB")
+    return Check("memlock (RLIMIT_MEMLOCK)", Status.FAIL,
+                 f"{ml // 1024 // 1024} MiB ({ml} bytes) -- too low; "
+                 "XRT mmap of DMA buffers fails with EAGAIN",
+                 "Run `sudo xdna-npu enable` to install /etc/security/limits.d/99-amd-npu.conf, then re-login.")
 
 
 def _pacman_installed(pkg: str) -> bool | None:
@@ -264,20 +290,7 @@ def validate_stack(dev: NpuDevice) -> list[Check]:
                             "Arch: `sudo pacman -S xrt-plugin-amdxdna`."))
 
     # 6. memlock limit -- the single most common NPU runtime blocker.
-    #    XRT mmaps 64MiB+ DMA buffers; needs effectively unlimited memlock.
-    ml = _memlock_limit()  # bytes, or -1 unlimited, -2 unknown
-    if ml == -1:
-        checks.append(Check("memlock (RLIMIT_MEMLOCK)", Status.PASS, "unlimited"))
-    elif ml == -2:
-        checks.append(Check("memlock (RLIMIT_MEMLOCK)", Status.WARN,
-                            "could not read; XRT mmap may fail with EAGAIN"))
-    elif ml >= 256 * 1024 * 1024:  # >=256 MiB: enough for typical workloads
-        checks.append(Check("memlock (RLIMIT_MEMLOCK)", Status.PASS,
-                            f"{ml // 1024 // 1024} MiB"))
-    else:
-        checks.append(Check("memlock (RLIMIT_MEMLOCK)", Status.FAIL,
-                            f"{ml // 1024 // 1024} MiB ({ml} bytes) -- too low; "
-                            "XRT mmap of DMA buffers fails with EAGAIN",
-                            "Run `sudo xdna-npu enable` to install /etc/security/limits.d/99-amd-npu.conf, then re-login."))
+    #    One assessment (`memlock_check`, #165): the threshold is not restated here.
+    checks.append(memlock_check())
 
     return checks

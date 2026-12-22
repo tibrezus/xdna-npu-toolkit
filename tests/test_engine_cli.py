@@ -541,17 +541,20 @@ def _run_info(capsys, monkeypatch, tmp_path, limit, node=True):
 
 
 def test_info_reports_unlimited_memlock_as_ok(capsys, monkeypatch, tmp_path):
+    """#165: info prints the SAME assessment `xdna-npu validate` computes
+    (xdna_npu.validate#memlock_check), in validate's PASS/FAIL/WARN vocabulary."""
     import resource
     rc, out, _ = _run_info(capsys, monkeypatch, tmp_path,
                            (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
     assert rc == 0
-    assert "memlock" in out and "OK" in out
+    assert "memlock" in out and "[PASS]" in out and "unlimited" in out
 
 
 def test_info_reports_a_memlock_shortfall(capsys, monkeypatch, tmp_path):
     rc, out, _ = _run_info(capsys, monkeypatch, tmp_path, (65536, -1))
     assert rc == 0
-    assert "UNLIMITED needed" in out
+    # the validate wording (>=256 MiB passes there): a 64 KiB limit FAILs
+    assert "[FAIL]" in out and "too low" in out
 
 
 def test_info_survives_a_failing_memlock_probe(capsys, monkeypatch, tmp_path):
@@ -562,7 +565,7 @@ def test_info_survives_a_failing_memlock_probe(capsys, monkeypatch, tmp_path):
     # BOTH halves of the claim: the field is REPORTED AS UNREADABLE (swallowing
     # it silently would leave a reader believing the line had read fine), AND
     # the report continued to the end.
-    assert "memlock      : unreadable (OSError)" in out, out
+    assert "[WARN]" in out and "could not read" in out, out
     assert "compiled NPU models:" in out, out
 
 

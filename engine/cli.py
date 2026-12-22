@@ -24,6 +24,7 @@ from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu
                         AutoBackend, compile_requested, NPU_BATCH, npu_device_node)
 from xdna_npu.errors import XdnaToolkitError
 from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
+from xdna_npu.validate import Status, memlock_check
 
 # Bound for the re-exec'd bench worker (`_bench_one_subprocess`). The child
 # loads torch + backend and runs the size sweep -- the same workload class as
@@ -310,18 +311,15 @@ def cmd_info(args):
     # Accelerator (the #25 path: integrated Radeon via torch's ROCm/HIP build)
     gname = gpu_name()
     print(f"  accelerator  : {_c(gname, GREEN) if gname else _c('none visible to torch', RED)}")
-    # memlock (needed for NPU access)
-    try:
-        import resource
-        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-        ok = (soft == resource.RLIM_INFINITY or soft == -1)
-        print(f"  memlock      : {soft}  {_c('OK', GREEN) if ok else _c('UNLIMITED needed (run under login shell / pam_limits)', YELLOW)}")
-
-    except (ImportError, OSError) as exc:
-        # Narrow (#101): the reachable failures are the stdlib import and the
-        # syscall. Report the gap instead of silently dropping the line -- an
-        # info command that hides the field reads like a field that read fine.
-        print(f"  memlock      : unreadable ({type(exc).__name__})")
+    # memlock (needed for NPU access) -- the SAME assessment `xdna-npu validate`
+    # reports, from ONE home (#165: xdna_npu.validate#memlock_check). Before
+    # #165 this line re-read RLIMIT_MEMLOCK with its own criterion ("UNLIMITED
+    # needed") while validate passed at >=256 MiB, so the two CLIs disagreed on
+    # the same machine; there is no getrlimit call in engine/ any more.
+    ml = memlock_check()
+    ml_col = {Status.PASS.value: GREEN, Status.WARN.value: YELLOW,
+              Status.FAIL.value: RED}.get(ml.status.value, "")
+    print(f"  memlock      : {ml.detail}  {_c(f'[{ml.status.value}]', ml_col)}")
     print()
     print("  compiled NPU models:")
     for s in REGISTRY.values():

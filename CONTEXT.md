@@ -31,17 +31,18 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
 | `engine/backends.py` | 673 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
 | `engine/server.py` | 425 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
-| `engine/cli.py` | 414 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `engine/cli.py` | 412 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
 | `xdna_npu/detect.py` | 222 | `detect()` → `NpuDevice` | mixed — the result dataclass has 13 fields (`detect.py:58-72`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
-| `xdna_npu/validate.py` | 283 | `validate_stack(dev)` → `list[Check]`, `Status` | deep |
+| `xdna_npu/validate.py` | 296 | `validate_stack(dev)` → `list[Check]`, `Status`, `memlock_check`, `MEMLOCK_PASS_BYTES` | deep — the memlock assessment has ONE home here (#165) |
+| `xdna_npu/machine.py` | 73 | `MachineReport`, `machine_report`, `device_dict`, `check_dict`, `verdict_dict` | deep — one detection pass for `doctor`, plus its JSON document (#165) |
 | `xdna_npu/verdict.py` | 196 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 194 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 310 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
 | `xdna_npu/runner.py` | 528 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 357 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/cli.py` | 356 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
 
@@ -117,6 +118,12 @@ for one thing, that is recorded, not smoothed over.
   #110 review, where the old seen-but-malformed-stays-quiet behaviour returned
   `error=""` (the #95 defect through a second door); an inconclusive EP probe
   (zero markers) says so in `EpProbe.messages`.
+
+- **machine report** — the value `xdna_npu/machine.py#machine_report` returns:
+  one `detect()` pass plus the `validate_stack` checks and `assess` verdict for
+  that same device. `xdna-npu doctor` renders it (text, or ONE JSON document
+  with `device`/`checks`/`verdict`); the commands are renderers, not composers
+  of other commands (#165).
 
 ## Config vocabulary (one concept, two dialects)
 
@@ -205,6 +212,8 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    `engine/backends.py`'s `xdna_npu.errors` (`StackNotReadyError`, item 6, #101),
    `engine/cli.py`'s `xdna_npu.ansi` (item 2, #98),
    `engine/cli.py`'s `xdna_npu.errors` (`XdnaToolkitError`, item 6, #101),
+   `engine/cli.py`'s `xdna_npu.validate` (`Status`, `memlock_check`: the memlock
+   verdict `info` prints is validate's own, #165),
    and `engine/cli.py`'s `xdna_npu.timeouts` (this item). An ordinal for
    that list went stale the moment #98 added an edge, and again when #101
    added two — which is why it is written as a set. Single-site bounds
