@@ -432,7 +432,7 @@ def test_bench_all_fans_out_one_subprocess_per_backend(capsys, monkeypatch):
     monkeypatch.delenv("XDNA_TORCH_COMPILE", raising=False)
     calls = []
 
-    def fake_worker(model, backend, sizes_csv, compiled=False):
+    def fake_worker(model, backend, sizes_csv, compiled=False, verify=False):
         calls.append((model, backend, sizes_csv, compiled))
         return [_row(f"row-{backend}")]
 
@@ -452,7 +452,7 @@ def test_bench_all_skips_backends_the_machine_cannot_run(capsys, monkeypatch):
     monkeypatch.setattr(cli, "gpu_available", lambda: False)
     calls = []
     monkeypatch.setattr(cli.bench, "run_subprocess",
-                        lambda m, b, s, compiled=False: calls.append(b) or [_row(f"row-{b}")])
+                        lambda m, b, s, compiled=False, verify=False: calls.append(b) or [_row(f"row-{b}")])
     rc, out, _ = run_main(capsys, ["bench", "-m", "some/org-x", "-b", "all"])
     assert rc == 0
     assert calls == ["cpu", "auto"], calls

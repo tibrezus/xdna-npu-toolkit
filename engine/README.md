@@ -22,6 +22,7 @@ xdna-embed compile google-bert/bert-base-uncased
 # benchmark / inspect
 xdna-embed bench -m minilm -b all
 xdna-embed bench -m minilm -b gpu --compile   # fused CUDA-graph forward (see "Compile mode")
+xdna-embed bench -m minilm -b all --json --verify   # one machine-readable report + cos vs cpu
 xdna-embed list        # which models have compiled NPU kernels
 xdna-embed info        # NPU device + backend status
 ```
@@ -145,6 +146,17 @@ npu             64     3.03      193.6   384
 auto->cpu       64     1.26       80.9   384   <- no accelerator in that env
 gpu             64     0.96       61.5   384   <- eager, with a HIP torch build (#25)
 ```
+
+Every measured row now records its sampling discipline: `samples` (iterations),
+`min_ms_per_batch` / `median_ms_per_batch` / `max_ms_per_batch`, and the
+`compiled` flag. `--json` turns the whole run into ONE document with schema
+`xdna-embed-bench/1` (`model`, `request`, `notes`, `rows`); `--verify` adds
+`verify_cos_min` — the minimum cosine between the backend and the CPU reference
+across a 4-text smoke batch — and the report's `notes` carry the honesty
+conventions (one session only, no cross-session ms comparisons, `+compiled` rows
+are not comparable with eager rows). A ready-made issue template
+(`.github/ISSUE_TEMPLATE/benchmark-report.md`) accepts the pasted document
+without hand-editing.
 
 The `gpu` row is the **eager** forward from an earlier run; under `--compile` the same
 backend measures **0.65 ms/text at batch 64** (see "Compile mode" below), so 0.65 is
