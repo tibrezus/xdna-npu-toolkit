@@ -5,6 +5,7 @@ Usage:
     xdna-npu detect      NPU hardware detection only
     xdna-npu validate    Stack checks (driver/fw/XRT/plugin/memlock)
     xdna-npu enable      Apply the memlock + power-mode fixes (needs root)
+    xdna-npu probe       Live probes + recorded capability facts for this box
     xdna-npu status      One-line machine-readable status
 """
 
@@ -26,6 +27,7 @@ from .runner import (EmbedConfig, MODELS_DIR_ENV, default_models_dir,
                      run_on_cpu, run_on_npu, status as runner_status)
 from .enable import enable
 from .machine import check_dict, device_dict, machine_report
+from .probe import probe_report
 from .validate import validate_stack
 from .verdict import assess
 
@@ -274,6 +276,23 @@ def cmd_embed_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_probe(args: argparse.Namespace) -> int:
+    rep = probe_report()
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+        return 1 if rep.failed else 0
+    _box("Capability probe")
+    sym = {"pass": "✓", "fail": "✗", "unavailable": "·"}
+    for p in rep.probes:
+        color = GREEN if p.status == "pass" else (RED if p.status == "fail" else YELLOW)
+        print(f"  {_c(sym[p.status], color)} {_c(f'[{p.status}]', color)} {p.id}  "
+              f"({p.source})")
+        print(f"      {p.detail}")
+        if p.reason:
+            print(f"      {_c('→ ' + p.reason, YELLOW)}")
+    return 1 if rep.failed else 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     dev = detect()
     v = assess(dev)
@@ -344,6 +363,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--device", default="phx", help="NPU target: phx (XDNA1) or stx (XDNA2)")
     sp.add_argument("--python", help="path to a Python 3.12 interpreter (NPU mode)")
     sp.set_defaults(func=cmd_embed_run)
+
+    sp = sub.add_parser("probe", help="what works on this box, and why not (live + recorded)")
+    add_common(sp)
+    sp.set_defaults(func=cmd_probe)
 
     sp = sub.add_parser("status", help="one-line machine-readable status")
     sp.set_defaults(func=cmd_status)

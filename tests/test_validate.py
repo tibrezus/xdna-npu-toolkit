@@ -7,7 +7,8 @@ import stat
 
 
 from xdna_npu.detect import NpuDevice
-from xdna_npu import detect, validate
+from xdna_npu import detect, enable as enable_mod, validate
+from xdna_npu.validate import Status
 
 GOOD_VERSION = ("XRT build version: 2.25.0\nPID: 1\n"
                 "  Version              : 2.25.0\n  Branch               : makepkg\n")
@@ -169,6 +170,7 @@ def _pin_arms(monkeypatch, ml: int = -1, pacman: bool = True) -> None:
     to have pacman or unlimited memlock installed.
     """
     monkeypatch.setattr(validate, "memlock_limit", lambda: ml)
+    monkeypatch.setattr(validate, "memlock_dropin_installed", lambda: False)
     monkeypatch.setattr(validate, "_pacman_installed", lambda pkg: pacman)
     monkeypatch.setattr(validate.shutil, "which",
                         lambda n: "/usr/bin/xrt-smi" if n == "xrt-smi" else None)
@@ -334,6 +336,32 @@ def test_all_four_memlock_arms_are_walked(monkeypatch):
     assert "512" not in seen[-2].detail
     low = seen[8 * 1024 * 1024]
     assert low.status.name == "FAIL" and "8 MiB" in low.detail and low.hint
+
+
+def test_memlock_low_with_dropin_installed_reports_a_relogin_hint(monkeypatch):
+    """#177: limits.d is read at login, so a drop-in that is ALREADY on disk
+    while this session's limit is still low is the re-login case -- the hint
+    must say so instead of telling the user to run `enable` again."""
+    monkeypatch.setattr(validate, "memlock_limit", lambda: 8 * 1024 * 1024)
+    monkeypatch.setattr(validate, "memlock_dropin_installed", lambda: True)
+    chk = validate.memlock_check()
+    assert chk.status is Status.FAIL
+    assert "NOT active in this session" in chk.hint and "re-login" in chk.hint
+    assert "sudo xdna-npu enable" not in chk.hint
+    monkeypatch.setattr(validate, "memlock_dropin_installed", lambda: False)
+    chk = validate.memlock_check()
+    assert "sudo xdna-npu enable" in chk.hint
+
+
+def test_memlock_dropin_probe_uses_the_enable_path(monkeypatch):
+    """The probe and `enable` name the same drop-in path (one home for the
+    fact); a host without the file answers absent."""
+    assert validate.MEMLOCK_DROPIN == enable_mod.LIMITS_DROPIN
+    assert validate.MEMLOCK_DROPIN.endswith("99-amd-npu.conf")
+    monkeypatch.setattr(validate.os.path, "exists", lambda p: p == validate.MEMLOCK_DROPIN)
+    assert validate.memlock_dropin_installed() is True
+    monkeypatch.setattr(validate.os.path, "exists", lambda p: False)
+    assert validate.memlock_dropin_installed() is False
 
 
 def test_pacman_absent_answers_false_not_unknown(monkeypatch, tmp_path):

@@ -42,14 +42,16 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/detect.py` | 222 | `detect()` → `NpuDevice` | mixed — the result dataclass has 13 fields (`detect.py:58-72`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
 | `xdna_npu/timeouts.py` | 49 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT`, `COMPILE_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
-| `xdna_npu/validate.py` | 296 | `validate_stack(dev)` → `list[Check]`, `Status`, `memlock_check`, `MEMLOCK_PASS_BYTES` | deep — the memlock assessment has ONE home here (#165) |
+| `xdna_npu/validate.py` | 309 | `validate_stack(dev)` → `list[Check]`, `Status`, `memlock_check`, `memlock_dropin_installed`, `MEMLOCK_PASS_BYTES`, `MEMLOCK_DROPIN` | deep — the memlock assessment has ONE home here (#165); a drop-in present while this session's limit is still low is the re-login case (#177) |
 | `xdna_npu/machine.py` | 73 | `MachineReport`, `machine_report`, `device_dict`, `check_dict`, `verdict_dict` | deep — one detection pass for `doctor`, plus its JSON document (#165) |
 | `xdna_npu/verdict.py` | 196 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 194 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
 | `xdna_npu/embed.py` | 238 | `probe_ep`, `EpProbe`, `marker_payload`, `MARKER_*`, `AMD_PKGS`, `AMD_INDEX` | moderate — the EP probe + the subprocess marker protocol's one home; the interpreter/site-packages probes moved to `xdna_npu/stack.py` (#169) and are re-exported here |
 | `xdna_npu/stack.py` | 148 | `StackFacts`, `stack_facts`, `find_python312`, `site_packages_of`, `lib_dirs`, `ep_env`, `custom_op_lib` | deep — ONE fact set for "is the AMD VitisAI stack ready?" with the two named gates (`ep_probeable` / `installed`); `ep_env(site)` takes the site its caller already probed (#169) |
 | `xdna_npu/runner.py` | 530 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
-| `xdna_npu/cli.py` | 356 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/cli.py` | 379 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
+| `xdna_npu/capabilities.py` | 77 | `Capability`, `CAPABILITIES`, `render_matrix` | deep — the recorded XDNA 1 capability facts; every entry carries the exact evidence line its frozen record must still contain, and `render_matrix` is the one source of `docs/capability-matrix.md` (#177) |
+| `xdna_npu/probe.py` | 118 | `ProbeResult`, `ProbeReport`, `probe_report` | deep — `xdna-npu probe`: live device/memlock probes with reasons plus the recorded capability rows for the detected generation; never blends the two (`source` is `live` or the record path) (#177) |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
 
