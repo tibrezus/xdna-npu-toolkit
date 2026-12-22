@@ -19,7 +19,7 @@ from . import __version__
 from .ansi import BLUE, BOLD, GREEN, RED, YELLOW
 from .ansi import c as _c  # the one colour vocabulary (#98)
 from .detect import detect
-from .embed import AMD_INDEX, INSTALL_TIMEOUT, probe_ep
+from .embed import AMD_INDEX, AMD_PKGS, INSTALL_TIMEOUT, probe_ep
 from .errors import XdnaToolkitError
 from .export_model import export_to_onnx
 from .runner import (EmbedConfig, MODELS_DIR_ENV, default_models_dir,
@@ -176,7 +176,7 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
            AMD_INDEX,
            "--index-strategy", "unsafe-best-match"] if uv \
         else [py, "-m", "pip", "install", "--extra-index-url", AMD_INDEX]
-    print(f"  Installing: {', '.join(['numpy<2'] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS)}")
+    print(f"  Installing: {', '.join(['numpy<2'] + AMD_PKGS)}")
     # subprocess.run is the package's ONE launch API (the AST guard and the
     # test stubs assume it). Honest note: .call would be exactly as safe --
     # measured, CPython's call also kills and reaps the child on TimeoutExpired
@@ -188,7 +188,7 @@ def cmd_embed_setup(args: argparse.Namespace) -> int:
     # `embed-setup` that can hang forever.
     try:
         rc = subprocess.run(  # noqa: S603 -- installer resolved via shutil.which + pinned AMD_PKGS/numpy<2 package list (module constants): the operator's own `pip install`, no attacker-fed argv
-            pip + ["numpy<2"] + __import__('xdna_npu.embed', fromlist=['AMD_PKGS']).AMD_PKGS,
+            pip + ["numpy<2"] + AMD_PKGS,
             timeout=INSTALL_TIMEOUT).returncode
     except subprocess.TimeoutExpired:
         print(_c(f"  ✗ install failed: {installer} did not finish within {INSTALL_TIMEOUT}s "

@@ -44,8 +44,9 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/machine.py` | 73 | `MachineReport`, `machine_report`, `device_dict`, `check_dict`, `verdict_dict` | deep — one detection pass for `doctor`, plus its JSON document (#165) |
 | `xdna_npu/verdict.py` | 196 | `assess(dev)` → `Verdict` | deep |
 | `xdna_npu/enable.py` | 194 | `enable`, `set_power_mode`, `install_memlock_limits` | deep |
-| `xdna_npu/embed.py` | 310 | `probe_ep`, `EpProbe`, `ep_env`, `site_packages_of`, `marker_payload`, `MARKER_*`, `AMD_PKGS` | moderate — `find_python312` / `cpu_python_with_transformers` are public: they are used across modules (#84); the `MARKER_*` constants + `marker_payload` are the subprocess marker protocol's one home (see vocabulary) |
-| `xdna_npu/runner.py` | 528 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
+| `xdna_npu/embed.py` | 238 | `probe_ep`, `EpProbe`, `marker_payload`, `MARKER_*`, `AMD_PKGS`, `AMD_INDEX` | moderate — the EP probe + the subprocess marker protocol's one home; the interpreter/site-packages probes moved to `xdna_npu/stack.py` (#169) and are re-exported here |
+| `xdna_npu/stack.py` | 148 | `StackFacts`, `stack_facts`, `find_python312`, `site_packages_of`, `lib_dirs`, `ep_env`, `custom_op_lib` | deep — ONE fact set for "is the AMD VitisAI stack ready?" with the two named gates (`ep_probeable` / `installed`); `ep_env(site)` takes the site its caller already probed (#169) |
+| `xdna_npu/runner.py` | 530 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
 | `xdna_npu/cli.py` | 356 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
@@ -130,6 +131,11 @@ for one thing, that is recorded, not smoothed over.
   with `device`/`checks`/`verdict`); the commands are renderers, not composers
   of other commands (#165).
 
+- **stack facts** — the value `xdna_npu/stack.py#stack_facts` returns: one probe
+  of the 3.12 interpreter and its site-packages, then the booleans the two
+  consumers gate on (`ep_probeable` for the EP probe, `installed` for running a
+  compiled model). The gates stay different; the facts have ONE home (#169).
+
 ## Config vocabulary (one concept, two dialects)
 
 Deliberately *not* unified — the frozen side cannot be edited (ADR-0001) — but
@@ -191,13 +197,18 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    that follow-up would need its own issue). `ansi.py` is stdlib-only; no cycle (still:
    `xdna_npu` imports nothing from `engine`), and `tests/test_ansi.py` pins the order,
    the single home (AST scan) and the shared function identity.
-3. "Is the AMD VitisAI stack installed?" has **three** answers with **different
-   criteria**: `xdna_npu/embed.py` `probe_ep` checks `site` + `voe` only (it wants
-   one actionable message); `xdna_npu/runner.py`'s `__main__` demo checks
-   `ryzenai_dynamic_dispatch`. The dead `is_stack_installed` (all three dirs) was
-   deleted under #84 — deleting it did **not** unify the concept, and no caller
-   wanted all three. Left tracked, not fixed, so nobody mistakes the deletion for
-   a resolution.
+3. "Is the AMD VitisAI stack installed?" has **two gates on ONE fact set**
+   (#169): `xdna_npu/stack.py#stack_facts` computes the facts once
+   (`python`, `site`, `has_voe`, `has_dynamic_dispatch`, `has_custom_op_lib`,
+   `custom_op_lib`) and the two consumers read NAMED gates —
+   `embed.probe_ep` needs `ep_probeable` (`voe` present; one actionable message),
+   `runner.status()` / `runner.run_on_npu` need `installed`
+   (`ryzenai_dynamic_dispatch` + the custom-op lib). The gates differ ON PURPOSE
+   (a `voe`-only site is probeable but cannot run a compiled model); what was
+   drift before #169 was two implementations of the FACTS — `embed-check` could
+   say ready while `embed-status` said not installed. `ep_env(site)` now takes
+   the site the caller already has, so neither path spawns `site_packages_of`
+   twice. The dead `is_stack_installed` (all three dirs) was deleted under #84.
 4. The compiled-M belief was coupling to a build artifact that nothing checked —
    resolved in #81 by deriving it once and asserting the registry against it
    device-free (`check_npu_geometry`). Note the frozen backends already failed *loudly*

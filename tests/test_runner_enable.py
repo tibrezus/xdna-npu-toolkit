@@ -130,14 +130,15 @@ def test_custom_op_lib_path_shape():
     """ONNX Runtime loads the VitisAI custom-op library from exactly
     <site-packages>/voe/lib/libcustom_op_library.so, and status() reports
     presence from this path -- a wrong guess reads as 'stack not installed'."""
-    assert runner._custom_op_lib("/sp") == "/sp/voe/lib/libcustom_op_library.so"
+    assert runner.custom_op_lib("/sp") == "/sp/voe/lib/libcustom_op_library.so"
 
 
 def test_status_answers_without_running(monkeypatch, tmp_path):
     """`embed status` is what users run when a run fails, on a machine that may
     have no NPU and no 3.12 at all: it must answer with paths and booleans,
     never by loading a model."""
-    monkeypatch.setattr(runner, "find_python312", lambda: None)
+    from xdna_npu import stack
+    monkeypatch.setattr(stack, "find_python312", lambda: None)
     st = runner.status()
     assert st["python3.12"] is None
     assert st["vitisai_stack_installed"] is False
@@ -145,8 +146,8 @@ def test_status_answers_without_running(monkeypatch, tmp_path):
     assert "embed-setup" in st["note"], st["note"]
 
     # a 3.12 exists but the stack is not installed in it
-    monkeypatch.setattr(runner, "find_python312", lambda: "/usr/bin/python3.12")
-    monkeypatch.setattr(runner, "site_packages_of", lambda py: str(tmp_path / "nope"))
+    monkeypatch.setattr(stack, "find_python312", lambda: "/usr/bin/python3.12")
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(tmp_path / "nope"))
     st2 = runner.status()
     assert st2["python3.12"] == "/usr/bin/python3.12"
     assert st2["vitisai_stack_installed"] is False, st2
@@ -158,7 +159,7 @@ def test_status_answers_without_running(monkeypatch, tmp_path):
     (sp / "ryzenai_dynamic_dispatch").mkdir(parents=True)
     (sp / "voe" / "lib").mkdir(parents=True)
     (sp / "voe" / "lib" / "libcustom_op_library.so").write_text("")
-    monkeypatch.setattr(runner, "site_packages_of", lambda py: str(sp))
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(sp))
     st3 = runner.status()
     assert st3["vitisai_stack_installed"] is True, st3
     assert "pre-compiled" in st3["note"], st3

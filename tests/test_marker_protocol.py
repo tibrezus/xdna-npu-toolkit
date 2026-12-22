@@ -36,7 +36,7 @@ from pathlib import Path
 
 import pytest
 
-from xdna_npu import embed, runner
+from xdna_npu import embed, stack, runner
 from xdna_npu.runner import EmbedResult
 
 
@@ -194,7 +194,7 @@ def test_ep_probe_success_round_trip(monkeypatch, tmp_path):
     real control flow, session succeeding -- with a stubbed subprocess and no
     device. Success emits no __ERR__ line."""
     (tmp_path / "voe").mkdir()
-    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(tmp_path))
     printed = _exec_probe_fragment(monkeypatch, session_error=None)
     assert printed == ("__AVPS__ VitisAIExecutionProvider,CPUExecutionProvider\n"
                        "__SESS__ VitisAIExecutionProvider\n"), printed
@@ -214,7 +214,7 @@ def test_ep_probe_session_failure_round_trip(monkeypatch, tmp_path):
     only by a success-shaped run that ALSO carried a dummy __ERR__, so
     deleting the __ERR__ reader branch left the whole suite green.)"""
     (tmp_path / "voe").mkdir()
-    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(tmp_path))
     printed = _exec_probe_fragment(monkeypatch, session_error="boom: device busy")
     assert "__ERR__ boom: device busy" in printed, printed
     assert "__SESS__" not in printed, printed
@@ -457,7 +457,7 @@ def test_probe_with_no_markers_is_loud(monkeypatch, tmp_path):
     """Exit 0 with zero markers: an inconclusive probe must SAY so, not sit
     silently at vitisai_available=False / session_initialized=False."""
     (tmp_path / "voe").mkdir()
-    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(tmp_path))
     monkeypatch.setattr(embed.subprocess, "run",
                         lambda *a, **k: _proc("harmless log line\n"))
     p = embed.probe_ep(python="python3.12")
@@ -471,7 +471,7 @@ def test_probe_prefix_collision_is_not_a_marker(monkeypatch, tmp_path):
     the delimiter rule it 'listed' the provider and made the probe look
     conclusive when no real marker ever arrived."""
     (tmp_path / "voe").mkdir()
-    monkeypatch.setattr(embed, "site_packages_of", lambda py: str(tmp_path))
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(tmp_path))
     monkeypatch.setattr(embed.subprocess, "run", lambda *a, **k: _proc(
         "__AVPS__DEBUG VitisAIExecutionProvider\n"
         "__SESS__DEBUG VitisAIExecutionProvider\n"))
