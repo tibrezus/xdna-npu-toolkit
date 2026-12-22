@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from xdna_npu import cli, embed as embed_mod, runner as runner_mod
+from xdna_npu import cli, embed as embed_mod, machine, runner as runner_mod
 from xdna_npu.detect import NpuDevice
 from xdna_npu.embed import EpProbe, AMD_PKGS
 from xdna_npu.errors import StackNotReadyError
@@ -211,30 +211,75 @@ def test_validate_json_output_shape(capsys, monkeypatch):
 # --- doctor ---------------------------------------------------------------------
 
 def test_doctor_reports_verdict_and_failing_validate_exit_code(capsys, monkeypatch):
+    # #165: doctor's facts come from machine_report() -- stub the MACHINE module
+    # boundary (one detection pass), not the three command workers it used to
+    # compose.
     dev = fake_dev()
-    monkeypatch.setattr(cli, "detect", lambda: dev)
+    monkeypatch.setattr(machine, "detect", lambda: dev)
     monkeypatch.setattr(
-        cli, "validate_stack", lambda d: [Check(name="memlock", status=Status.FAIL, detail="low")])
+        machine, "validate_stack", lambda d: [Check(name="memlock", status=Status.FAIL, detail="low")])
     vstub, vcalls = recorder(
         Verdict(can_run_llm=False, summary="not feasible", detail="no memlock",
                 recommendation="line one\nline two"))
-    monkeypatch.setattr(cli, "assess", vstub)
+    monkeypatch.setattr(machine, "assess", vstub)
     rc, out, _ = run_main(capsys, ["doctor"])
-    assert rc == 1  # max(detect 0, validate 1) -- a failed check must fail doctor
+    assert rc == 1  # a failed check must fail doctor
     assert vcalls == [((dev,), {})]
     assert "not feasible" in out
     assert "line one" in out and "line two" in out
 
 
 def test_doctor_success_exits_zero(capsys, monkeypatch):
-    monkeypatch.setattr(cli, "detect", lambda: fake_dev())
-    monkeypatch.setattr(cli, "validate_stack", lambda d: [])
+    monkeypatch.setattr(machine, "detect", lambda: fake_dev())
+    monkeypatch.setattr(machine, "validate_stack", lambda d: [])
     monkeypatch.setattr(
-        cli, "assess",
+        machine, "assess",
         lambda dev: Verdict(can_run_llm=True, summary="good to go", detail="", recommendation=""))
     rc, out, _ = run_main(capsys, ["doctor"])
     assert rc == 0
     assert "good to go" in out
+
+
+def test_doctor_detects_the_device_once(capsys, monkeypatch):
+    """#165: doctor used to compose cmd_detect + cmd_validate + a third detect()
+    -- three live scans for one report. The fact set now comes from ONE
+    machine_report(). NEGATIVE CONTROL: a doctor that calls the command workers
+    again would count >= 2. Stubbing BOTH cli.detect and machine.detect means a
+    command-composing doctor shows up in the same counter."""
+    calls = []
+    dev = fake_dev()
+
+    def counting_detect():
+        calls.append(1)
+        return dev
+
+    monkeypatch.setattr(machine, "detect", counting_detect)
+    monkeypatch.setattr(cli, "detect", counting_detect)
+    monkeypatch.setattr(machine, "validate_stack", lambda d: [])
+    monkeypatch.setattr(machine, "assess",
+                        lambda d: Verdict(True, "ok", "", ""))
+    rc, _, _ = run_main(capsys, ["doctor"])
+    assert rc == 0
+    assert len(calls) == 1, f"doctor scanned the device {len(calls)} times"
+
+
+def test_doctor_json_is_one_document(capsys, monkeypatch):
+    """#165: --json used to print detect-JSON + validate-JSON + a TEXT verdict
+    (three formats). It is now ONE JSON document carrying device, checks and
+    verdict -- and the exit code still reflects a failed check."""
+    monkeypatch.setattr(machine, "detect", lambda: fake_dev())
+    monkeypatch.setattr(machine, "validate_stack",
+                        lambda d: [Check(name="xrt", status=Status.FAIL, detail="bad", hint="fix")])
+    monkeypatch.setattr(machine, "assess",
+                        lambda d: Verdict(False, "not feasible", "detail", "rec"))
+    rc, out, _ = run_main(capsys, ["doctor", "--json"])
+    assert rc == 1                     # a FAIL check still fails doctor
+    doc = json.loads(out)              # ONE document (the old mixed output raises here)
+    assert set(doc) == {"device", "checks", "verdict"}
+    assert doc["device"]["codename"] == "Phoenix / Hawk Point"
+    assert doc["checks"] == [{"name": "xrt", "status": "FAIL", "detail": "bad", "hint": "fix"}]
+    assert doc["verdict"]["can_run_llm"] is False
+    assert doc["verdict"]["summary"] == "not feasible"
 
 
 # --- enable ---------------------------------------------------------------------

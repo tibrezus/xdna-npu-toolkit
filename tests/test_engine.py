@@ -260,7 +260,9 @@ def test_info_reports_an_unreadable_memlock_limit(capsys, monkeypatch):
     monkeypatch.setattr("resource.getrlimit",
                         lambda *_a: (_ for _ in ()).throw(OSError("refused")))
     cli.cmd_info(None)
-    assert "memlock      : unreadable (OSError)" in capsys.readouterr().out
+    # #165: the WARN arm of xdna_npu.validate#memlock_check (could not conclude)
+    out = capsys.readouterr().out
+    assert "memlock      : could not read" in out and "[WARN]" in out
 
 
 def test_npu_backend_refuses_model_without_kernels(monkeypatch):

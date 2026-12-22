@@ -25,6 +25,7 @@ from .export_model import export_to_onnx
 from .runner import (EmbedConfig, MODELS_DIR_ENV, default_models_dir,
                      run_on_cpu, run_on_npu, status as runner_status)
 from .enable import enable
+from .machine import check_dict, device_dict, machine_report
 from .validate import validate_stack
 from .verdict import assess
 
@@ -44,12 +45,8 @@ def _box(title: str) -> None:
 
 # --- commands ------------------------------------------------------------------
 
-def cmd_detect(args: argparse.Namespace) -> int:
-    dev = detect()
-    if args.json:
-        print(json.dumps(_dev_dict(dev), indent=2))
-        return 0
-    _box("NPU hardware")
+def _render_detect(dev) -> None:
+    """The NPU-hardware block: one renderer, shared by `detect` and `doctor`."""
     print(f"  PCI address     : {dev.pci_address or 'not found'}")
     print(f"  Vendor:Device   : {_hex(dev.vendor_id)}:{_hex(dev.device_id)}")
     print(f"  Driver          : {dev.driver or '-'}")
@@ -67,17 +64,20 @@ def cmd_detect(args: argparse.Namespace) -> int:
               f"/lib/firmware/amdnpu/{_hex(dev.device_id)}_00/")
     if dev.ioctl_error:
         print(_c(f"  ioctl error     : {dev.ioctl_error}", RED))
+
+
+def cmd_detect(args: argparse.Namespace) -> int:
+    dev = detect()
+    if args.json:
+        print(json.dumps(device_dict(dev), indent=2))
+        return 0
+    _box("NPU hardware")
+    _render_detect(dev)
     return 0
 
 
-def cmd_validate(args: argparse.Namespace) -> int:
-    dev = detect()
-    checks = validate_stack(dev)
-    if args.json:
-        print(json.dumps([{"name": c.name, "status": c.status.value, "detail": c.detail, "hint": c.hint}
-                          for c in checks], indent=2))
-        return 0
-    _box("Stack validation")
+def _render_checks(checks) -> int:
+    """Print stack checks (no box), return the number that FAIL."""
     failed = 0
     for c in checks:
         sym = {PASS: "✓", FAIL: "✗", WARN: "!", INFO: "·"}[c.status.value]
@@ -87,14 +87,31 @@ def cmd_validate(args: argparse.Namespace) -> int:
             print(f"      {_c('→ ' + c.hint, YELLOW)}")
         if c.status.value == FAIL:
             failed += 1
-    return 1 if failed else 0
+    return failed
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    dev = detect()
+    checks = validate_stack(dev)
+    if args.json:
+        print(json.dumps([check_dict(c) for c in checks], indent=2))
+        return 0
+    _box("Stack validation")
+    return 1 if _render_checks(checks) else 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    rc = cmd_detect(args)
-    rc = max(rc, cmd_validate(args))
-    dev = detect()
-    v = assess(dev)
+    # ONE detection pass for the whole report (#165): the fact set comes from
+    # machine_report(), the CLI only renders it (text, or one JSON document).
+    rep = machine_report()
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+        return 1 if rep.failed else 0
+    _box("NPU hardware")
+    _render_detect(rep.device)
+    _box("Stack validation")
+    _render_checks(rep.checks)
+    v = rep.verdict
     _box("LLM feasibility verdict")
     color = GREEN if v.can_run_llm else RED
     print(_c(f"  {v.summary}", color))
@@ -105,7 +122,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"    {line}")
     print()
     print(_c("─" * 64, BLUE))
-    return rc
+    return 1 if rep.failed else 0
 
 
 def cmd_enable(args: argparse.Namespace) -> int:
@@ -270,24 +287,6 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _hex(v) -> str:
     return f"0x{v:04x}" if v is not None else "-"
-
-
-def _dev_dict(dev) -> dict:
-    return {
-        "pci_address": dev.pci_address,
-        "vendor_id": dev.vendor_id,
-        "device_id": dev.device_id,
-        "driver": dev.driver,
-        "device_node": dev.device_node,
-        "codename": dev.codename,
-        "xdna_gen": dev.xdna_gen,
-        "aie_family": dev.aie_family,
-        "aie_cols": dev.aie_info.cols if dev.aie_info else None,
-        "aie_rows": dev.aie_info.rows if dev.aie_info else None,
-        "aie_version": dev.aie_info.aie_version if dev.aie_info else None,
-        "firmware_loaded": str(dev.firmware_loaded) if dev.firmware_loaded else None,
-        "ioctl_error": dev.ioctl_error,
-    }
 
 
 def build_parser() -> argparse.ArgumentParser:
