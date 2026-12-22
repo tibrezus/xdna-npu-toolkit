@@ -42,7 +42,7 @@ jobs:
           python-version: "3.12"
       # The engine tests need torch. CPU-only wheel index: these runners have
       # no GPU, and GPU workloads are CI-only by policy anyway.
-      - run: pip install ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
+      - run: pip install ".[serve]" pytest openai --extra-index-url https://download.pytorch.org/whl/cpu
       # Case-1 safety (#111) -- the mechanism is MEASURED, and it is exactly
       # this invocation shape: `python -m pytest` run from the CHECKOUT ROOT.
       # The -m form is load-bearing: it puts the checkout (sys.path[0] == '')
@@ -62,7 +62,7 @@ jobs:
       # `engine/cli.py` (the shipped `xdna-embed` layer, at 52 % on this tree --
       # 109 of 229 statements unexecuted, measured with the same command before
       # this change; it read 48 % on the older tree #119 was filed against).
-      # TOTAL is now 95.42 % (2539 of 2661 stmts), re-measured with this exact
+      # TOTAL is now 95.43 % (2567 of 2690 stmts), re-measured with this exact
       # command ON the rebased tree that carries it: the denominator moves with
       # every PR that adds production code, so a floor drafted on an older tree
       # is already stale when it lands (that is how 79 drifted 2.4 pt). That
@@ -74,7 +74,7 @@ jobs:
       # raw total exits 0 (the exit gate compares coverage's ROUNDED total) while
       # the banner prints "not reached" in the same green step, so a literal must
       # agree with BOTH comparators (mechanics (c) and (b), measured below). This
-      # tree's raw quotient is 95.41526, hence the literal 95.41. The agreement
+      # tree's raw quotient is 95.42751, hence the literal 95.42. The agreement
       # between the measurement line, the literal and the prose homes is ENFORCED,
       # not aspirational -- see
       # tests/test_agent_declared_commands.py::
@@ -137,7 +137,7 @@ jobs:
       # floor test imports it rather than re-deriving it, so the two cannot
       # disagree about what "fresh" means. A PR that adds well-covered
       # statements now goes RED here instead of silently loosening the ratchet.
-      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=95.41 tests && python scripts/check_coverage_slack.py --json cov.json
+      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=95.42 tests && python scripts/check_coverage_slack.py --json cov.json
 
   # The declared floor, RUN rather than inferred. #138: the packaging guard
   # proves the floor claim for tests/ + scripts/ by AST scan on ONE interpreter,

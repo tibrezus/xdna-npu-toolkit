@@ -329,7 +329,8 @@ def test_server_passes_every_flag_through(capsys, monkeypatch):
     args, kw = calls[0]
     assert args == ("0.0.0.0", 9000, "minilm", "cpu")
     assert kw == {"max_batch": 16, "window_ms": 2.5, "max_items": 10,
-                  "max_chars": 100, "use_compile": False}, kw
+                  "max_chars": 100, "use_compile": False,
+                  "extra_models": []}, kw
 
 
 def test_server_warns_when_the_model_has_no_npu_kernels(capsys, monkeypatch):
