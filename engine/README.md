@@ -46,12 +46,15 @@ Registered models with NPU support (compiled bf16 GEMM kernels):
 | `minilm` | all-MiniLM-L6-v2 | 384 | mean | bert384 |
 | `bge-small` | BAAI/bge-small-en-v1.5 | 384 | cls | bert384 |
 | `e5-small` | intfloat/e5-small-v2 | 384 | mean | bert384 |
+| `minilm-l12` | all-MiniLM-L12-v2 | 384 | mean | bert384 |
+| `multilingual-e5-small` | intfloat/multilingual-e5-small | 384 | mean | bert384 |
+| `gte-small` | thenlper/gte-small | 384 | mean | bert384 |
 | `qwen3-0.6b` | Qwen3-Embedding-0.6B | 1024 | last_token | qwen |
 
-**The three bert384 models share ONE set of compiled GEMM kernels** (identical
+**The six bert384 models share ONE set of compiled GEMM kernels** (identical
 shapes: qkv 384→1152, o 384→384, ffn1 384→1536, ffn2 1536→384) and a
-process-wide singleton backend — so minilm + bge + e5 all run on the NPU on
-**one** context set. Layer count + pooling are inferred
+process-wide singleton backend — so minilm + bge + e5 + the three #176 models
+all run on the NPU on **one** context set. Layer count + pooling are inferred
 from each model's weights. Arbitrary HuggingFace ids also work on CPU.
 
 ## Backends (`-b`)
@@ -210,6 +213,9 @@ OpenAI-compatible, production-minded:
   pooled BOs + runs one batch at a time), so multiple model workers sharing the
   singleton backend can't race.
 - **Endpoints**: `POST /v1/embeddings` (with `dimensions`, `encoding_format`),
+  `POST /v1/rerank` (bi-encoder cosine: `query` + `documents`, optional `top_n`
+  and `return_documents`; the query and all documents go through one worker
+  submission and results come back sorted by `relevance_score`),
   `GET /v1/models` (NPU flags + the `compiled` forward mode), `GET /health?deep=1` (probe),
   `GET /metrics`.
 - **Validation**: input count/length limits → proper OpenAI error codes.
@@ -255,7 +261,7 @@ engine/
   npu_bert.py   compiled-family runtime: manifest GEMMs + the generic BERT forward
   auto.py       AutoBackend (calibrate + keep/drop pool + fallback)
   npu_geometry.py  the published bf16 xclbin geometry (NPU_COMPILED_M / BATCH)
-  embeddings.py the POST /v1/embeddings contract (validation/pool/shape)
+  embeddings.py the POST /v1/embeddings + /v1/rerank contracts (validation/pool/shape)
   server.py     stdlib HTTP server: micro-batch worker, pool, thin handler
   models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter) + gemms_root
 ```

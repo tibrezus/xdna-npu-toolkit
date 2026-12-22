@@ -3,6 +3,9 @@
 Endpoints:
     POST /v1/embeddings   {"model":alias,"input":"..."|[..],"encoding_format":"float"|"base64",
                            "dimensions":N?}  -> OpenAI-shaped response
+    POST /v1/rerank       {"model":alias,"query":"...","documents":["..."]|[{"text"}],
+                           "top_n":N?,"return_documents":bool?}  -> {"results":[...]}
+                           bi-encoder cosine (engine/embeddings.py#handle_rerank)
     GET  /v1/models       -> registered models (with NPU-availability flags)
     GET  /health[?deep=1] -> shallow ok, or deep (runs a probe embed)
     GET  /metrics         -> request/text/error counts, latency, avg batch, per-backend
@@ -38,7 +41,7 @@ from queue import Empty, Queue
 from .backends import (make_backend, gpu_available, npu_available,
                         compile_requested, EmbedBackend)
 from .embeddings import (DEFAULT_MAX_INPUT_ITEMS, DEFAULT_MAX_TEXT_CHARS,
-                         Limits, handle_embeddings)
+                         Limits, handle_embeddings, handle_rerank)
 from .npu_geometry import NPU_BATCH
 from .models import REGISTRY, resolve
 
@@ -333,12 +336,16 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
         # see -- an absent/invalid body), then the whole OpenAI contract is
         # engine/embeddings.py#handle_embeddings (#167).
         def do_POST(self):
-            if self.path.split("?", 1)[0] != "/v1/embeddings":
+            path = self.path.split("?", 1)[0]
+            if path not in ("/v1/embeddings", "/v1/rerank"):
                 return _err(self, 404, "unknown path", "not_found")
             body = self._read_json()
             if body is None:
                 return _err(self, 400, "invalid or missing JSON body")
-            status, payload = handle_embeddings(body, pool, limits)
+            if path == "/v1/embeddings":
+                status, payload = handle_embeddings(body, pool, limits)
+            else:
+                status, payload = handle_rerank(body, pool, limits)
             return _send(self, status, payload)
 
     return Handler

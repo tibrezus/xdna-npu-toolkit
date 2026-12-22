@@ -150,7 +150,7 @@ xdna-embed list                     # registered models + which have NPU kernels
 xdna-embed compile google-bert/bert-base-uncased   # build bf16 NPU kernels for a BERT-class encoder
 xdna-embed embed -m minilm -b npu "a dog runs"
 xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
-xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings
+xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings + /v1/rerank
 xdna-embed bench -m minilm -b all
 xdna-embed bench -m minilm -b gpu --compile       # fused CUDA-graph forward (0.65 vs 1.04 ms/text at b64)
 xdna-embed bench -m minilm -b gpu --no-compile    # pin eager even if XDNA_TORCH_COMPILE is set globally
