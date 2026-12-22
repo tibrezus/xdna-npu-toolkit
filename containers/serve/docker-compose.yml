@@ -1,0 +1,51 @@
+# Ready-made deployment for the embedding server (#178).
+#
+# This is the repo's own device-bound stack (containers/npu-stack) plus the
+# `xdna-embed server` process and a healthcheck against /health?deep=1.
+# Build the base image once:
+#   docker build -t xdna-npu-stack:46 containers/npu-stack
+# Then, from the repo root:
+#   docker compose -f containers/serve/docker-compose.yml up -d
+#   curl -s 'http://127.0.0.1:8080/health?deep=1'
+#
+# The NPU node stays on the host (`/dev/accel/accel0`, world-writable); the
+# container only brings a matched XRT user-space + the engine from this repo.
+services:
+  xdna-embed:
+    image: xdna-npu-stack:46
+    command:
+      - bash
+      - -lc
+      - >-
+        . /venv/bin/activate &&
+        exec python -m engine.cli server
+        -m ${XDNA_EMBED_MODEL:-minilm}
+        -b ${XDNA_EMBED_BACKEND:-npu}
+        --host 0.0.0.0 --port 8080
+        --models ${XDNA_EMBED_MODELS:-minilm,bge-small}
+    devices:
+      - /dev/accel/accel0:/dev/accel/accel0
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    environment:
+      XDNA_HOME: /xdna
+      PYTHONPATH: /repo
+      HF_HOME: /venv/_scratch/hf
+    volumes:
+      - ${XDNA_HOST_REPO:-.}/:/repo:ro
+      - ${XDNA_HOME:-$HOME/source/NPU}:/xdna:ro
+      - xdna-npu-venv:/venv
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health?deep=1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+volumes:
+  xdna-npu-venv:
+    external: true
+    name: xdna-npu-venv

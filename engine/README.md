@@ -217,9 +217,14 @@ OpenAI-compatible, production-minded:
   and `return_documents`; the query and all documents go through one worker
   submission and results come back sorted by `relevance_score`),
   `GET /v1/models` (NPU flags + the `compiled` forward mode), `GET /health?deep=1` (probe),
-  `GET /metrics`.
+  `GET /metrics` (JSON by default; Prometheus exposition text with
+  `?format=prometheus` or `Accept: text/plain` — see below).
 - **Validation**: input count/length limits → proper OpenAI error codes.
 - **Graceful shutdown**: SIGTERM/SIGINT drain workers + close the socket.
+- **Multi-model warmup** (`--models a,b,c`): each listed alias is loaded on the
+  server's backend at startup (so the first routed request does not pay the
+  load/kernel cost); a warmup failure stops the server instead of returning
+  503s.
 
 Micro-batch win (measured): 20 concurrent single-text requests coalesce into
 ONE batch — 230 ms total on NPU vs ~4.3 s unbatched (18× throughput for
@@ -227,8 +232,82 @@ concurrent single-query load).
 
 ```bash
 xdna-embed server -m minilm -b npu --port 8080 \
-  --max-batch 64 --batch-window-ms 5
+  --max-batch 64 --batch-window-ms 5 --models minilm,bge-small
 ```
+
+### Prometheus metrics
+
+`GET /metrics` keeps its JSON document for existing clients and answers
+Prometheus text exposition format (0.0.4) when asked by query
+(`/metrics?format=prometheus`) or content negotiation (`Accept: text/plain`).
+Both formats are rendered from the SAME `Metrics.snapshot()`, so the numbers
+cannot disagree. Series: `xdna_embed_requests_total`, `xdna_embed_texts_total`,
+`xdna_embed_errors_total`, `xdna_embed_batches_total` (counters) and
+`xdna_embed_avg_batch_size`, `xdna_embed_avg_inference_ms`,
+`xdna_embed_loaded_workers` (gauges). Example scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: xdna-embed
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+```
+
+### Ready-made deployment + RAG example
+
+`containers/serve/docker-compose.yml` runs `xdna-embed server` in the repo's
+device-bound stack (`xdna-npu-stack:46`, device `/dev/accel/accel0`,
+`memlock=-1`, `--models minilm,bge-small`) with a healthcheck against
+`/health?deep=1`:
+
+```bash
+docker build -t xdna-npu-stack:46 containers/npu-stack
+docker compose -f containers/serve/docker-compose.yml up -d
+curl -s 'http://127.0.0.1:8080/health?deep=1'
+```
+
+Minimal embed → index → query loop (stdlib only; run against the server above):
+
+```python
+import json, urllib.request
+
+def embed(texts):
+    req = urllib.request.Request(
+        "http://127.0.0.1:8080/v1/embeddings",
+        data=json.dumps({"model": "minilm", "input": texts}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req) as r:
+        return [d["embedding"] for d in json.loads(r.read())["data"]]
+
+docs = ["a dog runs in the park", "the stock market fell", "a puppy sprints"]
+vecs = embed(docs)
+(q,) = embed(["a puppy runs outside"])
+best = max(range(len(docs)), key=lambda i: sum(a * b for a, b in zip(q, vecs[i])))
+print(docs[best])          # -> "a dog runs in the park" / "a puppy sprints"
+```
+
+For the top-k ordering instead of argmax, `POST /v1/rerank` does it server-side.
+
+### Client compatibility
+
+The official `openai` Python client works against `base_url=.../v1` (pinned by
+`tests/test_openai_client.py` — a real `openai.OpenAI` round-trip against a real
+HTTP server, no network):
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
+r = client.embeddings.create(model="minilm", input=["hello", "world"])
+vecs = [d.embedding for d in r.data]
+```
+
+LangChain and llama-index embed both via their OpenAI-compatible embeddings
+classes (point `base_url` at `http://host:8080/v1` and `api_key` at any
+non-empty string; pass `model="minilm"` or another listed alias). They rely only
+on `POST /v1/embeddings` and `/v1/models`; the rerank endpoint is Cohere/Jina
+shaped (`query` + `documents` → `results[].index/relevance_score`), so their
+Cohere rerank wrappers work with the same `base_url` (minus the Cohere `id` /
+`meta` envelope fields).
 
 ## Setup
 
@@ -262,6 +341,7 @@ engine/
   auto.py       AutoBackend (calibrate + keep/drop pool + fallback)
   npu_geometry.py  the published bf16 xclbin geometry (NPU_COMPILED_M / BATCH)
   embeddings.py the POST /v1/embeddings + /v1/rerank contracts (validation/pool/shape)
+  prometheus.py Prometheus exposition renderer over the same Metrics snapshot
   server.py     stdlib HTTP server: micro-batch worker, pool, thin handler
   models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter) + gemms_root
 ```

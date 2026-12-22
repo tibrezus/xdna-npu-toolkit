@@ -145,10 +145,11 @@ def cmd_server(args):
         sys.stderr.write(
             f"warn: default model '{args.model}' has no NPU kernels; "
             f"requests for it will use cpu unless the body sets a compiled alias.\n")
+    extra = [m.strip() for m in (args.models or "").split(",") if m.strip()]
     serve(args.host, args.port, args.model, args.backend,
           max_batch=args.max_batch, window_ms=args.batch_window_ms,
           max_items=args.max_input_items, max_chars=args.max_text_chars,
-          use_compile=args.use_compile)
+          use_compile=args.use_compile, extra_models=extra)
 
 
 def _compile_mode(args) -> bool:
@@ -306,6 +307,8 @@ def build_parser():
     # server
     ps = sub.add_parser("server", help="OpenAI-compatible /v1/embeddings HTTP server")
     ps.add_argument("-m", "--model", default="minilm")
+    ps.add_argument("--models", help="comma-separated aliases to warm at startup "
+                    "(e.g. minilm,bge-small); each is loaded on the server's backend")
     ps.add_argument("-b", "--backend", default="auto", choices=BACKENDS)
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)

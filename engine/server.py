@@ -9,6 +9,8 @@ Endpoints:
     GET  /v1/models       -> registered models (with NPU-availability flags)
     GET  /health[?deep=1] -> shallow ok, or deep (runs a probe embed)
     GET  /metrics         -> request/text/error counts, latency, avg batch, per-backend
+                             (JSON; `?format=prometheus` or `Accept: text/plain`
+                             returns Prometheus text exposition format, engine/prometheus.py)
 
 Hardening over the v0 server:
   - Thread-safety: each (model,backend) runs on a SINGLE worker thread. HTTP
@@ -42,6 +44,7 @@ from .backends import (make_backend, gpu_available, npu_available,
                         compile_requested, EmbedBackend)
 from .embeddings import (DEFAULT_MAX_INPUT_ITEMS, DEFAULT_MAX_TEXT_CHARS,
                          Limits, handle_embeddings, handle_rerank)
+from .prometheus import prometheus_text
 from .npu_geometry import NPU_BATCH
 from .models import REGISTRY, resolve
 
@@ -250,6 +253,15 @@ def _send(h: BaseHTTPRequestHandler, code: int, obj):
     h.wfile.write(body)
 
 
+def _send_text(h: BaseHTTPRequestHandler, code: int, text: str, ctype: str):
+    body = text.encode("utf-8")
+    h.send_response(code)
+    h.send_header("Content-Type", ctype)
+    h.send_header("Content-Length", str(len(body)))
+    h.end_headers()
+    h.wfile.write(body)
+
+
 def _err(h, code, msg, etype="invalid_request_error"):
     _send(h, code, {"error": {"message": msg, "type": etype, "code": code}})
 
@@ -300,9 +312,15 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                     return _send(self, 503, {"status": "degraded", "error": str(e)})
             if path == "/metrics":
                 snap = pool.metrics.snapshot()
+                workers = pool.running()
+                accept = self.headers.get("Accept", "")
+                if "format=prometheus" in qs or "text/plain" in accept:
+                    return _send_text(self, 200,
+                                      prometheus_text(snap, len(workers)),
+                                      "text/plain; version=0.0.4; charset=utf-8")
                 snap["backends"] = [
                     {"model": a, "backend": b, "running": True}
-                    for (a, b) in pool.running()]
+                    for (a, b) in workers]
                 return _send(self, 200, snap)
             if path == "/v1/models":
                 gpu_ok = gpu_available()
@@ -353,13 +371,32 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
 
 # ─── entrypoint ──────────────────────────────────────────────────────────────
 
+def warm_models(pool: EnginePool, alias: str,
+                extra_models: list[str] | None) -> list[str]:
+    """Pre-load each `--models` alias on the pool's default backend (#178).
+
+    Without this, the first request for a routed model pays the load/kernel
+    cost inside the request. A warmup failure propagates: a server asked to
+    serve a model it cannot load must refuse to start instead of returning 503s
+    forever."""
+    warmed = []
+    for extra in extra_models or []:
+        if extra == alias:
+            continue
+        pool.get(extra, pool.default_backend)
+        warmed.append(extra)
+    return warmed
+
+
 def serve(host: str, port: int, alias: str, backend: str,
           max_batch: int = DEFAULT_MAX_BATCH,
           window_ms: float = DEFAULT_BATCH_WINDOW_MS,
           max_items: int = DEFAULT_MAX_INPUT_ITEMS,
           max_chars: int = DEFAULT_MAX_TEXT_CHARS,
-          use_compile: bool | None = None):
+          use_compile: bool | None = None,
+          extra_models: list[str] | None = None):
     pool = EnginePool(alias, backend, max_batch, window_ms, use_compile)
+    warmed = warm_models(pool, alias, extra_models)
     Handler = make_handler(pool, max_items, max_chars)
     httpd = ThreadingHTTPServer((host, port), Handler)
 
@@ -380,6 +417,7 @@ def serve(host: str, port: int, alias: str, backend: str,
         f"\n  xdna-embed server\n"
         f"  ────────────────────────────────────────────────\n"
         f"  model    : {alias}   (override per-request: \"model\")\n"
+        f"  warmed   : {', '.join(warmed) if warmed else '-'}\n"
         f"  backend  : {backend} (override per-request: \"backend\")\n"
         f"  batching : max_batch={max_batch}, window={window_ms}ms\n"
         f"  forward  : {'compiled (torch.compile reduce-overhead; ~8s cold)' if pool.use_compile else 'eager'}\n"
