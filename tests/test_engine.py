@@ -1240,7 +1240,9 @@ def test_one_npu_adapter_over_a_family_factory(monkeypatch):
     monkeypatch.setitem(backends._NPU_FAMILIES, "bert384", fake_family)
     monkeypatch.setattr(backends, "npu_available", lambda: True)
     npu = backends.NpuBackend(spec)
-    out = npu.embed(["a", "b"])
+    npu.warmup()                       # loads once
+    out = npu.embed(["a", "b"])        # must NOT rebuild the family
+    npu.embed(["c"])                   # nor on the next call
     assert out.shape == (2, 384)
     assert calls == ["minilm"], "the family must be built once per adapter"
 
