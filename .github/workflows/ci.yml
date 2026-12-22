@@ -32,6 +32,10 @@ jobs:
       # Without this, an F841 in the checker went unnoticed -- found only by hand
       # during #100 review.
       - run: ruff check scripts
+      # packaging/ is dev tooling too (#177): the stdlib .deb builder is run by
+      # the suite and mirrors the shipped package/script homes, so it gets the
+      # same full rule set in its own step (same reasoning as scripts/ above).
+      - run: ruff check packaging
 
   test:
     runs-on: self-hosted

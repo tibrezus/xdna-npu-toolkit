@@ -1,0 +1,37 @@
+# Maintainer: Tiberiu Rezus <82285915+tibrezus@users.noreply.github.com>
+# AUR package for xdna-npu-toolkit (#177).
+# Version is pinned by tests/test_packaging_artifacts.py to xdna_npu.__version__.
+pkgname=xdna-npu-toolkit
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Detect, validate, enable and assess the AMD XDNA NPU on Linux"
+arch=('any')
+url="https://github.com/tibrezus/xdna-npu-toolkit"
+license=('MIT')
+depends=('python' 'python-numpy')
+optdepends=(
+  'python-torch: embedding engine (xdna-embed)'
+  'python-transformers: model loading for xdna-embed'
+  'python-huggingface-hub: weight download for xdna-embed'
+  'python-safetensors: weight loading for xdna-embed'
+  'python-tokenizers: tokenization for xdna-embed'
+  'python-ml-dtypes: bfloat16 numpy dtype for xdna-embed'
+  'xrt: NPU runtime (pyxrt)'
+)
+makedepends=('python-build' 'python-installer' 'python-wheel')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# AUR release checksums are filled from the published tarball at tagging time;
+# the repo cannot contain the checksum of an artifact that does not exist yet.
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

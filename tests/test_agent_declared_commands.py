@@ -417,7 +417,7 @@ def test_ci_run_parser_sees_every_step_shape():
     assert jobs == ["lint", "test", "floor-band"], jobs
     per_job = {job: len(ci_run_values(ci_job_lines(ci_workflow(), job)))
                for job in jobs}
-    assert per_job == {"lint": 3, "test": 4, "floor-band": 2}, per_job
+    assert per_job == {"lint": 4, "test": 4, "floor-band": 2}, per_job
     assert len(ci_run_values(ci_workflow())) == sum(per_job.values()), (
         "a run step lives outside the listed jobs: the per-job counts above "
         "silently under-read the workflow"

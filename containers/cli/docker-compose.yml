@@ -1,0 +1,10 @@
+# End-user diagnostics container (#177): `docker compose run --rm cli probe`.
+services:
+  cli:
+    build:
+      context: ../..
+      dockerfile: containers/cli/Dockerfile
+    image: xdna-npu-cli
+    stdin_open: true
+    tty: true
+    command: ["probe"]
