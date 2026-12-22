@@ -118,6 +118,11 @@ def test_runner_status_reads_the_shared_facts(monkeypatch, tmp_path):
     assert st["python3.12"] == "/usr/bin/python3.12"
     assert len(calls) == 1
 
+    # dynamic dispatch WITHOUT the custom-op library is still NOT runnable
+    dd_only = _site(tmp_path / "dd", voe=True, dd=True)
+    monkeypatch.setattr(stack, "site_packages_of", lambda py: str(dd_only))
+    assert runner.status()["vitisai_stack_installed"] is False
+
     # a full stack flips status()'s gate through the SAME facts
     full = _site(tmp_path / "full", voe=True, dd=True, cop=True)
     monkeypatch.setattr(stack, "site_packages_of", lambda py: str(full))
