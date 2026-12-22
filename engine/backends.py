@@ -28,6 +28,7 @@ import torch
 from torch.nn import functional as F
 
 from .models import ModelSpec
+from .npu_geometry import NPU_BATCH, check_npu_geometry
 
 # The frozen `serve/` measurement tree is reachable from engine ONLY through this
 # module: importing it puts serve/ on sys.path (its docstring + ADR-0002 record
@@ -73,54 +74,6 @@ _BF16_SINGLETON = None
 # concurrent worker threads would race on the device. This lock serialises ALL
 # NPU inference regardless of how many backends/workers exist.
 _NPU_LOCK = threading.Lock()
-
-# ─── one home for the compiled-NPU batch geometry ────────────────────────────
-
-# THE SINGLE SOURCE for "how many texts go into one NPU forward". Everything
-# else reads this: both adapters' padding loop, the server's batching default
-# (engine/server.py) and the CLI's --max-batch default (engine/cli.py).
-#
-# It is a *fact about the published xclbins*, not a knob: the kernels under
-# XDNA_HOME/iron/gemms were compiled at M=4096 rows (frozen provenance:
-# serve/qwen_backend.py:8 "M=4096 (batch 64 x seq 64)", and bf16_backend.py:26
-# ROOTS offers one directory per compiled M). Changing this number changes no
-# kernel; it only changes how often the frozen backend's own guard fires --
-# serve/qwen_backend.py:50 (`assert M == self.M`) and serve/bf16_backend.py:42-44
-# (KeyError for an M with no compiled directory).
-#
-# What was wrong before: the value existed FOUR times (both adapters, the server
-# default, the CLI default) with nothing relating them, so the CLI could coalesce
-# a different batch than the adapters padded to; and nothing checked it against
-# the registry, so a spec with max_seq != 64 would make every NPU call for it
-# assert deep inside frozen device code, far from the cause.
-NPU_COMPILED_M = 4096   # rows in every published bf16 xclbin, both families
-NPU_MAX_SEQ = 64        # tokens padded per text; == ModelSpec.max_seq for all specs
-NPU_BATCH = NPU_COMPILED_M // NPU_MAX_SEQ   # texts per forward
-
-
-def check_npu_geometry(spec: ModelSpec) -> None:
-    """Raise if `spec` cannot run on the compiled NPU kernels.
-
-    Device-free by design: it compares the registry against the compiled geometry,
-    so it runs in CI with no /dev/accel and no XRT stack -- which is exactly where
-    the mismatch would otherwise go unnoticed until a device call asserted inside
-    frozen backend code with no pointer back to the cause.
-    """
-    if spec.max_seq != NPU_MAX_SEQ:
-        # Plain RuntimeError, deliberately NOT in the taxonomy (#101): a spec
-        # that cannot run on the compiled kernels is a design/registry error
-        # to fix (asserted device-free in CI), not a machine diagnosis -- a
-        # degrade path must never classify it as "environment".
-        raise RuntimeError(
-            f"model '{spec.alias}' has max_seq={spec.max_seq} but the published "
-            f"NPU kernels are compiled at M={NPU_COMPILED_M} with seq={NPU_MAX_SEQ} "
-            f"(batch {NPU_BATCH}); a different seq length needs its own compiled "
-            f"design. See iron/designs/ for the geometry, or `xdna-embed compile "
-            f"{spec.alias}` for an ONNX export path.")
-    if NPU_COMPILED_M % spec.max_seq:
-        raise RuntimeError(
-            f"compiled M={NPU_COMPILED_M} is not a multiple of {spec.alias} "
-            f"max_seq={spec.max_seq}; a batch could not be padded to M.")
 
 # ─── device / env helpers ────────────────────────────────────────────────────
 
@@ -312,7 +265,7 @@ class NpuBackend:
                 f"model '{spec.alias}' has no compiled NPU kernels. The NPU is not "
                 f"a universal JIT — see `xdna-embed compile {spec.alias}`. "
                 f"Use --backend cpu for this model.")
-        if spec.npu not in _NPU_ADAPTERS:
+        if spec.npu not in _NPU_FAMILIES:
             # Plain RuntimeError: an adapter name with no implementation is a
             # registry bug that must propagate loudly, never be diagnosed as
             # "environment" or "device" by a degrade path (#101).
@@ -321,22 +274,19 @@ class NpuBackend:
         # *has* compiled kernels, so it comes after both guards above.
         check_npu_geometry(spec)
         self.spec = spec
-        self._adapter = _NPU_ADAPTERS[spec.npu](spec)
-        self._ready = False
+        self._adapter = NpuModelAdapter(spec)
 
     @property
     def dim(self) -> int:
         return self.spec.dim
 
     def warmup(self):
-        self._adapter.load()
-        self._ready = True
+        # The adapter loads lazily inside embed() (one load path, #166: the old
+        # interface said "call load(), then embed()", and embed() loaded again).
         with torch.no_grad():
             self.embed(["warmup"] * 4)
 
     def embed(self, texts: list[str]) -> np.ndarray:
-        self._adapter.load()
-        self._ready = True
         # Serialise ALL NPU inference: the device has pooled BOs and can run one
         # batch at a time. Multiple model workers share the singleton backend.
         with _NPU_LOCK:
@@ -344,12 +294,6 @@ class NpuBackend:
 
 
 # ─── NPU adapters (one per compiled model family) ────────────────────────────
-
-class _NpuAdapter(Protocol):
-    def __init__(self, spec: ModelSpec) -> None: ...
-    def load(self) -> None: ...
-    def embed(self, spec: ModelSpec, texts: list[str]) -> np.ndarray: ...
-
 
 def embed_in_batches(tokenizer, forward, spec: ModelSpec,
                      texts: list[str], batch: int = NPU_BATCH) -> np.ndarray:
@@ -393,115 +337,107 @@ def embed_in_batches(tokenizer, forward, spec: ModelSpec,
     return out
 
 
-class _Bert384Adapter:
-    """Any 384-dim BERT sentence model on NPU (MiniLM / BGE-small / E5-small).
+def _shared_bert384_backend():
+    """Process-wide singleton Bf16Backend (shared kernels/contexts)."""
+    global _BF16_SINGLETON
+    if _BF16_SINGLETON is None:
+        from bf16_backend import Bf16Backend
+        _BF16_SINGLETON = Bf16Backend()
+    return _BF16_SINGLETON
 
-    These all share the SAME bf16 GEMM shapes (qkv 384->1152, o 384->384,
-    ffn1 384->1536, ffn2 1536->384), so one set of compiled xclbins serves
-    the whole family. Layer count + pooling come from the ModelSpec / weights.
-    The Bf16Backend is a process-wide SINGLETON, so minilm + bge + e5 can all be
-    resident at once sharing one set of kernels and contexts. (The "4 contexts"
-    figure is measured FALSE as a capacity claim -- 24+ hw_contexts hold at once;
-    what is real is serialised execution. See
-    iron/results/npu-capability-coverage.md.)
 
-    The chunk/pad/encode loop itself is not here: it is
-    ``embed_in_batches``, shared with ``_QwenAdapter``.
+def _resolve_weights(spec: ModelSpec):
+    """spec.weights_dir -> env XDNA_WEIGHTS_<ALIAS> -> HF cache download."""
+    env_key = "XDNA_WEIGHTS_" + spec.alias.upper().replace("-", "_")
+    for cand in (spec.weights_dir, os.environ.get(env_key)):
+        if cand and (Path(cand) / "model.safetensors").exists():
+            return cand
+    # fall back to HF cache (download if needed)
+    from huggingface_hub import snapshot_download
+    p = snapshot_download(repo_id=spec.hf_id, allow_patterns=[
+        "config.json", "model.safetensors", "tokenizer.json",
+        "tokenizer_config.json", "vocab.txt"])
+    return p
+
+
+def _bert384_family(spec: ModelSpec):
+    """Any 384-dim BERT sentence model (MiniLM / BGE-small / E5-small) on NPU.
+
+    They share the SAME bf16 GEMM shapes (qkv 384->1152, o 384->384, ffn1
+    384->1536, ffn2 1536->384) and one process-wide singleton Bf16Backend, so
+    one set of compiled xclbins serves the whole family. The frozen imports
+    live inside the function on purpose: engine/backends.py is the ONE
+    consumer site of the ADR-0002 seam.
     """
+    from forward_bf16 import build_bf16_model, forward_bf16
+    from transformers import AutoTokenizer
+    wdir = _resolve_weights(spec)
+    tok = AutoTokenizer.from_pretrained(spec.hf_id)
+    run = _shared_bert384_backend().run
+    model = build_bf16_model(wdir, run, pooling=spec.pooling)
 
-    def __init__(self, spec):
-        self._spec = spec
-        self._model = self._tok = None
-
-    @staticmethod
-    def _shared_backend():
-        """Process-wide singleton Bf16Backend (shared kernels/contexts)."""
-        global _BF16_SINGLETON
-        if _BF16_SINGLETON is None:
-            from bf16_backend import Bf16Backend
-            _BF16_SINGLETON = Bf16Backend()
-        return _BF16_SINGLETON
-
-    def _resolve_weights(self, spec):
-        """spec.weights_dir -> env XDNA_WEIGHTS_<ALIAS> -> HF cache download."""
-        env_key = "XDNA_WEIGHTS_" + spec.alias.upper().replace("-", "_")
-        for cand in (spec.weights_dir, os.environ.get(env_key)):
-            if cand and (Path(cand) / "model.safetensors").exists():
-                return cand
-        # fall back to HF cache (download if needed)
-        from huggingface_hub import snapshot_download
-        p = snapshot_download(repo_id=spec.hf_id, allow_patterns=[
-            "config.json", "model.safetensors", "tokenizer.json",
-            "tokenizer_config.json", "vocab.txt"])
-        return p
-
-    def load(self):
-        if self._model is not None:
-            return
-        from forward_bf16 import build_bf16_model
-        from transformers import AutoTokenizer
-        wdir = self._resolve_weights(self._spec)
-        self._tok = AutoTokenizer.from_pretrained(self._spec.hf_id)
-        self._model = build_bf16_model(
-            wdir, self._shared_backend().run, pooling=self._spec.pooling)
-
-    def embed(self, spec, texts):
-        from forward_bf16 import forward_bf16
-        self.load()
-        model, run = self._model, self._shared_backend().run
-        return embed_in_batches(
-            self._tok,
-            lambda ids, mask: forward_bf16(model, ids, mask, run),
-            spec, texts)
+    def forward(ids, mask):
+        return forward_bf16(model, ids, mask, run)
+    return tok, forward
 
 
-class _QwenAdapter:
-    """Qwen3-Embedding-0.6B on NPU: decoder forward (RMSNorm/GQA/SwiGLU, last-token pool).
+def _qwen_family(spec: ModelSpec):
+    """Qwen3-Embedding-0.6B: decoder forward (RMSNorm/GQA/SwiGLU, last-token pool).
 
-    Batch geometry comes from ``embed_in_batches``, shared with ``_Bert384Adapter``.
-    """
+    Weight resolution is the frozen `qwen_forward.find_weights` (QWEN_WEIGHTS ->
+    XDNA_HOME/weights/qwen3-0.6b -> HF cache), deliberately NOT re-implemented:
+    the published Qwen numbers were computed over whatever that resolver picks
+    (ADR-0002)."""
+    from qwen_backend import QwenBf16Backend
+    from qwen_forward import find_weights, forward, load_model, load_weights
+    from transformers import AutoTokenizer
+    sp = find_weights()
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-Embedding-0.6B")
+    npu = QwenBf16Backend()
+    model = load_model(sp, npu.run)
+    weights = load_weights(sp)
 
-    def __init__(self, spec):
-        self._spec = spec
-        self._model = self._weights = self._npu = self._spath = self._tok = None
-
-    def _find_safetensors(self):
-        if self._spath:
-            return self._spath
-        # single resolver, shared with the helper scripts: QWEN_WEIGHTS ->
-        # XDNA_HOME/weights/qwen3-0.6b -> HF cache (HF_HOME-aware). The inline
-        # glob of ~/.cache/... ignored both XDNA_HOME and HF_HOME, so the weights
-        # were "not found" whenever either was relocated.
-        from qwen_forward import find_weights
-        self._spath = find_weights()
-        return self._spath
-
-    def load(self):
-        if self._model is not None:
-            return
-        from qwen_backend import QwenBf16Backend
-        from qwen_forward import load_model, load_weights
-        from transformers import AutoTokenizer
-        sp = self._find_safetensors()
-        self._tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-Embedding-0.6B")
-        self._npu = QwenBf16Backend()
-        self._model = load_model(sp, self._npu.run)
-        self._weights = load_weights(sp)
-
-    def embed(self, spec, texts):
-        from qwen_forward import forward
-        self.load()
-        model, npu, weights = self._model, self._npu, self._weights
-        return embed_in_batches(
-            self._tok,
-            lambda ids, mask: forward(model, ids, mask, npu.run, weights),
-            spec, texts)
+    def run_forward(ids, mask):
+        return forward(model, ids, mask, npu.run, weights)
+    return tok, run_forward
 
 
-_NPU_ADAPTERS: dict[str, type[_NpuAdapter]] = {
-    "bert384": _Bert384Adapter,
-    "qwen": _QwenAdapter,
+class _NpuFamily(Protocol):
+    """The family seam (#166): a callable ModelSpec -> (tokenizer, forward).
+
+    `forward(ids, mask) -> ndarray [batch, dim]`. That is ALL a model family
+    supplies -- lazy load, padding, batching and the NPU lock live once in
+    NpuModelAdapter below, not in every family."""
+    def __call__(self, spec: ModelSpec): ...
+
+
+_NPU_FAMILIES: dict[str, _NpuFamily] = {
+    "bert384": _bert384_family,
+    "qwen": _qwen_family,
 }
+
+
+class NpuModelAdapter:
+    """The ONE adapter over any compiled NPU family.
+
+    The pre-#166 pair (`_Bert384Adapter`, `_QwenAdapter`) each re-implemented
+    the same orchestration (lazy load + `embed_in_batches`, with `spec` carried
+    twice through the protocol) around a different forward. Now the family
+    builds `(tokenizer, forward)` and this class owns the rest."""
+
+    def __init__(self, spec: ModelSpec):
+        self._spec = spec
+        self._tok = None
+        self._forward = None
+
+    def _ensure(self):
+        if self._forward is None:
+            self._tok, self._forward = _NPU_FAMILIES[self._spec.npu](self._spec)
+        return self._tok, self._forward
+
+    def embed(self, spec: ModelSpec, texts: list[str]) -> np.ndarray:
+        tok, forward = self._ensure()
+        return embed_in_batches(tok, forward, spec, texts)
 
 
 # ─── factory ─────────────────────────────────────────────────────────────────
@@ -540,134 +476,8 @@ def make_backend(backend: str, spec: ModelSpec, use_compile: bool | None = None)
     if backend == "gpu":
         return GpuBackend(spec, use_compile=use_compile)
     if backend == "auto":
+        # lazy: engine/auto.py imports this module (it drives Cpu/Gpu/NpuBackend
+        # through the module attribute, so test stubs on backends.* stay the seam)
+        from .auto import AutoBackend
         return AutoBackend(spec, use_compile=use_compile)
     raise ValueError(f"unknown backend '{backend}'")
-
-
-class AutoBackend:
-    """Picks cpu / gpu / npu per (machine, model) by measuring them once.
-
-    On warmup it times a probe batch on every backend this machine can run for
-    this model, then caches the winner for the process lifetime. Measuring, not
-    guessing, is the point: on XDNA 1 CPU bf16 beats the NPU (#24) and the iGPU
-    beats CPU (#25) -- and which of those wins is a property of the machine,
-    not of the code.
-
-    Device backends are serial resources (amdxdna serialises kernel execution —
-    four GEMMs enqueued together wait in the same time as the same four run
-    one at a time, measured; a GPU holds model weights in VRAM), so candidates
-    are built and released one at a time during calibration. Only backends
-    within FAIL_SLOW_FRACTION
-    of the fastest stay live; releasing the rest is what keeps an iGPU + NPU
-    combination from exhausting either budget.
-    """
-    name = "auto"
-
-    # A backend stays live only if it is within this factor of the best
-    # measurement. Median-of-3 is stable enough that no wider margin is needed.
-    FAIL_SLOW_FRACTION = 0.20
-
-    def __init__(self, spec: ModelSpec, use_compile: bool = False):
-        self.spec = spec
-        self._use_compile = use_compile
-        self._pool: dict[str, object] = {}     # backend name -> live instance
-        self._choice = None                    # winner after calibration
-        self._last_choice = None
-
-    @property
-    def dim(self) -> int:
-        return self.spec.dim or self._cpu().dim
-
-    def _cpu(self):
-        eng = self._pool.get("cpu")
-        if eng is None:
-            eng = CpuBackend(self.spec)
-            self._pool["cpu"] = eng
-        return eng
-
-    def _candidates(self) -> list[str]:
-        """Backends this machine could run for this model, before measuring."""
-        cands = ["cpu"]
-        if gpu_available():
-            cands.append("gpu")
-        if self.spec.npu is not None and npu_available():
-            cands.append("npu")
-        return cands
-
-    def warmup(self):
-        self._choice = self._calibrate()
-
-    def _calibrate(self) -> str:
-        """Measure one candidate at a time; keep the ones worth keeping."""
-        import statistics
-
-        probe = [
-            "the quick brown fox jumps over the lazy dog in the park",
-            "machine learning models process text into dense vectors",
-            "a cat sleeps quietly on the windowsill all afternoon",
-        ]
-        measured: list[tuple[str, float, object]] = []
-        for name in self._candidates():
-            if name == "cpu":
-                eng = self._cpu()
-            else:
-                try:
-                    eng = (GpuBackend(self.spec, use_compile=self._use_compile)
-                           if name == "gpu" else NpuBackend(self.spec))
-                # blind: third-party backend init fails in ANY way (torch
-                # asserts, HF downloads, device refusals); "unavailable" is
-                # the verdict and the reason+error go to stderr
-                except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-                    sys.stderr.write(f"[auto] {name} unavailable ({e}); skipping\n")
-                    continue
-            try:
-                eng.warmup()
-                ts = []
-                for _ in range(3):
-                    t0 = time.monotonic()
-                    eng.embed(probe)
-                    sync = getattr(eng, "synchronize", None)
-                    if sync is not None:
-                        sync()
-                    ts.append(time.monotonic() - t0)
-                measured.append((name, statistics.median(ts), eng))
-            # blind: measuring a candidate runs arbitrary model code; any
-            # failure means "candidate unusable", the reason+error go to stderr
-            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-                sys.stderr.write(f"[auto] {name} probe failed ({e}); skipping\n")
-        if not measured:
-            return "cpu"
-        best = min(t for _n, t, _e in measured)
-        keep = [m for m in measured if m[1] <= max(best, 1e-12) / self.FAIL_SLOW_FRACTION]
-        self._pool = {name: eng for name, _t, eng in keep}
-        winner = min(keep, key=lambda m: m[1])[0]
-        sys.stderr.write(
-            "[auto] calibrated: "
-            + " ".join(f"{name}={t*1000:.1f}ms" for name, t, _e in measured)
-            + f" -> {winner} (pool: {','.join(sorted(self._pool))})\n")
-        return winner
-
-    def embed(self, texts: list[str]) -> np.ndarray:
-        if self._choice is None:      # not warmed (direct use); stay on cpu
-            self._choice = "cpu"
-        # Winner first, then the other live backends: a transient device failure
-        # degrades to a correct answer instead of an error.
-        order = [self._choice] + [n for n in sorted(self._pool) if n != self._choice]
-        for name in order:
-            eng = self._pool.get(name)
-            if eng is None:
-                continue
-            try:
-                out = eng.embed(texts)
-            # blind: degrade-don't-raise contract -- a device/adapter
-            # failure must fall back to a correct CPU answer, not kill the
-            # request; reason+error go to stderr and _last_choice flips
-            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-                sys.stderr.write(f"[auto] {name} failed ({e}); falling back\n")
-                self._pool.pop(name, None)
-                self._choice = "cpu"
-                continue
-            self._last_choice = name
-            return out
-        self._last_choice = "cpu"
-        return self._cpu().embed(texts)

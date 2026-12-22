@@ -37,7 +37,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Queue
 
 from .backends import (BACKENDS, make_backend, gpu_available, npu_available,
-                        compile_requested, NPU_BATCH, EmbedBackend)
+                        compile_requested, EmbedBackend)
+from .npu_geometry import NPU_BATCH
 from .models import REGISTRY, resolve
 
 # defaults tunable via CLI
@@ -193,7 +194,7 @@ class EnginePool:
         if key not in self._workers:
             with self._lock:
                 if key not in self._workers:
-                    spec, _ = resolve(alias)
+                    spec = resolve(alias)
                     eng = make_backend(backend, spec,
                                 use_compile=self.use_compile)
                     eng.warmup()
@@ -202,7 +203,7 @@ class EnginePool:
                         name=f"{alias}:{backend}")
                     sys.stderr.write(
                         f"[pool] loaded {alias} ({backend}) -> worker started\n")
-        return self._workers[key], resolve(alias)[0]
+        return self._workers[key], resolve(alias)
 
     def stop_all(self):
         for w in self._workers.values():

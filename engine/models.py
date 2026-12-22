@@ -70,16 +70,17 @@ REGISTRY: dict[str, ModelSpec] = {
 }
 
 
-def resolve(model: str) -> tuple[ModelSpec, bool]:
-    """Resolve a `-m` argument to (ModelSpec, is_arbitrary_hf_id).
+def resolve(model: str) -> ModelSpec:
+    """Resolve a `-m` argument to a ModelSpec.
 
     If `model` matches a registry alias, return that spec. Otherwise treat it as
-    an arbitrary HuggingFace id (CPU-only, mean pooling, seq 512).
-    """
+    an arbitrary HuggingFace id (CPU-only, mean pooling, seq 512; `spec.npu is
+    None` is what marks it). Returns the spec alone: the bool the tuple used to
+    carry (`is_arbitrary_hf_id`) had no production reader (#166)."""
     if model in REGISTRY:
-        return REGISTRY[model], False
+        return REGISTRY[model]
     # arbitrary HF id -> CPU-only spec
     return ModelSpec(
         alias=model, hf_id=model, dim=0, max_seq=512,
         pooling="mean", normalize=True, npu=None,
-    ), True
+    )

@@ -60,7 +60,7 @@ class StubBackend:
     def __init__(self, spec, calls=None, last_choice=None):
         self.spec = spec
         self.calls = calls if calls is not None else []
-        self._last_choice = last_choice
+        self.chosen = last_choice
 
     def warmup(self):
         pass

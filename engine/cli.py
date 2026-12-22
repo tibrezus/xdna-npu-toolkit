@@ -20,8 +20,10 @@ import numpy as np
 
 from . import __version__
 from .models import REGISTRY, resolve
+from .auto import AutoBackend
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
-                        AutoBackend, compile_requested, NPU_BATCH, npu_device_node)
+                        compile_requested, npu_device_node)
+from .npu_geometry import NPU_BATCH
 from xdna_npu.errors import XdnaToolkitError
 from xdna_npu.timeouts import MODEL_RUN_TIMEOUT
 from xdna_npu.validate import Status, memlock_check
@@ -100,7 +102,7 @@ def _backend_for(backend: str, spec, use_compile: bool | None = None):
 # ─── subcommands ─────────────────────────────────────────────────────────────
 
 def cmd_embed(args):
-    spec, _ = resolve(args.model)
+    spec = resolve(args.model)
     banner(args.model, args.backend)
     eng = _backend_for(args.backend, spec, use_compile=args.use_compile)
     texts = _read_inputs(args)
@@ -117,7 +119,7 @@ def cmd_embed(args):
     eval_ms = (time.time() - t0) * 1000
     chosen = getattr(eng, "name", args.backend)
     if isinstance(eng, AutoBackend):
-        chosen = f"auto->{eng._last_choice}"
+        chosen = f"auto->{eng.chosen}"
     sys.stderr.write(
         f"  eval     : {eval_ms:>8.1f} ms  ({_c(chosen, CYAN)})  "
         f"[{eval_ms/max(len(texts),1)*1000:.1f} us/text]\n")
@@ -147,7 +149,7 @@ def _emit(args, texts, vecs):
 def cmd_server(args):
     from .server import serve
     banner(args.model, args.backend)
-    spec, _ = resolve(args.model)
+    spec = resolve(args.model)
     if args.backend == "npu" and spec.npu is None:
         sys.stderr.write(
             f"warn: default model '{args.model}' has no NPU kernels; "
@@ -215,7 +217,7 @@ def _bench_one_subprocess(model: str, backend: str, sizes_csv: str,
 
 
 def cmd_bench(args):
-    spec, _ = resolve(args.model)
+    spec = resolve(args.model)
     banner(args.model, args.backend)
     sizes = [int(s) for s in args.sizes.split(",")] if args.sizes else [1, 8, 32, 64]
     sample = "dogs and cats play together in the sunny park on a warm afternoon"
@@ -265,7 +267,7 @@ def _bench_one_inproc(b, spec, sizes, sample, compiled: bool = False):
             eng.embed(texts)
             samples.append(time.time() - t0)
         dt = min(samples)
-        chosen = getattr(eng, "_last_choice", None) or getattr(eng, "name", b)
+        chosen = getattr(eng, "chosen", None) or getattr(eng, "name", b)
         tag = f"{b}->{chosen}" if b == "auto" and chosen else b
         if compiled:
             # tag the mode: a compiled row is not comparable with an eager row

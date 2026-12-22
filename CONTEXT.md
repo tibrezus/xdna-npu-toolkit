@@ -28,10 +28,12 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 
 | module | LOC | public surface | depth |
 |---|---|---|---|
-| `engine/models.py` | 85 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
-| `engine/backends.py` | 673 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `NPU_DEVICE_NODE` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002) |
-| `engine/server.py` | 425 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
-| `engine/cli.py` | 412 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `engine/models.py` | 86 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
+| `engine/backends.py` | 483 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `embed_in_batches`, `NpuModelAdapter`, `_NPU_FAMILIES` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002); the family seam is `ModelSpec -> (tokenizer, forward)` (#166) |
+| `engine/auto.py` | 155 | `AutoBackend`, `chosen` | deep — the calibrator policy (candidate list, probe timing, keep/drop pool, runtime fallback) over the data-plane backends; reaches them through the `backends` module attribute so test stubs stay the seam (#166) |
+| `engine/npu_geometry.py` | 57 | `NPU_COMPILED_M`, `NPU_MAX_SEQ`, `NPU_BATCH`, `check_npu_geometry` | deep — the published bf16 xclbin geometry and its device-free registry check (#81, #166) |
+| `engine/server.py` | 426 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
+| `engine/cli.py` | 414 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
 | `xdna_npu/detect.py` | 222 | `detect()` → `NpuDevice` | mixed — the result dataclass has 13 fields (`detect.py:58-72`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
@@ -57,8 +59,9 @@ for one thing, that is recorded, not smoothed over.
 - **stack-not-ready vs device-refused** — the two failure categories the toolkit distinguishes, one home since #101: `xdna_npu/errors.py#XdnaToolkitError` roots the taxonomy; `StackNotReadyError` is *this machine is missing something* (missing `xrt-smi`, no CPython 3.12 with the AMD stack, no accelerator visible to torch) — what `doctor`/`status`/`enable` diagnose; `DeviceOperationError` is *the device or driver refused the operation* (refused SET_STATE, failing GET_INFO ioctl, `ioctl.NpuIoctlError` as its leaf) — what `validate` reports. Design/config errors (`check_npu_geometry`, "adapter not implemented", unknown pooling) are deliberately OUTSIDE the taxonomy and stay `RuntimeError`/`ValueError` so no degrade path can swallow them (ADR-0005). Every remaining broad `except Exception` in production carries a `blind:` why-marker, enforced by `tests/test_errors.py`.
 - **compiled M** — the tile-row count baked into an `.xclbin` at design time. The
   engine pads a batch to `BATCH × seq`; the kernel knows the truth. One home since
-  #81: `engine/backends.py` `NPU_COMPILED_M` / `NPU_MAX_SEQ` / `NPU_BATCH`, read by
-  both adapters, `engine/server.py` `DEFAULT_MAX_BATCH` and `engine/cli.py --max-batch`.
+  #81: `engine/npu_geometry.py` `NPU_COMPILED_M` / `NPU_MAX_SEQ` / `NPU_BATCH`, read by
+  the NPU backend/batching driver, `engine/server.py` `DEFAULT_MAX_BATCH` and
+  `engine/cli.py --max-batch`; moved out of `engine/backends.py` in #166.
   `check_npu_geometry()` asserts the registry against it, device-free, so CI catches a
   spec that cannot run instead of a device assert far from the cause. The compiled value
   itself is provenance in the frozen backends (`serve/qwen_backend.py:8` shape table,

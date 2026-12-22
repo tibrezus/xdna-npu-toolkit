@@ -40,6 +40,7 @@ from pathlib import Path
 import numpy as np
 
 from engine import backends, models, server as server_mod
+from engine.auto import AutoBackend
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -153,7 +154,7 @@ def test_auto_probe_failure_names_the_candidate_and_the_error(monkeypatch, capsy
     monkeypatch.setattr(backends, "NpuBackend", lambda spec_arg: _BoomBackend(spec_arg))
     monkeypatch.setattr(backends, "npu_available", lambda: True)
 
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     auto.warmup()
     err = capsys.readouterr().err
     assert auto._choice == "cpu"
@@ -238,7 +239,7 @@ def test_auto_falls_back_to_cpu_with_the_reason_when_the_winner_breaks(monkeypat
     monkeypatch.setattr(backends, "NpuBackend", build_npu)
     monkeypatch.setattr(backends, "npu_available", lambda: True)
 
-    auto = backends.AutoBackend(spec)
+    auto = AutoBackend(spec)
     auto.warmup()
     assert auto._choice == "npu", "the probe must still win calibration"
     assert built, "the npu candidate was never constructed"
@@ -246,7 +247,7 @@ def test_auto_falls_back_to_cpu_with_the_reason_when_the_winner_breaks(monkeypat
     out = auto.embed(["hello"])
     err = capsys.readouterr().err
     assert out.shape == (1, 384), "the caller must still get a correct vector"
-    assert auto._last_choice == "cpu", auto._last_choice
+    assert auto.chosen == "cpu", auto.chosen
     assert "npu failed" in err and "device refused" in err, (
         f"the fallback was SILENT ({err!r}): _choice flipped but the operator "
         "sees nothing -- BLE001's leaf claims record-don't-silence"
