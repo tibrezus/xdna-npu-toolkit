@@ -84,6 +84,23 @@ REGISTRY: dict[str, ModelSpec] = {
         dim=384, max_seq=64, pooling="mean", normalize=True,
         npu="bert384", weights_dir=_weights("e5-small"),
     ),
+    # #176: three more 384/1536 12-layer BERT encoders -- identical GEMM shapes
+    # to MiniLM, so they join the same compiled family with no new xclbins.
+    "minilm-l12": ModelSpec(
+        alias="minilm-l12", hf_id="sentence-transformers/all-MiniLM-L12-v2",
+        dim=384, max_seq=64, pooling="mean", normalize=True,
+        npu="bert384", weights_dir=_weights("minilm-l12"),
+    ),
+    "multilingual-e5-small": ModelSpec(
+        alias="multilingual-e5-small", hf_id="intfloat/multilingual-e5-small",
+        dim=384, max_seq=64, pooling="mean", normalize=True,
+        npu="bert384", weights_dir=_weights("multilingual-e5-small"),
+    ),
+    "gte-small": ModelSpec(
+        alias="gte-small", hf_id="thenlper/gte-small",
+        dim=384, max_seq=64, pooling="mean", normalize=True,
+        npu="bert384", weights_dir=_weights("gte-small"),
+    ),
 }
 
 

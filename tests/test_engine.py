@@ -89,6 +89,19 @@ def test_bert384_family_declares_shared_kernels():
     assert all(s.dim == 384 for s in fam)
 
 
+def test_the_bert384_family_covers_the_extra_384_models():
+    """#176: three more 384/1536 12-layer BERT encoders share the compiled
+    MiniLM kernels -- the family is shape-defined, so no new xclbin exists."""
+    for alias, hf, pooling in (
+        ("minilm-l12", "sentence-transformers/all-MiniLM-L12-v2", "mean"),
+        ("multilingual-e5-small", "intfloat/multilingual-e5-small", "mean"),
+        ("gte-small", "thenlper/gte-small", "mean"),
+    ):
+        s = models.REGISTRY[alias]
+        assert (s.hf_id, s.dim, s.max_seq, s.pooling, s.npu) == (
+            hf, 384, 64, pooling, "bert384"), alias
+
+
 def test_resolve_registered_vs_arbitrary():
     """#166: resolve() returns the ModelSpec alone -- `npu is None` is what
     marks an arbitrary HF id (the dropped bool had no production reader)."""
@@ -521,6 +534,20 @@ def test_embeddings_base64_and_dimensions(http_server):
 ])
 def test_request_validation(http_server, body, status):
     assert _post(http_server, body)[0] == status
+
+
+def test_rerank_roundtrip(http_server):
+    body = {"model": "minilm", "query": "hello",
+            "documents": ["hello", "world"], "return_documents": True}
+    http_server.request("POST", "/v1/rerank", json.dumps(body),
+                        {"Content-Type": "application/json"})
+    r = http_server.getresponse()
+    out = json.loads(r.read())
+    assert r.status == 200, out
+    assert out["object"] == "list" and out["model"] == "minilm"
+    assert sorted(x["index"] for x in out["results"]) == [0, 1]
+    assert all("relevance_score" in x and "document" in x
+               for x in out["results"])
 
 
 def test_unknown_backend_rejected(http_server):

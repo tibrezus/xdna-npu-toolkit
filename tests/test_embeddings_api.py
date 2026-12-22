@@ -14,7 +14,8 @@ import pytest
 
 from engine import server
 from engine.embeddings import (ApiProblem, EmbeddingsRequest, Limits,
-                               handle_embeddings, parse_request)
+                               RerankRequest, handle_embeddings, handle_rerank,
+                               parse_request, parse_rerank_request)
 from engine.server import BatchOutcome
 
 ROOT = Path(__file__).parent.parent
@@ -200,6 +201,146 @@ def test_the_contract_lives_in_one_module_and_the_handler_is_an_adapter():
         assert token in emb, f"{token!r} is not in engine/embeddings.py"
         assert token not in srv, f"{token!r} is restated in engine/server.py"
     assert "handle_embeddings(body, pool, limits)" in srv
+    assert "handle_rerank(body, pool, limits)" in srv
+    for token in ("'query' is empty", "'documents' is empty",
+                  "'top_n' must be a positive integer"):
+        assert token in emb, f"{token!r} is not in engine/embeddings.py"
+        assert token not in srv, f"{token!r} is restated in engine/server.py"
     assert "_xdna_batch_size" not in srv
     assert "pool._workers" not in srv
     assert "attr-defined" not in srv
+
+
+# ─── POST /v1/rerank (#176) ─────────────────────────────────────────────────
+
+class RerankWorker:
+    """Returns caller-supplied vectors for one `[query, *docs]` submission."""
+    backend_name = "fake"
+
+    def __init__(self, vecs, fail: bool = False):
+        self.vecs = np.asarray(vecs, np.float32)
+        self.fail = fail
+        self.calls = []
+
+    def submit(self, texts):
+        self.calls.append(list(texts))
+        if self.fail:
+            raise RuntimeError("kernel exploded")
+        return BatchOutcome(vecs=self.vecs[:len(texts)], wall_ms=2.5,
+                            batch_size=len(texts))
+
+
+def _rerank_pool(vecs, **kw):
+    w = RerankWorker(vecs, **kw)
+    return FakePool(worker=w, dim=3), w
+
+
+def test_handle_rerank_scores_sort_and_one_submission():
+    vecs = [[1, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
+    pool, w = _rerank_pool(vecs)
+    status, out = handle_rerank(
+        {"query": "q", "documents": ["same", "orthogonal", "diagonal"],
+         "model": "minilm"}, pool, LIM)
+    assert status == 200
+    assert out["object"] == "list" and out["model"] == "minilm"
+    assert [r["index"] for r in out["results"]] == [0, 2, 1]
+    scores = [r["relevance_score"] for r in out["results"]]
+    assert scores[0] == 1.0 and scores[2] == 0.0
+    assert abs(scores[1] - 0.707107) < 1e-6
+    assert all("document" not in r for r in out["results"]), "opt-in echo"
+    assert out["usage"]["prompt_tokens"] == out["usage"]["total_tokens"] > 0
+    assert out["xdna_meta"] == {"backend": "fake", "batch_size": 4,
+                                "wall_ms": 2.5, "dim": 3}
+    assert w.calls == [["q", "same", "orthogonal", "diagonal"]], "ONE batch"
+    assert pool.gets == [("minilm", "cpu")]
+
+
+def test_handle_rerank_top_n_clamps_and_echoes_documents():
+    vecs = [[1, 0, 0], [1, 0, 0], [0, 1, 0]]
+    pool, _ = _rerank_pool(vecs)
+    status, out = handle_rerank(
+        {"query": "q", "documents": [{"text": "a", "id": 9}, "b"],
+         "top_n": 1, "return_documents": True}, pool, LIM)
+    assert status == 200 and len(out["results"]) == 1
+    assert out["results"][0] == {"index": 0, "relevance_score": 1.0,
+                                 "document": {"text": "a"}}
+    status, out = handle_rerank(
+        {"query": "q", "documents": ["a", "b"], "top_n": 99}, pool, LIM)
+    assert status == 200 and len(out["results"]) == 2, "top_n clamps to len(documents)"
+
+
+def test_handle_rerank_ties_keep_document_order_and_zero_norm_is_zero():
+    pool, _ = _rerank_pool([[1, 0, 0], [1, 0, 0], [1, 0, 0]])
+    status, out = handle_rerank(
+        {"query": "q", "documents": ["a", "b"]}, pool, LIM)
+    assert status == 200
+    assert [r["index"] for r in out["results"]] == [0, 1]
+    pool, _ = _rerank_pool([[0, 0, 0], [1, 0, 0]])
+    status, out = handle_rerank(
+        {"query": "q", "documents": ["a"]}, pool, LIM)
+    assert status == 200
+    assert out["results"][0]["relevance_score"] == 0.0, "zero norm must not be NaN"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("nope", 400),                                          # non-dict body
+    ({}, 400),                                              # missing query
+    ({"query": 1, "documents": ["a"]}, 400),                # query not a string
+    ({"query": "", "documents": ["a"]}, 400),               # empty query
+    ({"query": "x" * 17, "documents": ["a"]}, 413),         # query over char cap
+    ({"query": "q"}, 400),                                  # missing documents
+    ({"query": "q", "documents": "a"}, 400),                # documents not a list
+    ({"query": "q", "documents": []}, 400),                 # empty documents
+    ({"query": "q", "documents": ["a"] * 5}, 413),          # over item cap
+    ({"query": "q", "documents": [3]}, 400),                # non-string item
+    ({"query": "q", "documents": [{"x": 1}]}, 400),         # dict without text
+    ({"query": "q", "documents": ["x" * 17]}, 413),         # doc over char cap
+    ({"query": "q", "documents": ["a"], "top_n": 0}, 400),
+    ({"query": "q", "documents": ["a"], "top_n": True}, 400),   # bool is not int
+    ({"query": "q", "documents": ["a"], "top_n": "2"}, 400),
+    ({"query": "q", "documents": ["a"], "return_documents": "yes"}, 400),
+    ({"query": "q", "documents": ["a"], "backend": "mps"}, 400),
+])
+def test_parse_rerank_request_rejects_with_the_openai_error(body, expected):
+    p = parse_rerank_request(body, LIM, "minilm", "cpu")
+    assert isinstance(p, ApiProblem), p
+    assert p.status == expected
+    status, payload = p.response()
+    assert status == expected and payload["error"]["code"] == expected
+    assert payload["error"]["message"]
+
+
+def test_parse_rerank_request_accepts_and_defaults():
+    req = parse_rerank_request(
+        {"query": "q", "documents": ["a", {"text": "b"}]}, LIM, "minilm", "cpu")
+    assert isinstance(req, RerankRequest)
+    assert req.documents == ["a", "b"] and req.alias == "minilm"
+    assert req.backend == "cpu" and req.top_n is None
+    assert req.return_documents is False
+    clamped = parse_rerank_request(
+        {"query": "q", "documents": ["a", "b"], "top_n": 99}, LIM, "minilm", "cpu")
+    assert clamped.top_n == 2, "top_n larger than len(documents) clamps"
+
+
+def test_handle_rerank_problem_returns_without_touching_the_pool():
+    pool = FakePool()
+    status, payload = handle_rerank({"query": "q", "documents": []}, pool, LIM)
+    assert status == 400 and payload["error"]["code"] == 400
+    assert pool.gets == [], "a rejected request must not load a backend"
+
+
+def test_handle_rerank_503_500_and_vector_count_mismatch():
+    pool = FakePool(load_error=RuntimeError("no kernels"))
+    status, payload = handle_rerank({"query": "q", "documents": ["a"]}, pool, LIM)
+    assert status == 503 and "no kernels" in payload["error"]["message"]
+    assert payload["error"]["type"] == "service_unavailable"
+
+    pool, _ = _rerank_pool([[1, 0, 0]], fail=True)
+    status, payload = handle_rerank({"query": "q", "documents": ["a"]}, pool, LIM)
+    assert status == 500 and "kernel exploded" in payload["error"]["message"]
+    assert payload["error"]["type"] == "inference_error"
+
+    pool, _ = _rerank_pool([[1, 0, 0], [1, 0, 0]])
+    status, payload = handle_rerank(
+        {"query": "q", "documents": ["a", "b"]}, pool, LIM)
+    assert status == 500 and "expected 3 vectors" in payload["error"]["message"]
