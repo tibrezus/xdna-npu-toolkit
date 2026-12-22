@@ -569,7 +569,7 @@ def test_the_blind_catch_inventory_is_exactly_the_eight_documented_sites():
          "# blind: measuring a candidate runs arbitrary model code; any"),
         ("engine/auto.py",
          "# blind: degrade-don't-raise contract -- a device/adapter"),
-        ("engine/cli.py",
+        ("engine/bench.py",
          "# blind: benching a backend runs arbitrary model/init code; \"unavailable\""),
         ("engine/server.py",
          "# blind: one poisoned batch must not kill the worker thread;"),

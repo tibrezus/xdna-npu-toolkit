@@ -27,7 +27,7 @@ import subprocess
 
 import pytest
 
-from engine import cli as engine_cli
+from engine import bench, cli as engine_cli
 from xdna_npu import cli as npu_cli, embed, enable, validate, verdict
 from xdna_npu.detect import NpuDevice
 from xdna_npu.timeouts import MODEL_RUN_TIMEOUT, PROBE_TIMEOUT
@@ -314,19 +314,21 @@ def test_bench_subprocess_timeout_becomes_an_unavailable_row(monkeypatch):
     shape as the other unavailable rows, naming the backend and the bound --
     a hung backend must not hang `bench -b all` with no output."""
     rec = Recorder()
-    monkeypatch.setattr(engine_cli.subprocess, "run", rec)
-    rows = engine_cli._bench_one_subprocess("minilm", "cpu", "1,8")
+    # #168: the bench runner (and its bound) lives in engine/bench.py
+    monkeypatch.setattr(bench.subprocess, "run", rec)
+    rows = bench.run_subprocess("minilm", "cpu", "1,8")
     assert len(rows) == 1, rows
-    assert rows[0].startswith("cpu"), rows
-    assert "unavailable" in rows[0] and "no answer in 300s" in rows[0], rows[0]
-    assert "hung backend" in rows[0], rows[0]
+    line = bench.render_row(rows[0])
+    assert rows[0].tag == "cpu" and line.startswith("cpu"), rows[0]
+    assert "unavailable" in line and "no answer in 300s" in line, line
+    assert "hung backend" in line, line
     cmd, kw = rec.calls[0]
-    assert kw["timeout"] == engine_cli.MODEL_RUN_TIMEOUT == 300   # one home:
-    assert engine_cli.MODEL_RUN_TIMEOUT is MODEL_RUN_TIMEOUT      # not a copy
+    assert kw["timeout"] == bench.MODEL_RUN_TIMEOUT == 300        # one home:
+    assert bench.MODEL_RUN_TIMEOUT is MODEL_RUN_TIMEOUT            # not a copy
     # The value being equal would pass any equality assert, so pin the
     # SOURCE too: the bench worker must use the imported name, not re-inline
     # 300 (the old local constant was exactly that duplication, review 6).
-    src = pathlib.Path(engine_cli.__file__).read_text(encoding="utf-8")
+    src = pathlib.Path(bench.__file__).read_text(encoding="utf-8")
     assert "timeout=MODEL_RUN_TIMEOUT" in src, "bench bound is not the imported name"
     assert "timeout=300" not in src and "= 300" not in src, "300 re-inlined"
 
