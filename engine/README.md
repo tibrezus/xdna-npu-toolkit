@@ -16,6 +16,9 @@ curl -X POST http://127.0.0.1:8080/v1/embeddings \
   -H 'Content-Type: application/json' \
   -d '{"model":"minilm","input":["a dog runs","a puppy sprints"]}'
 
+# compile a BERT-class encoder for the NPU (config -> kernels -> manifest)
+xdna-embed compile google-bert/bert-base-uncased
+
 # benchmark / inspect
 xdna-embed bench -m minilm -b all
 xdna-embed bench -m minilm -b gpu --compile   # fused CUDA-graph forward (see "Compile mode")
@@ -30,6 +33,7 @@ xdna-embed info        # NPU device + backend status
 | `embed`  | `llama-embedding`          | embed text(s); compact / json / numpy output        |
 | `server` | `llama-server --embedding` | OpenAI-compatible `/v1/embeddings` + `/v1/models`   |
 | `bench`  | `llama-bench`              | min-of-K timing across backends & batch sizes       |
+| `compile`| —                          | compile bf16 GEMM kernels for a BERT-class encoder  |
 | `list`   | —                          | registered models + which run on the NPU            |
 | `info`   | —                          | NPU device, perms, memlock, compiled models         |
 
@@ -75,10 +79,51 @@ Linear shapes. Context count is **not** the obstacle — this box holds 24
 distinct xclbins and 96 `hw_context` objects at once (measured, see
 `iron/results/npu-capability-coverage.md`); what amdxdna *does* do is serialise
 kernel execution, so extra contexts buy no overlap.
-`minilm` and `qwen3-0.6b` are compiled and ready. Adding a model = compile its
-GEMM shapes with IRON + add a family factory in `engine/backends.py` that returns
-`(tokenizer, forward)` and register it in `_NPU_FAMILIES` (see `_bert384_family`
-/ `_qwen_family`), plus a `ModelSpec` in `engine/models.py`.
+`minilm` and `qwen3-0.6b` are compiled and ready. For a BERT-class encoder,
+`xdna-embed compile <hf-id>` does the whole job: it reads the model's
+`config.json`, derives the four Linear shapes (qkv fused, o, ffn1, ffn2),
+compiles the bf16 GEMM xclbins with whole_array + Peano + aiecc, and writes a
+family manifest under the gemms root. `xdna-embed list` then shows the model as
+NPU-ready and `embed -b npu`/`server -b npu` can run it (see "Compile a model"
+below). A family that needs a custom forward (like `qwen3-0.6b`, a decoder with
+RMSNorm/GQA/SwiGLU) still supplies one family factory in `engine/backends.py`
+returning `(tokenizer, forward)` and registers it in `_NPU_FAMILIES` (see
+`_qwen_family`), plus a `ModelSpec` in `engine/models.py`.
+
+## Compile a model
+
+```bash
+xdna-embed compile BAAI/bge-base-en-v1.5            # or a local model directory
+xdna-embed compile google-bert/bert-base-uncased --pooling cls --alias bert-cls
+```
+
+The compiler needs the IRON/AIE toolchain the build scripts use:
+`aiecc` on `PATH`, `PEANO_INSTALL_DIR` (llvm-aie), `MLIR_AIE` (the mlir-aie
+checkout with `whole_array.py`, default `$XDNA_HOME/iron/mlir-aie/v132`),
+`MLIR_AIE_DIR` (the mlir_aie wheel with `include/aie_api`), and the `aie`
+Python package importable. A missing piece is a one-line `error:` naming what
+to set -- nothing is run.
+
+What it does:
+
+1. **Shape extraction** — `config.json` -> the four BERT Linear (K, N) shapes.
+   The model must be a BERT-class encoder (`bert`, `roberta`, `xlm-roberta`,
+   `camembert`, `electra`), with `hidden_size`/`intermediate_size` divisible by
+   the whole_array tiles (`k=64`, `4 cols x n=32`) and
+   `max_position_embeddings >= 64` (the compiled seq length). Unsupported
+   configs fail before any tool runs.
+2. **Build** — emit MLIR with `whole_array.py` (`--dev npu --dtype_in bf16
+   --dtype_out bf16 -M 4096 -m 64 -k 64 -n 32 --n-aie-cols 4`), compile
+   `aie_kernels/aie2/mm.cc` with Peano at the tile dims read back from the
+   emitted design, link with `aiecc`. Every step is bounded (`COMPILE_TIMEOUT`).
+3. **Manifest** — `<gemms root>/bert-<hidden>-<intermediate>/manifest.json`
+   records the kernel files (+ sizes/sha256) and the model entry (alias, hf_id,
+   pooling, n_heads, n_layers). The gemms root is `$XDNA_GEMM_ROOT` or
+   `$XDNA_HOME/iron/gemms`.
+4. **Registration** — `xdna-embed list` and `-m <alias>` read the manifests:
+   the model is NPU-ready in the next process with no edit to the static
+   registry. Models that share the four GEMM shapes share one compiled family
+   (a second model with the same shapes reuses the kernels).
 
 ## The honest performance picture (this machine)
 
@@ -200,9 +245,11 @@ Qwen3-0.6B at `$QWEN_WEIGHTS` or the HF cache. Compiled GEMM xclbins at
 engine/
   cli.py        argparse subcommands + llama.cpp-style banner/timings
   backends.py   the data plane: Cpu/Gpu/NpuBackend, NpuModelAdapter + _NPU_FAMILIES, batching
+  compile.py    xdna-embed compile: shape extraction, IRON GEMM build, family manifest
+  npu_bert.py   compiled-family runtime: manifest GEMMs + the generic BERT forward
   auto.py       AutoBackend (calibrate + keep/drop pool + fallback)
   npu_geometry.py  the published bf16 xclbin geometry (NPU_COMPILED_M / BATCH)
   embeddings.py the POST /v1/embeddings contract (validation/pool/shape)
   server.py     stdlib HTTP server: micro-batch worker, pool, thin handler
-  models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter)
+  models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter) + gemms_root
 ```

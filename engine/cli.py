@@ -4,6 +4,7 @@
     xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy
     xdena-embed server -m minilm -b auto --port 8080
     xdna-embed bench -m qwen3-0.6b
+    xdna-embed compile google-bert/bert-base-uncased
     xdna-embed list
     xdna-embed info
 """
@@ -196,11 +197,32 @@ def cmd_bench(args):
             print(line)
 
 
+def cmd_compile(args):
+    """`xdna-embed compile <model>` (#175): build + register the NPU kernels."""
+    from .compile import compile_model
+    try:
+        res = compile_model(args.model, alias=args.alias, pooling=args.pooling)
+    except (XdnaToolkitError, ValueError) as e:
+        # Taxonomy errors (machine/toolchain) and invalid input (unsupported
+        # config, taken alias) are one-line diagnoses at the CLI boundary.
+        sys.stderr.write(f"error: {e}\n")
+        sys.exit(1)
+    print(f"  model    : {args.model}")
+    print(f"  family   : {res.family}  ({'reused kernels' if res.reused else 'built kernels'})")
+    for sh in res.shapes:
+        print(f"  gemm     : {sh['name']:<9} K={sh['K']:<5} N={sh['N']:<5} "
+              f"{sh['xclbin_bytes']:>7} B xclbin")
+    print(f"  manifest : {res.manifest_path}")
+    print()
+    print(f"  run it   : xdna-embed embed -m {res.alias} -b npu \"hello\"")
+
+
 def cmd_list(args):
+    from .compile import compiled_specs
     print(f"{'alias':<14} {'hf_id':<46} {'dim':>5} {'pool':<11} {'NPU':<5}")
     print("-" * 84)
     npu_ok = npu_available()
-    for s in REGISTRY.values():
+    for s in [*REGISTRY.values(), *compiled_specs().values()]:
         npu_state = (s.npu or "-")
         if s.npu and not npu_ok:
             npu_state += " (no device)"
@@ -209,7 +231,8 @@ def cmd_list(args):
     print(_c("Models with an NPU adapter name have compiled bf16 GEMM kernels "
              "and run on the NPU. Others are CPU-only (use --backend cpu). "
              "Arbitrary HuggingFace ids also work on CPU, e.g. "
-             "-m intfloat/multilingual-e5-small.", DIM))
+             "-m intfloat/multilingual-e5-small. `xdna-embed compile <model>` "
+             "builds kernels for a BERT-class encoder.", DIM))
 
 
 def cmd_info(args):
@@ -311,6 +334,16 @@ def build_parser():
                          "eager even with XDNA_TORCH_COMPILE set.")
     pb.add_argument("--internal", action="store_true", help=argparse.SUPPRESS)
     pb.set_defaults(func=cmd_bench)
+
+    # compile
+    pc = sub.add_parser("compile",
+                        help="compile bf16 NPU GEMM kernels for a BERT-class encoder")
+    pc.add_argument("model", help="HuggingFace model id or local model directory")
+    pc.add_argument("--alias", help="register the compiled model under this alias "
+                                    "(default: the model id as given)")
+    pc.add_argument("--pooling", choices=["mean", "cls", "last_token"],
+                    help="pooling for the compiled model (default: mean)")
+    pc.set_defaults(func=cmd_compile)
 
     # list
     pl = sub.add_parser("list", help="show models + which have NPU kernels")

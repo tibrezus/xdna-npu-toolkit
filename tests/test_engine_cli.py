@@ -101,7 +101,7 @@ def fake_stdin(text, tty):
 
 # --- parser surface -------------------------------------------------------------
 
-SUBCOMMANDS = ["embed", "server", "bench", "list", "info"]
+SUBCOMMANDS = ["embed", "server", "bench", "compile", "list", "info"]
 
 
 def test_help_lists_every_subcommand(capsys):
@@ -530,6 +530,82 @@ def test_list_flags_compiled_models_without_a_device(capsys, monkeypatch):
     assert rc == 0
     assert "(no device)" in out, "a compiled model with no NPU must be marked"
     assert "CPU-only" in out  # the guidance line survives
+
+
+def test_list_shows_a_compiled_family_model(capsys, monkeypatch, tmp_path):
+    """#175: a manifest in the gemms root shows up as NPU-ready in `list`."""
+    from engine.compile import geometry_from_config, write_manifest
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "npu_available", lambda: True)
+    geom = geometry_from_config({
+        "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
+        "num_attention_heads": 12, "num_hidden_layers": 12, "vocab_size": 30522,
+        "max_position_embeddings": 512})
+    write_manifest({
+        "family": geom.family, "M": 4096, "batch": 64, "max_seq": 64,
+        "hidden": geom.hidden, "intermediate": geom.intermediate,
+        "shapes": [{"name": s.name, "K": s.K, "N": s.N,
+                    "xclbin": f"{s.name}.xclbin", "insts": f"{s.name}.insts.bin",
+                    "xclbin_bytes": 10, "insts_bytes": 4, "xclbin_sha256": "0" * 64}
+                   for s in geom.shapes],
+        "models": [geom.model_entry("org/bert-base", "org/bert-base")],
+    }, tmp_path / geom.family / "manifest.json")
+    rc, out, _ = run_main(capsys, ["list"])
+    assert rc == 0
+    row = [ln for ln in out.splitlines() if "org/bert-base" in ln]
+    assert row, out
+    assert "768" in row[0] and "bert-768-3072" in row[0]
+
+
+# --- compile ---------------------------------------------------------------------
+
+def _fake_compile_result():
+    from engine.compile import CompileResult
+    shape = {"name": "qkvfused", "K": 384, "N": 1152, "xclbin_bytes": 79215}
+    return CompileResult(alias="org/model-a", family="bert-384-1536",
+                         manifest_path="/tmp/bert-384-1536/manifest.json",
+                         shapes=(shape,), reused=False)
+
+
+def test_compile_prints_the_family_shapes_and_next_step(capsys, monkeypatch):
+    from engine import compile as compile_mod
+    seen = []
+    monkeypatch.setattr(compile_mod, "compile_model",
+                        lambda model, **kw: (seen.append((model, kw)),
+                                             _fake_compile_result())[1])
+    rc, out, _ = run_main(capsys, ["compile", "org/model-a", "--alias", "alias-a",
+                                   "--pooling", "cls"])
+    assert rc == 0
+    assert seen == [("org/model-a", {"alias": "alias-a", "pooling": "cls"})]
+    assert "bert-384-1536" in out and "built kernels" in out
+    assert "qkvfused" in out and "79215 B xclbin" in out
+    assert "xdna-embed embed -m org/model-a -b npu" in out
+
+
+def test_compile_error_is_one_line_and_exits_one(capsys, monkeypatch):
+    from engine import compile as compile_mod
+    from xdna_npu.errors import StackNotReadyError
+
+    def boom(model, **kw):
+        raise StackNotReadyError("IRON/AIE compile toolchain incomplete: aiecc")
+
+    monkeypatch.setattr(compile_mod, "compile_model", boom)
+    rc, out, err = run_main(capsys, ["compile", "org/model-a"])
+    assert rc == 1
+    assert "error: IRON/AIE compile toolchain incomplete" in err
+    assert out == ""
+
+
+def test_compile_invalid_config_is_a_value_error_line(capsys, monkeypatch):
+    from engine import compile as compile_mod
+
+    def boom(model, **kw):
+        raise ValueError("model_type 'gpt2' is not a BERT-class encoder")
+
+    monkeypatch.setattr(compile_mod, "compile_model", boom)
+    rc, _, err = run_main(capsys, ["compile", "org/gpt2"])
+    assert rc == 1
+    assert "error: model_type 'gpt2'" in err
 
 
 # --- info: memlock report -------------------------------------------------------
