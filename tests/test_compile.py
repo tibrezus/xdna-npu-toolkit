@@ -392,7 +392,7 @@ def test_find_toolchain_resolves_the_env_contract(monkeypatch, tmp_path):
 # ─── compile_model: build, reuse, registration ───────────────────────────────
 
 def _fake_build_factory(calls, fail=False):
-    def fake_build(geom, out_dir, toolchain):
+    def fake_build(geom, out_dir, toolchain, target="aie2"):
         calls.append((geom.family, str(out_dir)))
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -815,3 +815,61 @@ def test_compiled_family_requires_the_manifest_entry(monkeypatch, tmp_path):
                             pooling="mean", normalize=True, npu=geom.family)
     with pytest.raises(RuntimeError, match="no entry for alias 'ghost'"):
         fam(spec)
+
+
+# ─── #179: kernel target (aie2 vs aie2p) ───────────────────────────────────
+
+def test_build_kernels_aie2p_target_selects_the_aie2p_source(
+        fake_toolchain, monkeypatch, tmp_path):
+    out = tmp_path / "fam"
+    rec = _Run()
+    monkeypatch.setattr(compile_mod.subprocess, "run", rec)
+    build_kernels(geometry_from_config(CONFIG_384), out, fake_toolchain,
+                  target="aie2p")
+    clang = rec.calls[1][0]
+    assert "--target=aie2p-none-unknown-elf" in clang
+    assert clang[clang.index("-c") + 1] == str(
+        Path(fake_toolchain.mlir_aie) / "aie_kernels" / "aie2p" / "mm.cc")
+    with pytest.raises(ValueError, match="unknown kernel target"):
+        build_kernels(geometry_from_config(CONFIG_384), out, fake_toolchain,
+                      target="aie3")
+
+
+def test_manifest_records_and_validates_the_kernel_target(tmp_path):
+    base = {"family": "f", "M": 4096, "batch": 64, "max_seq": 64, "hidden": 384,
+            "intermediate": 1536, "shapes": [], "models": []}
+    write_manifest(base, tmp_path / "a" / "manifest.json")
+    assert read_manifest(tmp_path / "a" / "manifest.json")["target"] == "aie2"
+    write_manifest({**base, "target": "aie2p"}, tmp_path / "b" / "manifest.json")
+    assert read_manifest(tmp_path / "b" / "manifest.json")["target"] == "aie2p"
+    # a pre-#179 manifest written to disk has no "target": it predates aie2p
+    # support and was built for AIE2, so the reader defaults it to aie2
+    legacy = tmp_path / "old" / "manifest.json"
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({"schema": 1, "family": "f", "M": 4096,
+                                  "batch": 64, "max_seq": 64, "hidden": 384,
+                                  "intermediate": 1536, "shapes": [], "models": []}))
+    assert read_manifest(legacy)["target"] == "aie2"
+    bad = tmp_path / "c" / "manifest.json"
+    bad.parent.mkdir()
+    bad.write_text(json.dumps({**base, "schema": 1, "target": "aie9"}))
+    with pytest.raises(RuntimeError, match="unknown kernel target"):
+        read_manifest(bad)
+
+
+def test_compile_model_records_target_and_rebuilds_on_a_target_change(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(compile_mod, "build_kernels", _fake_build_factory(calls))
+    r = compile_model("org/model-t", config=CONFIG_384, toolchain=DUMMY_TC,
+                      target="aie2p")
+    assert r.reused is False
+    assert read_manifest(r.manifest_path)["target"] == "aie2p"
+    r2 = compile_model("org/model-t", config=CONFIG_384, toolchain=DUMMY_TC,
+                       target="aie2p")
+    assert r2.reused is True
+    r3 = compile_model("org/model-t", config=CONFIG_384, toolchain=DUMMY_TC,
+                       target="aie2")
+    assert r3.reused is False, "a different target must rebuild the kernels"
+    assert read_manifest(r3.manifest_path)["target"] == "aie2"

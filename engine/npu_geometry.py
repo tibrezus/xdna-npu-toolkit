@@ -55,3 +55,59 @@ def check_npu_geometry(spec: ModelSpec) -> None:
         raise RuntimeError(
             f"compiled M={NPU_COMPILED_M} is not a multiple of {spec.alias} "
             f"max_seq={spec.max_seq}; a batch could not be padded to M.")
+
+
+# ─── kernel target vs NPU generation (#179) ─────────────────────────────────
+# The shipped families' xclbins were built for AIE-ML (AIE2) = XDNA 1 (Phoenix).
+# XDNA 2 (Strix/Kraken/Strix Halo) is AIE2P and needs `--target=aie2p-none-unknown-elf`
+# kernels; a family manifest records which target its kernels were built for.
+# `NpuModelAdapter` refuses a mismatch BEFORE loading weights/kernels, as
+# StackNotReadyError, rather than letting aiecc/xrt fail deep in the device path.
+HOST_KERNEL_TARGET = "aie2"
+KERNEL_TARGETS = ("aie2", "aie2p")
+KERNEL_TARGET_BY_GENERATION = {"XDNA 1": "aie2", "XDNA 2": "aie2p"}
+_TARGET_LABEL = {"aie2": "AIE-ML/AIE2, XDNA 1", "aie2p": "AIE2P, XDNA 2"}
+
+
+def kernel_target_for_generation(xdna_gen: str | None) -> str | None:
+    """The kernel target a device generation needs; None if unknown."""
+    return KERNEL_TARGET_BY_GENERATION.get(xdna_gen or "")
+
+
+def kernel_target_problem(target: str, xdna_gen: str | None) -> str | None:
+    """None when kernels built for `target` may run on this device generation
+    (or when the generation is unknown -- absence of evidence is not a
+    mismatch), else the refusal text naming both targets and generations."""
+    if target not in KERNEL_TARGETS:
+        return f"unknown kernel target {target!r} (expected one of {KERNEL_TARGETS})"
+    want = kernel_target_for_generation(xdna_gen)
+    if want is None:
+        # Generation unknown (no device / ioctl refused): no mismatch is
+        # established, so there is nothing to refuse here -- the device path
+        # reports its own "no NPU" error, and a genuine mismatch can only be
+        # named once the generation is known.
+        return None
+    if want != target:
+        return (f"compiled kernels target {target} ({_TARGET_LABEL[target]}), but this "
+                f"machine's NPU is {xdna_gen}, which needs {want} "
+                f"({_TARGET_LABEL[want]}); recompile on this machine with "
+                f"`xdna-embed compile <model> --target {want}`")
+    return None
+
+
+def machine_generation() -> str | None:
+    """This machine's NPU generation ("XDNA 1" / "XDNA 2") or None (#179)."""
+    from xdna_npu.detect import detect
+    return detect().xdna_gen
+
+
+def kernel_target_status(xdna_gen: str | None) -> str:
+    """One-line report of the shipped kernels' target vs this device (#179)."""
+    base = f"{HOST_KERNEL_TARGET} ({_TARGET_LABEL[HOST_KERNEL_TARGET]})"
+    if xdna_gen is None:
+        return f"{base}; device generation not detected"
+    problem = kernel_target_problem(HOST_KERNEL_TARGET, xdna_gen)
+    if problem is None:
+        return f"{base}; runs on this {xdna_gen} device"
+    want = kernel_target_for_generation(xdna_gen)
+    return f"{base}; MISMATCH on this {xdna_gen} device (needs {want})"

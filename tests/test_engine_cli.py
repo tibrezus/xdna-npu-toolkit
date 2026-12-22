@@ -574,11 +574,14 @@ def test_compile_prints_the_family_shapes_and_next_step(capsys, monkeypatch):
     monkeypatch.setattr(compile_mod, "compile_model",
                         lambda model, **kw: (seen.append((model, kw)),
                                              _fake_compile_result())[1])
+    monkeypatch.setattr(cli, "machine_generation", lambda: "XDNA 1")
     rc, out, _ = run_main(capsys, ["compile", "org/model-a", "--alias", "alias-a",
                                    "--pooling", "cls"])
     assert rc == 0
-    assert seen == [("org/model-a", {"alias": "alias-a", "pooling": "cls"})]
+    assert seen == [("org/model-a", {"alias": "alias-a", "pooling": "cls",
+                                     "target": "aie2"})]
     assert "bert-384-1536" in out and "built kernels" in out
+    assert "target aie2" in out
     assert "qkvfused" in out and "79215 B xclbin" in out
     assert "xdna-embed embed -m org/model-a -b npu" in out
 

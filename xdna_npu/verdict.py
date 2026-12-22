@@ -140,10 +140,17 @@ def assess(dev: NpuDevice) -> Verdict:
         return Verdict(
             can_run_llm=True,
             summary="LLM-CAPABLE (XDNA 2)",
-            detail=f"This NPU has {cols} AIE columns ({dev.aie_family}, {dev.xdna_gen}). "
-                   "Open turnkey runtimes (FastFlowLM, Lemonade) target this geometry "
-                   "and can run LLMs on the NPU on Linux.",
-            recommendation="Install `flm` / Lemonade and run e.g. `flm run llama3.2:1b`.",
+            detail=(f"This NPU has {cols} AIE columns ({dev.aie_family}, {dev.xdna_gen}). "
+                    "XDNA 2 (Strix/Kraken/Strix Halo, AIE2P) is the generation LLM "
+                    "runtimes target: the precompiled .xclbin overlays shipped by "
+                    "FastFlowLM and Lemonade are built for this 8-column geometry. "
+                    "Caveat: that works through their overlay runtime, not through "
+                    "self-compiled kernels -- the overlay compiler is not open, and "
+                    "this toolkit's shipped kernels target AIE2 (XDNA 1), not AIE2P."),
+            recommendation=("Install `flm` / Lemonade (the overlay path) and run e.g. "
+                            "`flm run llama3.2:1b`. The NPU diagnostics in this toolkit "
+                            "work on XDNA 2; `xdna-embed` uses aie2p only for families "
+                            "compiled on this machine with `--target aie2p`."),
         )
 
     igpu, gfx, hung = _igpu()
