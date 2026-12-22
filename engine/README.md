@@ -125,6 +125,12 @@ What it does:
    registry. Models that share the four GEMM shapes share one compiled family
    (a second model with the same shapes reuses the kernels).
 
+Verification on a machine with the NPU is a device-bound gate: compile, then
+compare `embed -b npu` with `embed -b cpu` (`cos > 0.99`). Measured on XDNA 1:
+MiniLM recompiled as a new family `cos = 0.9993` (min over 4 texts),
+`BAAI/bge-base-en-v1.5` at 768 dim `cos = 0.9980` — see
+`iron/results/model-compiler-device-gate.md`.
+
 ## The honest performance picture (this machine)
 
 `xdna-embed bench -m minilm -b all` (batch 64, bf16, venv `torch+cpu`):
