@@ -73,8 +73,6 @@ class AutoBackend:
 
     def _calibrate(self) -> str:
         """Measure one candidate at a time; keep the ones worth keeping."""
-        import statistics
-
         probe = [
             "the quick brown fox jumps over the lazy dog in the park",
             "machine learning models process text into dense vectors",
