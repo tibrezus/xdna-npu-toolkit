@@ -30,7 +30,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 |---|---|---|---|
 | `engine/models.py` | 86 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
 | `engine/backends.py` | 483 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `embed_in_batches`, `NpuModelAdapter`, `_NPU_FAMILIES` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002); the family seam is `ModelSpec -> (tokenizer, forward)` (#166) |
-| `engine/auto.py` | 155 | `AutoBackend`, `chosen` | deep — the calibrator policy (candidate list, probe timing, keep/drop pool, runtime fallback) over the data-plane backends; reaches them through the `backends` module attribute so test stubs stay the seam (#166) |
+| `engine/auto.py` | 153 | `AutoBackend`, `chosen` | deep — the calibrator policy (candidate list, probe timing, keep/drop pool, runtime fallback) over the data-plane backends; reaches them through the `backends` module attribute so test stubs stay the seam (#166) |
 | `engine/npu_geometry.py` | 57 | `NPU_COMPILED_M`, `NPU_MAX_SEQ`, `NPU_BATCH`, `check_npu_geometry` | deep — the published bf16 xclbin geometry and its device-free registry check (#81, #166) |
 | `engine/server.py` | 426 | `serve()` | deep — `Metrics`, `BatchWorker`, `EnginePool`, HTTP handler all hidden behind one call |
 | `engine/cli.py` | 414 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
