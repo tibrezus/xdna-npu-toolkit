@@ -11,10 +11,13 @@ a given backend:
   - npu       name of the NPU adapter in backends._NPU_ADAPTERS, or None
               (None => CPU-only; the NPU can't run arbitrary uncompiled models)
 
-Adding NPU support for a NEW model = compile its bf16 GEMM xclbins (see
-`xdna-embed compile <alias>`) + write an adapter in backends.py. This is the
-one place the engine differs from llama.cpp: the NPU is not a universal JIT,
-it needs per-model-shape compiled kernels.
+Adding NPU support for a NEW model = `xdna-embed compile <hf-model>`
+(engine/compile.py): it extracts the model's shapes, compiles its bf16 GEMM
+xclbins and writes a family manifest that `resolve`/`list` read via
+`engine/compile.py#compiled_specs` (#175). The static REGISTRY below holds the
+published families only. This is the one place the engine differs from
+llama.cpp: the NPU is not a universal JIT, it needs per-model-shape compiled
+kernels.
 """
 from __future__ import annotations
 import os
@@ -28,6 +31,20 @@ XDNA_HOME = os.path.expanduser(os.environ.get("XDNA_HOME", "~/source/NPU"))  # n
 def _weights(alias: str) -> str:
     """Local weights dir for a model alias under XDNA_HOME."""
     return os.path.join(XDNA_HOME, "weights", alias)  # noqa: PTH118  -- XDNA_HOME is a str by the leaf above; the string join keeps _weights str-in/str-out (the frozen serve/ modules derive the same tree this way)
+
+
+def gemms_root() -> str:
+    """Where compiled bf16 GEMM families live: $XDNA_GEMM_ROOT, else
+    `$XDNA_HOME/iron/gemms` (#175).
+
+    XDNA_GEMM_ROOT is the same override the frozen `serve/bf16_backend.py#ROOTS`
+    honours, so a scratch run or a container (where `$XDNA_HOME` is read-only)
+    points both at one writable directory. Read at call time, not import time,
+    so tests can redirect it with `monkeypatch.setenv`."""
+    root = os.environ.get("XDNA_GEMM_ROOT")
+    if root:
+        return root
+    return os.path.join(XDNA_HOME, "iron", "gemms")  # noqa: PTH118  -- str boundary like _weights above; Path(gemms_root()) is what callers use when they need path ops
 
 
 @dataclass(frozen=True)
@@ -73,12 +90,18 @@ REGISTRY: dict[str, ModelSpec] = {
 def resolve(model: str) -> ModelSpec:
     """Resolve a `-m` argument to a ModelSpec.
 
-    If `model` matches a registry alias, return that spec. Otherwise treat it as
-    an arbitrary HuggingFace id (CPU-only, mean pooling, seq 512; `spec.npu is
-    None` is what marks it). Returns the spec alone: the bool the tuple used to
-    carry (`is_arbitrary_hf_id`) had no production reader (#166)."""
+    Precedence: a static REGISTRY alias, then a model registered by a compiled
+    family manifest (`xdna-embed compile`, #175), else an arbitrary HuggingFace
+    id (CPU-only, mean pooling, seq 512; `spec.npu is None` is what marks it).
+    Returns the spec alone: the bool the tuple used to carry
+    (`is_arbitrary_hf_id`) had no production reader (#166)."""
     if model in REGISTRY:
         return REGISTRY[model]
+    # lazy: engine/compile.py imports ModelSpec from this module
+    from .compile import compiled_specs
+    compiled = compiled_specs()
+    if model in compiled:
+        return compiled[model]
     # arbitrary HF id -> CPU-only spec
     return ModelSpec(
         alias=model, hf_id=model, dim=0, max_seq=512,

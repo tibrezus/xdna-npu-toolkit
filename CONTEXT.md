@@ -28,18 +28,20 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 
 | module | LOC | public surface | depth |
 |---|---|---|---|
-| `engine/models.py` | 86 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME` | **deep** — data in, data out |
-| `engine/backends.py` | 483 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `embed_in_batches`, `NpuModelAdapter`, `_NPU_FAMILIES` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002); the family seam is `ModelSpec -> (tokenizer, forward)` (#166) |
+| `engine/models.py` | 109 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME`, `gemms_root` | **deep** — data in, data out; `resolve` falls through to compiled-family manifests (#175) |
+| `engine/compile.py` | 478 | `BertGeometry`, `GemmShape`, `geometry_from_config`, `find_toolchain`, `build_kernels`, `write_manifest`, `read_manifest`, `compiled_specs`, `compile_model` | deep — the model compiler: config shapes -> whole_array/Peano/aiecc build -> family manifest under the gemms root (#175) |
+| `engine/npu_bert.py` | 286 | `ManifestGemms`, `build_model`, `forward`, `compiled_family` | deep — the manifest-driven GEMM backend + the generic BERT encoder forward for compiled families; reaches the frozen kernel runner through `backends.open_npu_kernel` (#175) |
+| `engine/backends.py` | 513 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `embed_in_batches`, `open_npu_kernel`, `NpuModelAdapter`, `_NPU_FAMILIES` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002); the family seam is `ModelSpec -> (tokenizer, forward)` (#166), and `_family_for` resolves a compiled family's manifest after the static families (#175) |
 | `engine/auto.py` | 153 | `AutoBackend`, `chosen` | deep — the calibrator policy (candidate list, probe timing, keep/drop pool, runtime fallback) over the data-plane backends; reaches them through the `backends` module attribute so test stubs stay the seam (#166) |
 | `engine/npu_geometry.py` | 57 | `NPU_COMPILED_M`, `NPU_MAX_SEQ`, `NPU_BATCH`, `check_npu_geometry` | deep — the published bf16 xclbin geometry and its device-free registry check (#81, #166) |
 | `engine/server.py` | 390 | `serve()`, `BatchWorker`, `BatchOutcome`, `EnginePool`, `make_handler` | deep — `Metrics`, the micro-batch worker and the pool behind one call; the HTTP handler is a thin adapter (the request contract is `engine/embeddings.py`, #167) |
 | `engine/embeddings.py` | 146 | `Limits`, `EmbeddingsRequest`, `ApiProblem`, `parse_request`, `handle_embeddings` | deep — the whole POST /v1/embeddings contract (validation → pool → submit → OpenAI shape) behind one call, testable without a socket (#167) |
-| `engine/cli.py` | 333 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `engine/cli.py` | 366 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `engine/bench.py` | 171 | `BenchRow`, `measure`, `run_subprocess`, `render_row`, `rows_to_json`, `rows_from_json` | deep — the benchmark row value, its one renderer, the per-backend measurement and the JSON child protocol (#168) |
 | `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
 | `xdna_npu/detect.py` | 222 | `detect()` → `NpuDevice` | mixed — the result dataclass has 13 fields (`detect.py:58-72`), several of which leak driver internals the caller cannot act on (`pci_address`, `sysfs_path`, `ioctl_error`) |
 | `xdna_npu/ioctl.py` | 221 | `query_aie_metadata`, `query_firmware_version`, `find_device_node`, `AieInfo`, `FirmwareVersion`, `NpuIoctlError` | deep — ctypes struct mirrors + `_IOC` math hidden behind three calls |
-| `xdna_npu/timeouts.py` | 42 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
+| `xdna_npu/timeouts.py` | 49 | `PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT`, `COMPILE_TIMEOUT` | deep — the "how long may a probe/run take" policy in one place (#99, ADR-0004) |
 | `xdna_npu/validate.py` | 296 | `validate_stack(dev)` → `list[Check]`, `Status`, `memlock_check`, `MEMLOCK_PASS_BYTES` | deep — the memlock assessment has ONE home here (#165) |
 | `xdna_npu/machine.py` | 73 | `MachineReport`, `machine_report`, `device_dict`, `check_dict`, `verdict_dict` | deep — one detection pass for `doctor`, plus its JSON document (#165) |
 | `xdna_npu/verdict.py` | 196 | `assess(dev)` → `Verdict` | deep |
@@ -71,6 +73,16 @@ for one thing, that is recorded, not smoothed over.
   `serve/bf16_backend.py#ROOTS`), pinned by a test because it describes artifacts,
   not preference. This duplication class produced the retracted "rebuilt qkv is 3.5×
   slower" claim — see `iron/results/qwen-kernel-rebuild-attempt.md`.
+- **compiled family** — the unit of NPU kernel sharing (#175): a
+  `bert-<hidden>-<intermediate>` shape family whose four bf16 GEMM xclbins live
+  under the gemms root (`engine/models.py#gemms_root`) together with one
+  `manifest.json`. The manifest is the compiler/runtime contract: family-level
+  kernel records (`shapes`) and per-model entries (`models`: alias, hf_id,
+  pooling, n_heads, n_layers). Models that share the four GEMM shapes share one
+  compiled family (MiniLM/BGE-small/E5-small are the published `bert384` instance);
+  `xdna-embed compile` produces one, `engine/npu_bert.py#compiled_family` runs it,
+  and `models.resolve`/`list` read it beside the static `REGISTRY`. Not the same
+  thing as the frozen `bert384` adapter, which is the published measurement path.
 - **hw_context** — the per-kernel-execution handle obtained from the driver. Not
   interchangeable with "the device". The widely-repeated claim that XDNA 1 allows
   *four* simultaneous contexts is **false as a capacity claim**: 24 distinct
@@ -141,8 +153,10 @@ for one thing, that is recorded, not smoothed over.
 Deliberately *not* unified — the frozen side cannot be edited (ADR-0001) — but
 named here so an operator is not guessing which one a given component reads.
 
-production (`engine/`, `xdna_npu/`): `XDNA_HOME` (`engine/models.py:25`, read at
-import, default `~/source/NPU`), `XDNA_SYSTEM_SITE` (`engine/backends.py#XDNA_SYSTEM_SITE`),
+production (`engine/`, `xdna_npu/`): `XDNA_HOME` (`engine/models.py:28`, read at
+import, default `~/source/NPU`), `XDNA_GEMM_ROOT` (`engine/models.py#gemms_root`,
+read at call time; the compiled-family root, default `$XDNA_HOME/iron/gemms` — same
+name the frozen backend honours), `XDNA_SYSTEM_SITE` (`engine/backends.py#XDNA_SYSTEM_SITE`),
 `XDNA_DISABLE_GPU` (`engine/backends.py#XDNA_DISABLE_GPU`), `XDNA_TORCH_COMPILE`
 (`engine/backends.py#compile_requested`), `XDNA_WEIGHTS_<ALIAS>` (`engine/backends.py#_resolve_weights`),
 `XDNA_MODELS_DIR` (`xdna_npu/runner.py#MODELS_DIR_ENV`, or `--models-dir`, default
@@ -160,8 +174,11 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
 
 1. `engine` -> frozen `serve/`: one mechanism, one site. `engine/_frozen_seam.py`
    puts the frozen tree on `sys.path`; `engine/backends.py` imports it in its import
-   block and is the only place allowed to. Seven lazy frozen imports depend on it
-   (`bf16_backend`, `forward_bf16` x2, `qwen_backend`, `qwen_forward` x4 names);
+   block and is the only place allowed to. Eight lazy frozen imports depend on it
+   (`bf16_backend`, `forward_bf16` x2, `qwen_backend`, `qwen_forward` x4 names,
+   plus `fast_kernel` inside `backends.open_npu_kernel` since #175 — the
+   compiled-family runtime constructs its kernels there, not by importing the
+   runner itself);
    `tests/test_engine.py` declares the dependency at the use site because a bare
    `import qwen_forward` fails in a fresh interpreter (measured). The seam resolves
    from a source checkout *and* an installed wheel (both measured); `sys.path`

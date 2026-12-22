@@ -265,11 +265,11 @@ class NpuBackend:
                 f"model '{spec.alias}' has no compiled NPU kernels. The NPU is not "
                 f"a universal JIT — see `xdna-embed compile {spec.alias}`. "
                 f"Use --backend cpu for this model.")
-        if spec.npu not in _NPU_FAMILIES:
-            # Plain RuntimeError: an adapter name with no implementation is a
-            # registry bug that must propagate loudly, never be diagnosed as
-            # "environment" or "device" by a degrade path (#101).
-            raise RuntimeError(f"NPU adapter '{spec.npu}' not implemented.")
+        # Plain RuntimeError from _family_for: an adapter name with neither a
+        # hand-written family nor a compiled manifest is a registry bug that
+        # must propagate loudly, never be diagnosed as "environment" or
+        # "device" by a degrade path (#101).
+        _family_for(spec.npu)
         # Ordering is deliberate: this check only means anything once the model
         # *has* compiled kernels, so it comes after both guards above.
         check_npu_geometry(spec)
@@ -417,6 +417,36 @@ _NPU_FAMILIES: dict[str, _NpuFamily] = {
 }
 
 
+def open_npu_kernel(xclbin_path: str, insts_path: str, M: int, K: int, N: int,
+                    dtype_in, dtype_out):
+    """Construct the frozen `FastNpuKernel` for a compiled GEMM (#175).
+
+    The compiled-family runtime (engine/npu_bert.py) gets its kernel objects
+    through this function instead of importing `fast_kernel` itself, so every
+    import of a frozen serve/ module stays in this file (ADR-0002's one
+    consumer site, pinned by tests/test_engine.py).
+    """
+    from fast_kernel import FastNpuKernel
+    return FastNpuKernel(xclbin_path, insts_path, M, K, N,
+                         dtype_in=dtype_in, dtype_out=dtype_out)
+
+
+def _family_for(name: str) -> _NpuFamily:
+    """Resolve an NPU adapter name to its family factory.
+
+    Hand-written families in `_NPU_FAMILIES` first, then a compiled family
+    whose manifest sits in the gemms root (engine/compile.py, #175). A name
+    that resolves to neither is a registry bug (RuntimeError).
+    """
+    if name in _NPU_FAMILIES:
+        return _NPU_FAMILIES[name]
+    from .npu_bert import compiled_family
+    family = compiled_family(name)
+    if family is None:
+        raise RuntimeError(f"NPU adapter '{name}' not implemented.")
+    return family
+
+
 class NpuModelAdapter:
     """The ONE adapter over any compiled NPU family.
 
@@ -432,7 +462,7 @@ class NpuModelAdapter:
 
     def _ensure(self):
         if self._forward is None:
-            self._tok, self._forward = _NPU_FAMILIES[self._spec.npu](self._spec)
+            self._tok, self._forward = _family_for(self._spec.npu)(self._spec)
         return self._tok, self._forward
 
     def embed(self, spec: ModelSpec, texts: list[str]) -> np.ndarray:

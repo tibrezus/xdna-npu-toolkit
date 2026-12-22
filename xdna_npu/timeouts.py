@@ -33,6 +33,13 @@ from __future__ import annotations
 # fastest).
 PROBE_TIMEOUT = 15
 
+# One kernel-build step (`xdna-embed compile`, engine/compile.py): the MLIR
+# emit, one Peano compile or one aiecc link. Measured healthy cost is ~1-3 s
+# per step for a 4096x384x1152 GEMM (aiecc ~3 s); the bound is ~200x that and
+# exists so a wedged toolchain ends as a named "did not answer within 600 s"
+# instead of hanging the compiler CLI.
+COMPILE_TIMEOUT = 600
+
 # One model run in a worker subprocess: a compiled-model embedding
 # (runner.run_on_npu / run_on_cpu) and, borrowed for the same workload
 # class, the engine's bench re-exec (engine/cli.py). Healthy runs are

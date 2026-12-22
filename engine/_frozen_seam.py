@@ -10,6 +10,11 @@ WHAT IT ENABLES (all lazy, inside function bodies in ``engine/backends.py``)::
     from forward_bf16 import build_bf16_model, forward_bf16 # bert384 forward
     from qwen_backend import QwenBf16Backend                # qwen GEMM pool
     from qwen_forward import find_weights, load_model, load_weights, forward
+    from fast_kernel import FastNpuKernel                   # compiled-family GEMM runner (#175)
+
+(#175 extends the allowlist to `fast_kernel`, the kernel RUNNER: the compiled
+manifest runtime builds its kernels through `backends.open_npu_kernel` rather
+than re-implementing the pooled-BO XRT wrapper.)
 
 WHY THE HACK IS NECESSARY. ``pyproject.toml`` declares ``serve`` as a package, so
 ``from serve.qwen_forward import ...`` looks like it should need nothing. It does
@@ -54,12 +59,14 @@ from pathlib import Path
 # (ADR-0002); keys are repo-relative file paths, values the serve/ module
 # names that file may import bare. tests/test_packaging.py derives its
 # shadowing guard from THIS constant -- extending the seam means editing it
-# here, never a copy in the test. (The five-module import closure named in
-# the docstring above is the same fact from the other side: fast_kernel is
-# imported only BY the frozen files, so it is reachable, not importable.)
+# here, never a copy in the test. `fast_kernel` joined the allowlist in #175:
+# the compiled-family runtime (engine/npu_bert.py) reaches its kernel objects
+# through `engine/backends.py#open_npu_kernel`, so the runner import is still
+# on the one consumer site.
 SEAM_IMPORTS: dict[str, frozenset[str]] = {
     "engine/backends.py": frozenset(
-        ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward")
+        ("bf16_backend", "forward_bf16", "qwen_backend", "qwen_forward",
+         "fast_kernel")
     ),
 }
 

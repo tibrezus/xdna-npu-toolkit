@@ -147,6 +147,7 @@ The engine mirrors `llama.cpp`'s surface for sentence embedders
 ```bash
 pip install '.[serve]'
 xdna-embed list                     # registered models + which have NPU kernels
+xdna-embed compile google-bert/bert-base-uncased   # build bf16 NPU kernels for a BERT-class encoder
 xdna-embed embed -m minilm -b npu "a dog runs"
 xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
 xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings
@@ -161,7 +162,8 @@ it is opt-in and `--no-compile` overrides a global `XDNA_TORCH_COMPILE=1`. `GET 
 reports the mode it is running in. See [engine/README.md](engine/README.md).
 
 Backends: `npu` (registered models with compiled bf16 GEMM kernels — the
-bert384 family and qwen3-0.6b), `cpu` (torch CPU bf16, **any** HuggingFace
+published bert384 family and qwen3-0.6b, plus any BERT-class encoder compiled
+with `xdna-embed compile <hf-id>`), `cpu` (torch CPU bf16, **any** HuggingFace
 model), `gpu` (the integrated Radeon through torch's ROCm/HIP build — also
 **any** HF model, no compiled kernels needed), `auto` (calibrates every
 candidate this machine can run and picks the measured winner — it assumes

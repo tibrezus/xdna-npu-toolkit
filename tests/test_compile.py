@@ -1,0 +1,817 @@
+"""Device-free tests for the model compiler and compiled-family runtime (#175).
+
+`engine/compile.py` turns a BERT-class encoder config into the four bf16 GEMM
+kernels + a `manifest.json`; `engine/npu_bert.py` is the runtime that reads the
+manifest and runs the encoder forward on the NPU. Everything here runs with no
+device, no XRT, no IRON toolchain and no network: the three subprocess build
+steps are recorded by a stub, the GEMM backend of the forward-equivalence test
+is a torch matmul, and the manifests are written under tmp_path.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from engine import backends, compile as compile_mod, models, npu_bert
+from engine.compile import (
+    COMPILE_TIMEOUT,
+    MANIFEST_SCHEMA,
+    BertGeometry,
+    GemmShape,
+    IronToolchain,
+    build_kernels,
+    compile_model,
+    compiled_specs,
+    find_toolchain,
+    geometry_from_config,
+    read_config,
+    read_manifest,
+    write_manifest,
+)
+from xdna_npu.errors import StackNotReadyError
+
+CONFIG_384 = {
+    "model_type": "bert", "hidden_size": 384, "intermediate_size": 1536,
+    "num_attention_heads": 12, "num_hidden_layers": 6, "vocab_size": 30522,
+    "max_position_embeddings": 512,
+}
+CONFIG_768 = {
+    "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
+    "num_attention_heads": 12, "num_hidden_layers": 12, "vocab_size": 30522,
+    "max_position_embeddings": 512,
+}
+
+
+# ─── shape extraction (device-free, pure) ────────────────────────────────────
+
+def test_geometry_extracts_the_four_gemm_shapes():
+    g = geometry_from_config(CONFIG_384)
+    assert g.family == "bert-384-1536"
+    assert g.shapes == (
+        GemmShape("qkvfused", 384, 1152),
+        GemmShape("o", 384, 384),
+        GemmShape("ffn1", 384, 1536),
+        GemmShape("ffn2", 1536, 384),
+    )
+    assert (g.max_seq, g.pooling) == (64, "mean")
+    g = geometry_from_config(CONFIG_768)
+    assert g.family == "bert-768-3072"
+    assert g.shapes[0] == GemmShape("qkvfused", 768, 2304)
+    assert g.shapes[2] == GemmShape("ffn1", 768, 3072)
+
+
+@pytest.mark.parametrize("patch, match", [
+    ({"model_type": "gpt2"}, "not a BERT-class encoder"),
+    ({"model_type": None}, None),
+    ({"hidden_size": 383}, "not divisible"),
+    ({"max_position_embeddings": 32}, "max_position_embeddings=32"),
+    ({"hidden_size": 96, "num_attention_heads": 12,
+      "intermediate_size": 256}, "multiple of the Peano tile"),
+    ({"intermediate_size": 1000}, "multiple of the 4 AIE columns"),
+    ({"hidden_size": 0}, "must be positive"),
+])
+def test_geometry_rejects_unsupported_configs(patch, match):
+    cfg = dict(CONFIG_384)
+    cfg.update(patch)
+    if patch.get("model_type", "absent") is None:
+        del cfg["model_type"]
+    if match:
+        with pytest.raises(ValueError, match=match):
+            geometry_from_config(cfg)
+    else:
+        assert geometry_from_config(cfg).family == "bert-384-1536"
+
+
+def test_geometry_requires_a_mapping():
+    with pytest.raises(ValueError, match="config must be a mapping"):
+        geometry_from_config(["hidden_size"])
+
+
+def test_tile_geometry_constant_is_guarded(monkeypatch):
+    monkeypatch.setattr(compile_mod, "NPU_COMPILED_M", 4097)
+    with pytest.raises(RuntimeError, match="not a multiple of the 64-row tile"):
+        geometry_from_config(CONFIG_384)
+
+
+def test_read_config_without_huggingface_hub_is_stack_not_ready(monkeypatch):
+    import sys as _sys
+    monkeypatch.setitem(_sys.modules, "huggingface_hub", None)
+    with pytest.raises(StackNotReadyError, match="huggingface_hub is not installed"):
+        read_config("org/model-a")
+
+
+def test_geometry_names_missing_config_keys():
+    with pytest.raises(ValueError, match="missing hidden_size, intermediate_size"):
+        geometry_from_config({"vocab_size": 1, "num_attention_heads": 1,
+                              "num_hidden_layers": 1, "max_position_embeddings": 64})
+
+
+def test_geometry_rejects_an_unknown_pooling():
+    with pytest.raises(ValueError, match="unknown pooling 'max'"):
+        geometry_from_config(CONFIG_384, pooling="max")
+    assert geometry_from_config(CONFIG_384, pooling="cls").pooling == "cls"
+
+
+def test_read_config_reads_a_local_model_dir(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps(CONFIG_384))
+    assert read_config(str(d))["hidden_size"] == 384
+
+
+def test_read_config_goes_to_the_hub_for_an_id(monkeypatch, tmp_path):
+    import huggingface_hub
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps(CONFIG_768))
+    seen = []
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download",
+                        lambda repo_id, filename: (seen.append((repo_id, filename)),
+                                                   str(cfg))[1])
+    assert read_config("google-bert/bert-base-uncased")["hidden_size"] == 768
+    assert seen == [("google-bert/bert-base-uncased", "config.json")]
+
+
+# ─── manifest: write / read / validate ──────────────────────────────────────
+
+def _manifest(geom: BertGeometry, shapes=None, models_=None):
+    return {
+        "schema": MANIFEST_SCHEMA, "family": geom.family, "M": 4096, "batch": 64, "max_seq": 64,
+        "hidden": geom.hidden, "intermediate": geom.intermediate,
+        "shapes": shapes if shapes is not None else [
+            {"name": s.name, "K": s.K, "N": s.N,
+             "xclbin": f"{s.name}.xclbin", "insts": f"{s.name}.insts.bin",
+             "xclbin_bytes": 10, "insts_bytes": 4, "xclbin_sha256": "0" * 64}
+            for s in geom.shapes],
+        "models": models_ if models_ is not None else [
+            geom.model_entry("org/model", "org/model")],
+    }
+
+
+def test_manifest_round_trip_and_geometry_check(tmp_path):
+    geom = geometry_from_config(CONFIG_384)
+    mp = tmp_path / "bert-384-1536" / "manifest.json"
+    write_manifest(_manifest(geom), mp)
+    data = read_manifest(mp)
+    assert data["family"] == "bert-384-1536"
+    assert data["dir"] == str(mp.parent)
+    assert data["shapes"][0]["name"] == "qkvfused"
+    assert data["models"][0]["alias"] == "org/model"
+    assert data["M"] == 4096
+
+
+def test_manifest_at_a_foreign_geometry_is_refused(tmp_path):
+    geom = geometry_from_config(CONFIG_384)
+    mp = tmp_path / "manifest.json"
+    m = _manifest(geom)
+    m["M"] = 2048
+    mp.write_text(json.dumps(m))
+    with pytest.raises(RuntimeError, match="compiled at M=2048"):
+        read_manifest(mp)
+
+
+@pytest.mark.parametrize("mutate, match", [
+    (lambda m: m.update(schema=99), "unsupported schema 99"),
+    (lambda m: m.pop("shapes"), "missing 'shapes'"),
+    (lambda m: m["shapes"][0].pop("insts"), "shape entry missing insts"),
+    (lambda m: m["models"][0].pop("pooling"), "model entry missing pooling"),
+])
+def test_manifest_validation_names_the_gap(tmp_path, mutate, match):
+    geom = geometry_from_config(CONFIG_384)
+    m = _manifest(geom)
+    m["schema"] = MANIFEST_SCHEMA
+    mutate(m)
+    mp = tmp_path / "manifest.json"
+    mp.write_text(json.dumps(m))
+    with pytest.raises(RuntimeError, match=match):
+        read_manifest(mp)
+
+
+# ─── compiled_specs / resolve ────────────────────────────────────────────────
+
+def test_compiled_specs_register_in_the_gemms_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    geom = geometry_from_config(CONFIG_384, pooling="cls")
+    m = _manifest(geom)
+    m["models"] = [geom.model_entry("my/new-model", "org/new-model")]
+    write_manifest(m, tmp_path / geom.family / "manifest.json")
+
+    specs = compiled_specs()
+    assert set(specs) == {"my/new-model"}
+    spec = specs["my/new-model"]
+    assert (spec.alias, spec.hf_id, spec.dim, spec.max_seq, spec.pooling,
+            spec.normalize, spec.npu) == (
+        "my/new-model", "org/new-model", 384, 64, "cls", True, "bert-384-1536")
+    # the runtime registry resolution finds it, and the compiled geometry passes
+    assert models.resolve("my/new-model") == spec
+    from engine.npu_geometry import check_npu_geometry
+    check_npu_geometry(spec)
+    # an unregistered id still resolves to the CPU-only arbitrary spec
+    assert models.resolve("org/unrelated").npu is None
+
+
+def test_compiled_specs_is_empty_without_a_gemms_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path / "nope"))
+    assert compiled_specs() == {}
+
+
+# ─── the three-step build (recorded, never executed) ─────────────────────────
+
+@pytest.fixture
+def fake_toolchain(tmp_path):
+    mlir = tmp_path / "mlir-aie"
+    src = mlir / "programming_examples" / "basic" / "matrix_multiplication" / "whole_array"
+    src.mkdir(parents=True)
+    (src / "whole_array.py").write_text("# stub emitter\n")
+    kernel = mlir / "aie_kernels" / "aie2"
+    kernel.mkdir(parents=True)
+    (kernel / "mm.cc").write_text("// stub kernel\n")
+    wheel = tmp_path / "mlir_aie"
+    (wheel / "include" / "aie_api").mkdir(parents=True)
+    (wheel / "include" / "aie_api" / "aie.hpp").write_text("// stub\n")
+    return IronToolchain(aiecc="/opt/aie/bin/aiecc",
+                         clang="/opt/peano/bin/clang++",
+                         mlir_aie=str(mlir), mlir_aie_dir=str(wheel))
+
+
+class _Run:
+    """subprocess.run stand-in for the build: records argv/kwargs and fakes outputs."""
+
+    def __init__(self, mlir="link_with = 'mm_16x32x64.o'\n", fail_on=None,
+                 timeout_on=None, write_artifacts=True):
+        self.calls = []
+        self.mlir = mlir
+        self.fail_on = fail_on or (lambda argv: False)
+        self.timeout_on = timeout_on or (lambda argv: False)
+        self.write_artifacts = write_artifacts
+
+    def __call__(self, argv, **kw):
+        self.calls.append((list(argv), dict(kw)))
+        step = ("emit" if argv[1].endswith("whole_array.py") else
+                "clang" if argv[0].endswith("clang++") else "aiecc")
+        if self.timeout_on(step):
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        if self.fail_on(step):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="error: boom\n")
+        if step == "emit":
+            return subprocess.CompletedProcess(argv, 0, stdout=self.mlir, stderr="")
+        if self.write_artifacts and step == "aiecc":
+            cwd = Path(kw["cwd"])
+            name = next(a.split("=", 1)[1] for a in argv if a.startswith("--xclbin-name="))
+            insts = next(a.split("=", 1)[1] for a in argv if a.startswith("--npu-insts-name="))
+            (cwd / name).write_bytes(b"xclbin:" + name.encode())
+            (cwd / insts).write_bytes(b"insts:" + insts.encode())
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+
+def test_build_kernels_runs_the_whole_array_recipe(fake_toolchain, monkeypatch, tmp_path):
+    out = tmp_path / "fam"
+    rec = _Run()
+    monkeypatch.setattr(compile_mod.subprocess, "run", rec)
+    records = build_kernels(geometry_from_config(CONFIG_384), out, fake_toolchain)
+    assert len(rec.calls) == 12, "4 shapes x (emit + clang + aiecc)"
+    assert [r["name"] for r in records] == ["qkvfused", "o", "ffn1", "ffn2"]
+    assert [r["K"] for r in records] == [384, 384, 384, 1536]
+    assert [r["N"] for r in records] == [1152, 384, 1536, 384]
+    assert rec.calls[0][0][:2] == [sys.executable, str(
+        Path(fake_toolchain.mlir_aie) / "programming_examples" / "basic" /
+        "matrix_multiplication" / "whole_array" / "whole_array.py")]
+    emit = rec.calls[0][0]
+    for pair in (("--dev", "npu"), ("--dtype_in", "bf16"), ("--dtype_out", "bf16"),
+                 ("--trace_size", "0"), ("-M", "4096"), ("-K", "384"),
+                 ("-N", "1152"), ("-m", "64"), ("-k", "64"), ("-n", "32"),
+                 ("--n-aie-cols", "4")):
+        i = emit.index(pair[0])
+        assert emit[i + 1] == pair[1], pair
+    # tile dims come from the emitted MLIR's link_with name, not from constants
+    clang = rec.calls[1][0]
+    assert clang[0] == fake_toolchain.clang
+    for flag in ("-DDIM_M=16", "-DDIM_K=32", "-DDIM_N=64", "-Dbf16_bf16_ONLY",
+                 "--target=aie2-none-unknown-elf",
+                 f"-I{Path(fake_toolchain.mlir_aie_dir) / 'include'}",
+                 f"-I{Path(fake_toolchain.mlir_aie) / 'include'}"):
+        assert flag in clang, flag
+    assert clang[clang.index("-o") + 1] == str(out / "mm_16x32x64.o")
+    assert clang[clang.index("-c") + 1] == str(
+        Path(fake_toolchain.mlir_aie) / "aie_kernels" / "aie2" / "mm.cc")
+    aiecc = rec.calls[2][0]
+    assert aiecc[0] == fake_toolchain.aiecc
+    for flag in ("--aie-generate-xclbin", "--aie-generate-npu-insts",
+                 "--no-compile-host", "--no-xchesscc", "--no-xbridge",
+                 "--xclbin-name=qkvfused.xclbin",
+                 "--npu-insts-name=qkvfused.insts.bin", "qkvfused.mlir"):
+        assert flag in aiecc, flag
+    # the emitted MLIR and every step are bounded and captured
+    assert (out / "qkvfused.mlir").read_text() == "link_with = 'mm_16x32x64.o'\n"
+    for _argv, kw in rec.calls:
+        assert kw["timeout"] == COMPILE_TIMEOUT == 600
+        assert kw["capture_output"] is True and kw["text"] is True
+    # artifact records carry real sizes + sha256 from the files aiecc wrote
+    first = records[0]
+    assert first["xclbin_bytes"] == len(b"xclbin:qkvfused.xclbin")
+    assert first["insts_bytes"] == len(b"insts:qkvfused.insts.bin")
+    assert first["xclbin_sha256"] == hashlib.sha256(b"xclbin:qkvfused.xclbin").hexdigest()
+
+
+def test_build_kernels_timeout_names_the_step_and_bound(fake_toolchain, monkeypatch, tmp_path):
+    rec = _Run(timeout_on=lambda step: step == "clang")
+    monkeypatch.setattr(compile_mod.subprocess, "run", rec)
+    with pytest.raises(StackNotReadyError, match="Peano compile of mm.cc for qkvfused did not answer within 7s"):
+        build_kernels(geometry_from_config(CONFIG_384), tmp_path / "o",
+                      fake_toolchain, timeout=7)
+
+
+def test_build_kernels_failure_is_a_stack_not_ready_with_the_tail(
+        fake_toolchain, monkeypatch, tmp_path):
+    rec = _Run(fail_on=lambda step: step == "emit")
+    monkeypatch.setattr(compile_mod.subprocess, "run", rec)
+    with pytest.raises(StackNotReadyError, match="whole_array.py emit for qkvfused failed.*boom"):
+        build_kernels(geometry_from_config(CONFIG_384), tmp_path / "o", fake_toolchain)
+
+
+def test_build_kernels_refuses_mlir_without_a_kernel_name(fake_toolchain, monkeypatch, tmp_path):
+    rec = _Run(mlir="no kernel here\n")
+    monkeypatch.setattr(compile_mod.subprocess, "run", rec)
+    with pytest.raises(StackNotReadyError, match="no mm_<m>x<k>x<n> kernel name"):
+        build_kernels(geometry_from_config(CONFIG_384), tmp_path / "o", fake_toolchain)
+
+
+def test_build_kernels_requires_the_artifacts_to_exist(fake_toolchain, monkeypatch, tmp_path):
+    rec = _Run(write_artifacts=False)
+    monkeypatch.setattr(compile_mod.subprocess, "run", rec)
+    with pytest.raises(StackNotReadyError, match="did not write qkvfused.xclbin"):
+        build_kernels(geometry_from_config(CONFIG_384), tmp_path / "o", fake_toolchain)
+
+
+# ─── toolchain discovery ─────────────────────────────────────────────────────
+
+def test_find_toolchain_names_every_missing_piece(monkeypatch, tmp_path):
+    monkeypatch.delenv("PEANO_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("MLIR_AIE", raising=False)
+    monkeypatch.delenv("MLIR_AIE_DIR", raising=False)
+    monkeypatch.setattr(compile_mod, "XDNA_HOME", str(tmp_path))
+    monkeypatch.setattr(compile_mod.shutil, "which", lambda name: None)
+    monkeypatch.setattr(compile_mod.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(StackNotReadyError) as ei:
+        find_toolchain()
+    msg = str(ei.value)
+    assert "aiecc" in msg and "PEANO_INSTALL_DIR" in msg
+    assert "MLIR_AIE" in msg and "MLIR_AIE_DIR" in msg and "'aie'" in msg
+
+
+def test_find_toolchain_resolves_the_env_contract(monkeypatch, tmp_path):
+    mlir = tmp_path / "checkout"
+    emitter = mlir / "programming_examples" / "basic" / "matrix_multiplication" / \
+        "whole_array" / "whole_array.py"
+    emitter.parent.mkdir(parents=True)
+    emitter.write_text("# stub\n")
+    wheel = tmp_path / "wheel"
+    (wheel / "include" / "aie_api").mkdir(parents=True)
+    (wheel / "include" / "aie_api" / "aie.hpp").write_text("// stub\n")
+    peano = tmp_path / "llvm-aie"
+    (peano / "bin").mkdir(parents=True)
+    (peano / "bin" / "clang++").write_text("")
+    (peano / "bin" / "clang++").chmod(0o755)
+    monkeypatch.setenv("MLIR_AIE", str(mlir))
+    monkeypatch.setenv("MLIR_AIE_DIR", str(wheel))
+    monkeypatch.setenv("PEANO_INSTALL_DIR", str(peano))
+    monkeypatch.setattr(compile_mod.shutil, "which", lambda name: "/opt/aie/bin/aiecc")
+    monkeypatch.setattr(compile_mod.importlib.util, "find_spec", lambda name: object())
+    tc = find_toolchain()
+    assert (tc.aiecc, tc.clang, tc.mlir_aie, tc.mlir_aie_dir) == (
+        "/opt/aie/bin/aiecc", str(peano / "bin" / "clang++"),
+        str(mlir), str(wheel))
+
+
+# ─── compile_model: build, reuse, registration ───────────────────────────────
+
+def _fake_build_factory(calls, fail=False):
+    def fake_build(geom, out_dir, toolchain):
+        calls.append((geom.family, str(out_dir)))
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        recs = []
+        for s in geom.shapes:
+            (out / f"{s.name}.xclbin").write_bytes(b"x" * 10)
+            (out / f"{s.name}.insts.bin").write_bytes(b"i" * 4)
+            recs.append({"name": s.name, "K": s.K, "N": s.N,
+                         "xclbin": f"{s.name}.xclbin", "insts": f"{s.name}.insts.bin",
+                         "xclbin_bytes": 10, "insts_bytes": 4,
+                         "xclbin_sha256": "0" * 64})
+        return recs
+    return fake_build
+
+
+DUMMY_TC = IronToolchain(aiecc="/opt/aie/bin/aiecc", clang="/opt/peano/bin/clang++",
+                         mlir_aie="/opt/mlir-aie", mlir_aie_dir="/opt/mlir_aie")
+
+
+def test_compile_model_builds_then_reuses_a_shared_family(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(compile_mod, "build_kernels", _fake_build_factory(calls))
+    r1 = compile_model("org/model-a", config=CONFIG_384, toolchain=DUMMY_TC)
+    assert r1.reused is False and r1.family == "bert-384-1536"
+    assert Path(r1.manifest_path).exists()
+    assert calls == [("bert-384-1536", str(tmp_path / "bert-384-1536"))]
+    # a second model with the same GEMM shapes shares the compiled kernels
+    r2 = compile_model("org/model-b", config=CONFIG_384, toolchain=DUMMY_TC)
+    assert r2.reused is True
+    assert len(calls) == 1, "a shared family must not rebuild the kernels"
+    data = read_manifest(r2.manifest_path)
+    assert sorted(m["alias"] for m in data["models"]) == ["org/model-a", "org/model-b"]
+    assert set(compiled_specs()) == {"org/model-a", "org/model-b"}
+    # the alias override registers under that name and keeps the HF id
+    r3 = compile_model("org/model-a", alias="model-a-npu", config=CONFIG_384,
+                       toolchain=DUMMY_TC)
+    assert r3.alias == "model-a-npu"
+    assert compiled_specs()["model-a-npu"].hf_id == "org/model-a"
+
+
+def test_compile_model_rebuilds_when_a_kernel_file_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(compile_mod, "build_kernels", _fake_build_factory(calls))
+    compile_model("org/model-a", config=CONFIG_384, toolchain=DUMMY_TC)
+    (tmp_path / "bert-384-1536" / "o.xclbin").unlink()
+    r = compile_model("org/model-a", config=CONFIG_384, toolchain=DUMMY_TC)
+    assert r.reused is False and len(calls) == 2
+
+
+def test_compile_model_reads_the_config_when_not_supplied(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    monkeypatch.setattr(compile_mod, "build_kernels", _fake_build_factory([]))
+    seen = []
+    monkeypatch.setattr(compile_mod, "read_config",
+                        lambda hf_id: (seen.append(hf_id), dict(CONFIG_384))[1])
+    r = compile_model("org/model-a", toolchain=DUMMY_TC)
+    assert seen == ["org/model-a"]
+    assert r.family == "bert-384-1536"
+
+
+def test_compile_model_uses_a_registry_alias_hf_id(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(compile_mod, "build_kernels", _fake_build_factory(calls))
+    r = compile_model("minilm", alias="minilm-compiled", config=CONFIG_384,
+                      toolchain=DUMMY_TC)
+    data = read_manifest(r.manifest_path)
+    entry = next(m for m in data["models"] if m["alias"] == "minilm-compiled")
+    assert entry["hf_id"] == models.REGISTRY["minilm"].hf_id
+
+
+def test_compile_model_refuses_to_shadow_a_registered_alias(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    monkeypatch.setattr(compile_mod, "build_kernels", _fake_build_factory([]))
+    with pytest.raises(ValueError, match="'minilm' is already a registered model"):
+        compile_model("org/whatever", alias="minilm", config=CONFIG_384,
+                      toolchain=DUMMY_TC)
+
+
+# ─── runtime: ManifestGemms ──────────────────────────────────────────────────
+
+def _manifest_dict(geom, tmp_path, models_=None):
+    return {
+        "family": geom.family, "M": 4096, "batch": 64, "max_seq": 64,
+        "hidden": geom.hidden, "intermediate": geom.intermediate, "dir": str(tmp_path),
+        "shapes": [{"name": s.name, "K": s.K, "N": s.N,
+                    "xclbin": f"{s.name}.xclbin", "insts": f"{s.name}.insts.bin"}
+                   for s in geom.shapes],
+        "models": models_ or [],
+    }
+
+
+def test_manifest_gemms_dispatches_by_shape_and_checks_m(tmp_path):
+    geom = geometry_from_config(CONFIG_384)
+    manifest = _manifest_dict(geom, tmp_path)
+    manifest["M"] = 4                      # small M so the test allocates tiny arrays
+    created = []
+
+    class FakeKern:
+        def __init__(self, xclbin, insts, M, K, N, dtype_in, dtype_out):
+            self.args = (xclbin, insts, M, K, N, dtype_in, dtype_out)
+            created.append(self)
+
+        def run(self, A, B):
+            return (A.astype(np.float32) @ B.astype(np.float32)).astype(A.dtype)
+
+    gemms = npu_bert.ManifestGemms(
+        manifest, kernel_factory=lambda *a, **k: FakeKern(*a, **k))
+    bf16 = npu_bert._bf16()
+    A = np.ones((4, 384), bf16)
+    B = np.ones((384, 1152), bf16)
+    out = gemms(A, B)
+    assert out.shape == (4, 1152)
+    assert len(created) == 1
+    xclbin, insts, M, K, N, di, do = created[0].args
+    assert (xclbin, insts) == (str(tmp_path / "qkvfused.xclbin"),
+                               str(tmp_path / "qkvfused.insts.bin"))
+    assert (M, K, N) == (4, 384, 1152)
+    assert di == do == bf16
+    # second call reuses the cached kernel
+    gemms(A, B)
+    assert len(created) == 1
+    with pytest.raises(RuntimeError, match="has M=4 rows; got 3"):
+        gemms(np.ones((3, 384), bf16), B)
+    with pytest.raises(RuntimeError, match=r"no GEMM kernel for K=384 N=999"):
+        gemms(A, np.ones((384, 999), bf16))
+
+
+def test_manifest_gemms_default_factory_reaches_the_backends_seam(
+        monkeypatch, tmp_path):
+    geom = geometry_from_config(CONFIG_384)
+    manifest = _manifest_dict(geom, tmp_path)
+    manifest["M"] = 4
+    calls = []
+
+    class FakeKern:
+        def __init__(self, *a, **k):
+            calls.append((a, k))
+
+        def run(self, A, B):
+            return A
+
+    monkeypatch.setattr(backends, "open_npu_kernel",
+                        lambda *a, **k: FakeKern(*a, **k))
+    gemms = npu_bert.ManifestGemms(manifest)
+    bf16 = npu_bert._bf16()
+    gemms(np.ones((4, 384), bf16), np.ones((384, 384), bf16))
+    assert len(calls) == 1
+    a, k = calls[0]
+    assert a == (str(tmp_path / "o.xclbin"), str(tmp_path / "o.insts.bin"),
+                 4, 384, 384)
+    assert k == {"dtype_in": bf16, "dtype_out": bf16}
+
+
+def test_strip_prefix_refuses_a_mixed_checkpoint():
+    W = {"bert.embeddings.word_embeddings.weight": np.zeros(1),
+         "encoder.layer.0.output.dense.weight": np.zeros(1)}
+    with pytest.raises(ValueError, match="mixes 'bert.'-prefixed and bare keys"):
+        npu_bert._strip_prefix(W)
+
+
+def test_build_model_refuses_a_bad_head_count(tmp_path):
+    W = _bert_weights(hidden=384)
+    d = _write_ckpt(tmp_path, W)
+    manifest = {"family": "bert-384-1536", "M": 4096, "dir": str(tmp_path),
+                "hidden": 384, "shapes": []}
+    entry = {"alias": "x", "hf_id": "x", "pooling": "mean",
+             "n_heads": 13, "n_layers": 1, "vocab": 32}
+    with pytest.raises(ValueError, match="n_heads=13 does not divide hidden=384"):
+        npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+
+
+def test_compiled_family_returns_none_without_a_manifest(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    assert npu_bert.compiled_family("bert-384-1536") is None
+    with pytest.raises(RuntimeError, match="NPU adapter 'bert-384-1536' not implemented"):
+        backends._family_for("bert-384-1536")
+
+
+def test_a_compiled_family_resolves_through_the_family_seam(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    geom = geometry_from_config(CONFIG_384)
+    m = _manifest(geom)
+    m["models"] = [geom.model_entry("compiled-alias", "org/compiled-model")]
+    write_manifest(m, tmp_path / geom.family / "manifest.json")
+    fam = npu_bert.compiled_family(geom.family)
+    assert callable(fam), "a manifest on disk must resolve to a family factory"
+    spec = models.resolve("compiled-alias")
+    assert spec.npu == geom.family
+
+    # drive NpuBackend with a stubbed compiled family (no weights, no device)
+    seen = []
+
+    class FakeTok:
+        def __call__(self, texts, **kw):
+            return {"input_ids": np.zeros((len(texts), 4), np.int64),
+                    "attention_mask": np.ones((len(texts), 4), np.int64)}
+
+    def fake_compiled(name):
+        def family(s):
+            seen.append((name, s.alias))
+            return FakeTok(), lambda ids, mask: np.ones((len(ids), 384), np.float32)
+        return family
+
+    monkeypatch.setattr(npu_bert, "compiled_family", fake_compiled)
+    monkeypatch.setattr(backends, "npu_available", lambda: True)
+    npu = backends.NpuBackend(spec)
+    out = npu.embed(["hello"])
+    assert out.shape == (1, 384)
+    assert seen == [("bert-384-1536", "compiled-alias")]
+
+
+# ─── runtime: the generic BERT forward ───────────────────────────────────────
+
+def _stub_gemms(A, B):
+    """bf16 matmul stand-in for the NPU GEMM (same inputs -> same output for both forwards)."""
+    bf16 = npu_bert._bf16()
+    a = torch.from_numpy(np.ascontiguousarray(A).view(np.int16)).view(torch.bfloat16)
+    b = torch.from_numpy(np.ascontiguousarray(B).view(np.int16)).view(torch.bfloat16)
+    out = (a.float() @ b.float()).bfloat16()
+    return out.view(torch.int16).numpy().view(bf16)
+
+
+def _bert_weights(hidden=384, n_heads=12, n_layers=1, intermediate=1536,
+                  vocab=32, positions=8, prefix=""):
+    rng = np.random.default_rng(7)
+
+    def w(*shape):
+        return rng.normal(0, 0.05, size=shape).astype(np.float32)
+
+    W = {
+        "embeddings.word_embeddings.weight": w(vocab, hidden),
+        "embeddings.position_embeddings.weight": w(positions, hidden),
+        "embeddings.token_type_embeddings.weight": w(2, hidden),
+        "embeddings.LayerNorm.weight": np.ones(hidden, np.float32),
+        "embeddings.LayerNorm.bias": np.zeros(hidden, np.float32),
+    }
+    hd = hidden // n_heads
+    W["encoder.layer.0.attention.self.query.weight"] = w(hidden, hidden)
+    W["encoder.layer.0.attention.self.key.weight"] = w(hidden, hidden)
+    W["encoder.layer.0.attention.self.value.weight"] = w(hidden, hidden)
+    W["encoder.layer.0.attention.self.query.bias"] = w(hidden)
+    W["encoder.layer.0.attention.self.key.bias"] = w(hidden)
+    W["encoder.layer.0.attention.self.value.bias"] = w(hidden)
+    W["encoder.layer.0.attention.output.dense.weight"] = w(hidden, hidden)
+    W["encoder.layer.0.attention.output.dense.bias"] = w(hidden)
+    W["encoder.layer.0.attention.output.LayerNorm.weight"] = np.ones(hidden, np.float32)
+    W["encoder.layer.0.attention.output.LayerNorm.bias"] = np.zeros(hidden, np.float32)
+    W["encoder.layer.0.intermediate.dense.weight"] = w(intermediate, hidden)
+    W["encoder.layer.0.intermediate.dense.bias"] = w(intermediate)
+    W["encoder.layer.0.output.dense.weight"] = w(hidden, intermediate)
+    W["encoder.layer.0.output.dense.bias"] = w(hidden)
+    W["encoder.layer.0.output.LayerNorm.weight"] = np.ones(hidden, np.float32)
+    W["encoder.layer.0.output.LayerNorm.bias"] = np.zeros(hidden, np.float32)
+    assert hd > 0
+    if prefix:
+        W = {prefix + k: v for k, v in W.items()}
+    return W
+
+
+def _write_ckpt(tmp_path, W, name="model.safetensors"):
+    from safetensors.numpy import save_file
+    d = tmp_path / "ckpt"
+    d.mkdir(exist_ok=True)
+    save_file({k: v for k, v in W.items()}, str(d / name))
+    return d
+
+
+def test_generic_forward_matches_the_frozen_forward(tmp_path):
+    """The living generic forward must be the same algebra as the frozen
+    serve/forward_bf16.py at 384 (mean and cls pooling)."""
+    from engine import _frozen_seam  # noqa: F401 -- make serve/ importable through the seam
+    import forward_bf16
+
+    W = _bert_weights()
+    d = _write_ckpt(tmp_path, W)
+    ids = np.array([[1, 2, 3, 4, 5, 0, 0, 0], [6, 7, 0, 0, 0, 0, 0, 0]], np.int64)
+    mask = (ids != 0).astype(np.int64)
+    manifest = {"family": "bert-384-1536", "M": 4096, "dir": str(tmp_path),
+                "hidden": 384, "shapes": []}
+    for pooling, frozen_pooling in (("mean", "mean"), ("cls", "cls")):
+        entry = {"alias": "x", "hf_id": "x", "pooling": pooling,
+                 "n_heads": 12, "n_layers": 1, "vocab": 32}
+        gm = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+        out_g = npu_bert.forward(gm, ids, mask)
+        fm = forward_bf16.build_bf16_model(str(d), _stub_gemms, pooling=frozen_pooling)
+        out_f = forward_bf16.forward_bf16(fm, ids, mask, _stub_gemms)
+        assert out_g.shape == (2, 384)
+        assert np.allclose(out_g, out_f, atol=1e-4), pooling
+        assert np.allclose(np.linalg.norm(out_g, axis=1), 1.0, atol=1e-4)
+
+
+def test_build_model_strips_a_checkpoint_prefix(tmp_path):
+    W = _bert_weights()
+    d1 = _write_ckpt(tmp_path, W)
+    d2 = tmp_path / "prefixed"
+    d2.mkdir()
+    from safetensors.numpy import save_file
+    save_file({f"bert.{k}": v for k, v in W.items()}, str(d2 / "model.safetensors"))
+    manifest = {"family": "bert-384-1536", "M": 4096, "dir": str(tmp_path),
+                "hidden": 384, "shapes": []}
+    entry = {"alias": "x", "hf_id": "x", "pooling": "mean",
+             "n_heads": 12, "n_layers": 1, "vocab": 32}
+    ids = np.array([[1, 2, 3, 0, 0, 0, 0, 0]], np.int64)
+    mask = (ids != 0).astype(np.int64)
+    a = npu_bert.forward(npu_bert.build_model(str(d1), manifest, entry, _stub_gemms), ids, mask)
+    b = npu_bert.forward(npu_bert.build_model(str(d2), manifest, entry, _stub_gemms), ids, mask)
+    assert np.array_equal(a, b)
+    with pytest.raises(ValueError, match="not a BERT-class encoder"):
+        npu_bert._strip_prefix({"foo.bar": np.zeros(1)})
+
+
+def test_generic_forward_has_no_384_literal(tmp_path):
+    """A hidden size other than 384 runs end to end: the forward is generic."""
+    W = _bert_weights(hidden=32, n_heads=4, intermediate=64, vocab=16)
+    d = _write_ckpt(tmp_path, W)
+    manifest = {"family": "bert-32-64", "M": 4096, "dir": str(tmp_path),
+                "hidden": 32, "shapes": []}
+    entry = {"alias": "x", "hf_id": "x", "pooling": "mean",
+             "n_heads": 4, "n_layers": 1, "vocab": 16}
+    model = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    ids = np.array([[1, 2, 3, 4, 0, 0, 0, 0]], np.int64)
+    out = npu_bert.forward(model, ids, (ids != 0).astype(np.int64))
+    assert out.shape == (1, 32)
+    assert np.allclose(np.linalg.norm(out, axis=1), 1.0, atol=1e-5)
+
+
+def test_pooling_last_token_takes_the_last_real_token():
+    """Zero-layer model: the forward's pooling is the whole computation."""
+    hidden = 8
+    word_emb = torch.randn(10, hidden)
+    model = {
+        "_cfg": {"n_layers": 0, "hidden": hidden, "n_heads": 2,
+                 "head_dim": hidden // 2, "pooling": "last_token"},
+        "word_emb": word_emb.bfloat16(),
+        "pos_emb": torch.zeros(4, hidden, dtype=torch.bfloat16),
+        "tok_emb": torch.zeros(2, hidden, dtype=torch.bfloat16),
+        "emb_ln_w": torch.ones(hidden, dtype=torch.bfloat16),
+        "emb_ln_b": torch.zeros(hidden, dtype=torch.bfloat16),
+        "layers": [],
+    }
+    ids = np.array([[1, 2, 3, 0], [4, 0, 0, 0]], np.int64)
+    mask = (ids != 0).astype(np.int64)
+    out = npu_bert.forward(model, ids, mask)
+    x = word_emb.bfloat16()[torch.from_numpy(ids)] \
+        + model["pos_emb"][torch.arange(4)[None]] \
+        + model["tok_emb"][torch.zeros_like(torch.from_numpy(ids))]
+    x = torch.nn.functional.layer_norm(
+        x, (hidden,), model["emb_ln_w"], model["emb_ln_b"], 1e-12)
+    expected = torch.nn.functional.normalize(
+        torch.stack([x[0, 2], x[1, 0]]).float(), dim=1).numpy()
+    assert out.shape == (2, hidden)
+    assert np.allclose(out, expected, atol=1e-6)
+
+
+def test_build_model_rejects_a_manifest_weight_mismatch(tmp_path):
+    W = _bert_weights(hidden=384)
+    d = _write_ckpt(tmp_path, W)
+    manifest = {"family": "bert-384-1536", "M": 4096, "dir": str(tmp_path),
+                "hidden": 384, "shapes": []}
+    bad_layers = {"alias": "x", "hf_id": "x", "pooling": "mean",
+                  "n_heads": 12, "n_layers": 2, "vocab": 32}
+    with pytest.raises(ValueError, match="encoder layers != manifest entry n_layers=2"):
+        npu_bert.build_model(str(d), manifest, bad_layers, _stub_gemms)
+    bad_hidden = dict(manifest, hidden=768)
+    good = {"alias": "x", "hf_id": "x", "pooling": "mean",
+            "n_heads": 12, "n_layers": 1, "vocab": 32}
+    with pytest.raises(ValueError, match="weights hidden=384 != manifest hidden=768"):
+        npu_bert.build_model(str(d), bad_hidden, good, _stub_gemms)
+
+
+def test_compiled_family_builds_weights_tokenizer_and_forward(monkeypatch, tmp_path):
+    """The factory returned by compiled_family(spec) resolves weights via the one
+    backends resolver, loads the tokenizer and returns (tokenizer, forward)."""
+    import transformers
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    geom = geometry_from_config(dict(CONFIG_384, num_hidden_layers=1))
+    m = _manifest(geom)
+    m["models"] = [geom.model_entry("org/compiled-model", "org/compiled-model")]
+    write_manifest(m, tmp_path / geom.family / "manifest.json")
+    d = _write_ckpt(tmp_path, _bert_weights())
+    seen = {}
+    monkeypatch.setattr(backends, "_resolve_weights",
+                        lambda spec: (seen.setdefault("spec", spec), str(d))[1])
+
+    class FakeTok:
+        def __init__(self, hf_id):
+            seen["tok"] = hf_id
+
+        def __call__(self, texts, **kw):
+            ids = np.zeros((len(texts), 8), np.int64)
+            ids[:, 0] = 1
+            return {"input_ids": ids, "attention_mask": (ids != 0).astype(np.int64)}
+
+    monkeypatch.setattr(transformers, "AutoTokenizer",
+                        type("T", (), {"from_pretrained": staticmethod(
+                            lambda hf_id: FakeTok(hf_id))}))
+    monkeypatch.setattr(npu_bert, "ManifestGemms",
+                        lambda manifest: _stub_gemms)
+    fam = npu_bert.compiled_family(geom.family)
+    spec = models.resolve("org/compiled-model")
+    tok, fwd = fam(spec)
+    assert seen["tok"] == "org/compiled-model"
+    assert seen["spec"] is spec
+    out = fwd(np.array([[1, 0, 0, 0, 0, 0, 0, 0]], np.int64),
+              np.array([[1, 0, 0, 0, 0, 0, 0, 0]], np.int64))
+    assert out.shape == (1, 384)
+
+
+def test_compiled_family_requires_the_manifest_entry(monkeypatch, tmp_path):
+    """A manifest present but with no entry for the alias is a loud RuntimeError."""
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    geom = geometry_from_config(CONFIG_384)
+    m = _manifest(geom)
+    write_manifest(m, tmp_path / geom.family / "manifest.json")
+    fam = npu_bert.compiled_family(geom.family)
+    spec = models.ModelSpec(alias="ghost", hf_id="org/ghost", dim=384, max_seq=64,
+                            pooling="mean", normalize=True, npu=geom.family)
+    with pytest.raises(RuntimeError, match="no entry for alias 'ghost'"):
+        fam(spec)
