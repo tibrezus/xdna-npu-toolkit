@@ -28,7 +28,8 @@ import torch
 from torch.nn import functional as F
 
 from .models import ModelSpec
-from .npu_geometry import NPU_BATCH, check_npu_geometry
+from . import npu_geometry
+from .npu_geometry import NPU_BATCH, check_npu_geometry, HOST_KERNEL_TARGET
 
 # The frozen `serve/` measurement tree is reachable from engine ONLY through this
 # module: importing it puts serve/ on sys.path (its docstring + ADR-0002 record
@@ -447,6 +448,27 @@ def _family_for(name: str) -> _NpuFamily:
     return family
 
 
+def kernel_target_of(name: str) -> str:
+    """The kernel target a family was built for (#179): a compiled-family
+    manifest records it; the hand-written families' published xclbins are
+    HOST_KERNEL_TARGET (AIE2 / XDNA 1)."""
+    if name in _NPU_FAMILIES:
+        return HOST_KERNEL_TARGET
+    from .compile import read_family_manifest
+    manifest = read_family_manifest(name)
+    return manifest["target"] if manifest else HOST_KERNEL_TARGET
+
+
+def require_kernel_target(target: str, what: str) -> None:
+    """Refuse a family whose kernels were built for another NPU generation (#179).
+
+    StackNotReadyError (machine/stack mismatch), never a device-path crash."""
+    problem = npu_geometry.kernel_target_problem(
+        target, npu_geometry.machine_generation())
+    if problem:
+        raise StackNotReadyError(f"{what}: {problem}")
+
+
 class NpuModelAdapter:
     """The ONE adapter over any compiled NPU family.
 
@@ -462,6 +484,7 @@ class NpuModelAdapter:
 
     def _ensure(self):
         if self._forward is None:
+            require_kernel_target(kernel_target_of(self._spec.npu), self._spec.alias)
             self._tok, self._forward = _family_for(self._spec.npu)(self._spec)
         return self._tok, self._forward
 

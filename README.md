@@ -101,6 +101,22 @@ JSON is available for all read-only commands (`--json`), and `status` is one lin
 npu=/dev/accel/accel0 gen=XDNA 1 cols=5 fw=1.5.5.391 llm_capable=no
 ```
 
+### What changes on XDNA 2 (Strix / AIE2P)
+
+- **Diagnostics**: `xdna-npu detect/validate/doctor/probe` read the same ioctl
+  on XDNA 2 (8 columns, AIE2P, device id `0x17f0`); the feasibility verdict
+  flips to **LLM-CAPABLE (XDNA 2)** and names the turnkey path — FastFlowLM /
+  Lemonade overlays compiled for this 8-column geometry. Caveat: that path is
+  their overlay runtime; the overlay compiler is not open and this toolkit's
+  shipped kernels target AIE2 (XDNA 1), not AIE2P.
+- **Kernels**: `xdna-embed info` prints the kernel target and flags a
+  mismatch; a family compiled for one generation is refused on the other with
+  `StackNotReadyError` before any device call. `xdna-embed compile <model>
+  --target aie2p` builds kernels for AIE2P (argv- and manifest-verified; not yet
+  device-verified — no XDNA 2 host in this repo's measurement corpus).
+- **Capability matrix**: the recorded `docs/capability-matrix.md` rows are
+  XDNA 1 measurements; XDNA 2 rows will be added when measured.
+
 ## Why can't I run LLMs on my XDNA 1 NPU?
 
 The XDNA NPU is a **spatial dataflow accelerator**, not a programmable GPU. It cannot

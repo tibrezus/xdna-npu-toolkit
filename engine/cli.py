@@ -22,7 +22,9 @@ from .models import REGISTRY, resolve
 from .auto import AutoBackend
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
                         compile_requested, npu_device_node)
-from .npu_geometry import NPU_BATCH
+from .npu_geometry import (HOST_KERNEL_TARGET, KERNEL_TARGETS, NPU_BATCH,
+                           kernel_target_for_generation, kernel_target_status,
+                           machine_generation)
 from xdna_npu.errors import XdnaToolkitError
 from xdna_npu.validate import Status, memlock_check
 from . import bench
@@ -201,15 +203,19 @@ def cmd_bench(args):
 def cmd_compile(args):
     """`xdna-embed compile <model>` (#175): build + register the NPU kernels."""
     from .compile import compile_model
+    target = args.target
+    if target == "auto":
+        target = kernel_target_for_generation(machine_generation()) or HOST_KERNEL_TARGET
     try:
-        res = compile_model(args.model, alias=args.alias, pooling=args.pooling)
+        res = compile_model(args.model, alias=args.alias, pooling=args.pooling,
+                            target=target)
     except (XdnaToolkitError, ValueError) as e:
         # Taxonomy errors (machine/toolchain) and invalid input (unsupported
         # config, taken alias) are one-line diagnoses at the CLI boundary.
         sys.stderr.write(f"error: {e}\n")
         sys.exit(1)
     print(f"  model    : {args.model}")
-    print(f"  family   : {res.family}  ({'reused kernels' if res.reused else 'built kernels'})")
+    print(f"  family   : {res.family}  ({'reused kernels' if res.reused else 'built kernels'}, target {target})")
     for sh in res.shapes:
         print(f"  gemm     : {sh['name']:<9} K={sh['K']:<5} N={sh['N']:<5} "
               f"{sh['xclbin_bytes']:>7} B xclbin")
@@ -265,6 +271,11 @@ def cmd_info(args):
     ml_col = {Status.PASS.value: GREEN, Status.WARN.value: YELLOW,
               Status.FAIL.value: RED}.get(ml.status.value, "")
     print(f"  memlock      : {ml.detail}  {_c(f'[{ml.status.value}]', ml_col)}")
+    # Kernel target vs this machine's NPU generation (#179): the shipped
+    # families target aie2 (XDNA 1); an XDNA 2 device needs aie2p kernels.
+    ks = kernel_target_status(machine_generation())
+    ks_col = RED if "MISMATCH" in ks else ""
+    print(f"  kernels      : {_c(ks, ks_col)}")
     print()
     print("  compiled NPU models:")
     for s in REGISTRY.values():
@@ -346,6 +357,10 @@ def build_parser():
                                     "(default: the model id as given)")
     pc.add_argument("--pooling", choices=["mean", "cls", "last_token"],
                     help="pooling for the compiled model (default: mean)")
+    pc.add_argument("--target", choices=[*KERNEL_TARGETS, "auto"], default="auto",
+                    help="kernel target: aie2 (XDNA 1/Phoenix, default on XDNA 1), "
+                         "aie2p (XDNA 2/Strix), or auto = this device's generation "
+                         f"(falls back to {HOST_KERNEL_TARGET} without a device)")
     pc.set_defaults(func=cmd_compile)
 
     # list

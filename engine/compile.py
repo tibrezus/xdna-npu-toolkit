@@ -41,7 +41,8 @@ from xdna_npu.errors import StackNotReadyError
 from xdna_npu.timeouts import COMPILE_TIMEOUT
 
 from .models import REGISTRY, XDNA_HOME, ModelSpec, gemms_root
-from .npu_geometry import NPU_BATCH, NPU_COMPILED_M, NPU_MAX_SEQ
+from .npu_geometry import (HOST_KERNEL_TARGET, KERNEL_TARGETS, NPU_BATCH,
+                           NPU_COMPILED_M, NPU_MAX_SEQ)
 
 MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA = 1
@@ -272,7 +273,8 @@ def _capture(argv: list[str], *, cwd: str | Path, step: str,
 
 def build_kernels(geometry: BertGeometry, out_dir: str | Path,
                   toolchain: IronToolchain,
-                  timeout: int = COMPILE_TIMEOUT) -> list[dict]:
+                  timeout: int = COMPILE_TIMEOUT,
+                  target: str = HOST_KERNEL_TARGET) -> list[dict]:
     """Emit + compile the four bf16 GEMM kernels for `geometry` into `out_dir`.
 
     The exact recipe `iron/designs/build_attention_gemms.sh` encodes: emit MLIR
@@ -281,12 +283,14 @@ def build_kernels(geometry: BertGeometry, out_dir: str | Path,
     `link_with` name (never the caller's variables -- aiecc reuses a stale
     `mm_<m>x<k>x<n>.o` otherwise), then link both artifacts with aiecc.
     """
+    if target not in KERNEL_TARGETS:
+        raise ValueError(f"unknown kernel target {target!r} (expected one of {KERNEL_TARGETS})")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     src = Path(toolchain.mlir_aie) / "programming_examples" / "basic" / \
         "matrix_multiplication" / "whole_array"
     emitter = str(src / "whole_array.py")
-    mm_cc = str(Path(toolchain.mlir_aie) / "aie_kernels" / "aie2" / "mm.cc")
+    mm_cc = str(Path(toolchain.mlir_aie) / "aie_kernels" / target / "mm.cc")
     records = []
     for shape in geometry.shapes:
         mlir = out / f"{shape.name}.mlir"
@@ -304,7 +308,8 @@ def build_kernels(geometry: BertGeometry, out_dir: str | Path,
         tile = match.group(0)
         dm, dk, dn = (int(v) for v in tile.split("_", 1)[1].split("x"))
         _capture(
-            [toolchain.clang, "-O2", "-std=c++20", "--target=aie2-none-unknown-elf",
+            [toolchain.clang, "-O2", "-std=c++20",
+             f"--target={target}-none-unknown-elf",
              "-DNDEBUG", "-Dbf16_bf16_ONLY",
              f"-DDIM_M={dm}", f"-DDIM_K={dk}", f"-DDIM_N={dn}",
              f"-I{Path(toolchain.mlir_aie_dir) / 'include'}",
@@ -349,6 +354,7 @@ def write_manifest(manifest: Mapping, path: str | Path) -> None:
     data = {
         "schema": MANIFEST_SCHEMA,
         "family": manifest["family"],
+        "target": manifest.get("target", HOST_KERNEL_TARGET),
         "M": manifest["M"],
         "batch": manifest["batch"],
         "max_seq": manifest["max_seq"],
@@ -378,6 +384,12 @@ def read_manifest(path: str | Path) -> dict:
                 "shapes", "models"):
         if key not in data:
             raise RuntimeError(f"manifest {p}: missing '{key}'")
+    target = data.get("target", HOST_KERNEL_TARGET)
+    if target not in KERNEL_TARGETS:
+        raise RuntimeError(
+            f"manifest {p}: unknown kernel target {target!r} "
+            f"(expected one of {KERNEL_TARGETS})")
+    data["target"] = target
     if (data["M"], data["batch"], data["max_seq"]) != (
             NPU_COMPILED_M, NPU_BATCH, NPU_MAX_SEQ):
         raise RuntimeError(
@@ -437,7 +449,8 @@ def _kernels_present(manifest: Mapping) -> bool:
 def compile_model(model: str, *, alias: str | None = None,
                   pooling: str | None = None,
                   config: Mapping | None = None,
-                  toolchain: IronToolchain | None = None) -> CompileResult:
+                  toolchain: IronToolchain | None = None,
+                  target: str = HOST_KERNEL_TARGET) -> CompileResult:
     """Compile `model` (HF id, local dir, or registry alias) for the NPU.
 
     Builds the four bf16 GEMM kernels for the model's shape family into
@@ -457,20 +470,22 @@ def compile_model(model: str, *, alias: str | None = None,
     geom = geometry_from_config(config, pooling=pooling)
     mp = manifest_path_for(geom.family)
     existing = read_manifest(mp) if mp.exists() else None
-    if existing is not None and _kernels_present(existing):
+    if (existing is not None and _kernels_present(existing)
+            and existing.get("target") == target):
         shapes = [dict(s) for s in existing["shapes"]]
         models = [dict(m) for m in existing["models"]]
         reused = True
     else:
         tc = toolchain or find_toolchain()
-        shapes = build_kernels(geom, manifest_path_for(geom.family).parent, tc)
+        shapes = build_kernels(geom, manifest_path_for(geom.family).parent, tc,
+                               target=target)
         models = []
         reused = False
     entry = geom.model_entry(alias, hf_id)
     models = [m for m in models if m["alias"] != alias] + [entry]
     manifest = {
-        "family": geom.family, "M": NPU_COMPILED_M, "batch": NPU_BATCH,
-        "max_seq": geom.max_seq, "hidden": geom.hidden,
+        "family": geom.family, "target": target, "M": NPU_COMPILED_M,
+        "batch": NPU_BATCH, "max_seq": geom.max_seq, "hidden": geom.hidden,
         "intermediate": geom.intermediate, "shapes": shapes, "models": models,
     }
     write_manifest(manifest, mp)
