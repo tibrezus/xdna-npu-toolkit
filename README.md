@@ -63,6 +63,27 @@ Or one-shot:
 curl -fsSL https://raw.githubusercontent.com/tibrezus/xdna-npu-toolkit/main/install.sh | bash
 ```
 
+### Packaging (`.deb`, AUR, end-user container)
+
+Three distribution artifacts live under `packaging/` and `containers/`, each
+installing the same two console scripts (`xdna-npu`, `xdna-embed`) declared in
+`pyproject.toml`:
+
+- **`.deb`** — `python3 packaging/deb/build_deb.py` writes
+  `dist/xdna-npu-toolkit_<version>_all.deb` with stdlib only (no dpkg-deb
+  needed to build). Depends `python3` + `python3-numpy`; the full embedding
+  extra is a pip/optdepends concern (`pip install 'xdna-npu-toolkit[serve]'`).
+- **AUR** — `packaging/aur/PKGBUILD` (builds the wheel, installs via
+  `python -m installer`, lists the `serve` extras as optdepends).
+- **End-user container** — `containers/cli/Dockerfile` (+ compose): diagnostics
+  by default, `--build-arg EXTRAS='[serve]'` adds the embedding engine.
+  `docker compose -f containers/cli/docker-compose.yml run --rm cli probe`.
+
+`tests/test_packaging_artifacts.py` builds the `.deb`, parses it back, and
+smokes both extracted console scripts (`--help`) on every CI run; the PKGBUILD
+and container files are checked against the same single version/package/script
+homes.
+
 ## Example output
 
 On a **Ryzen 7 7840HS** (XDNA 1, Phoenix) after `sudo xdna-npu enable`:

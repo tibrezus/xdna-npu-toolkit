@@ -72,7 +72,7 @@ reusable workflows), never copy-pasted jobs. Depth: skill's
 - **Milestone convention:** `current`
 - **CI watch:** `dw_watch_ci <PR>  (bounded: 10-min budget, 30-s refresh, live; budget hit = broken → diagnose)`
 - **Test command:** `python -m pytest -q tests`
-- **Lint command:** `ruff check xdna_npu tests && ruff check engine && ruff check --select F iron serve && ruff check scripts`
+- **Lint command:** `ruff check xdna_npu tests && ruff check engine && ruff check --select F iron serve && ruff check scripts && ruff check packaging`
 - **Build command:** `none`
 - **Coupling policy:** `strict` — `strict` (default) /
   `documented-exceptions` / `legacy`.
@@ -169,7 +169,8 @@ fact here and forbids it inside the block.
   asserts ordered equality in both directions). `serve/` and `iron/` stay on
   the `F` subset only (ADR-0001: frozen measurement records — a style sweep
   there churns proven benchmark scripts with no behavioural gain). `scripts/`
-  is dev tooling CI itself runs, so it gets the full rule set (#108).
+  and `packaging/` are dev tooling CI itself runs, so both get the full rule
+  set (#108, #177).
 - **Build** `none` — CI-first by decision: ci.yml's test job builds the
   project from source (`pip install ".[serve]" …`, `pip install . pytest`),
   so a build break is caught on every push; the #106 dynamic-version and
