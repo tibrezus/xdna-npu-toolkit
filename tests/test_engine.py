@@ -401,7 +401,7 @@ def test_batchworker_coalesces_concurrent_requests():
     try:
         with ThreadPoolExecutor(max_workers=12) as ex:
             vecs = [ex.submit(w.submit, ["text"]) for _ in range(12)]
-            got = [f.result()[0] for f in vecs]   # submit -> (vecs, wall_ms, batch_size)
+            got = [f.result().vecs for f in vecs]   # submit -> BatchOutcome (#167)
     finally:
         w.stop()
     assert len(log) < 12, f"expected coalescing, got {len(log)} embed() calls"

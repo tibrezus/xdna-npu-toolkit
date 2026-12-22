@@ -25,7 +25,6 @@ NPU family (qwen) uses its own kernels; the server loads lazily and reports a
 clear 503 if a model/backend cannot be loaded.
 """
 from __future__ import annotations
-import base64
 import json
 import signal
 import sys
@@ -36,17 +35,17 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Queue
 
-from .backends import (BACKENDS, make_backend, gpu_available, npu_available,
+from .backends import (make_backend, gpu_available, npu_available,
                         compile_requested, EmbedBackend)
+from .embeddings import (DEFAULT_MAX_INPUT_ITEMS, DEFAULT_MAX_TEXT_CHARS,
+                         Limits, handle_embeddings)
 from .npu_geometry import NPU_BATCH
 from .models import REGISTRY, resolve
 
 # defaults tunable via CLI
 DEFAULT_MAX_BATCH = NPU_BATCH     # one NPU forward; CPU benefits too. Derived
-# from engine.backends.NPU_COMPILED_M -- do not restate a literal here (#81).
+# from engine.npu_geometry.NPU_COMPILED_M -- do not restate a literal here (#81).
 DEFAULT_BATCH_WINDOW_MS = 5.0   # coalesce window; 0 = no batching (still serialised)
-DEFAULT_MAX_INPUT_ITEMS = 4096  # max texts per request
-DEFAULT_MAX_TEXT_CHARS = 32768  # per-text char cap (tokenizer truncates anyway)
 
 
 # ─── metrics ─────────────────────────────────────────────────────────────────
@@ -91,6 +90,15 @@ class Metrics:
 
 # ─── single-worker micro-batcher (thread-safe by construction) ───────────────
 
+@dataclass(frozen=True)
+class BatchOutcome:
+    """What one submit() produced: the caller's vectors, the wall time it
+    waited (queue + coalesced embed, ms) and the batch size it shared."""
+    vecs: object            # np.ndarray [n_texts, dim]
+    wall_ms: float
+    batch_size: int
+
+
 class BatchWorker:
     """One worker thread per backend. Serialises embed() AND coalesces requests.
 
@@ -109,14 +117,21 @@ class BatchWorker:
         self.thread = threading.Thread(target=self._loop, name=f"worker-{name}", daemon=True)
         self.thread.start()
 
-    def submit(self, texts: list[str]) -> tuple:
-        """Return (vecs, ms, batch_size). Raises if the embed failed."""
+    @property
+    def backend_name(self) -> str:
+        """The backend's own name (for the response's `xdna_meta.backend`)."""
+        return str(getattr(self.eng, "name", "") or "")
+
+    def submit(self, texts: list[str]) -> "BatchOutcome":
+        """Run `texts` (coalesced with concurrent requests) -> BatchOutcome.
+
+        Raises whatever the embed raised (transported through the Future)."""
         fut: Future = Future()
         self.q.put((texts, fut))
         t0 = time.monotonic()
-        vecs = fut.result()                      # propagates worker exceptions
+        vecs, batch_size = fut.result()          # propagates worker exceptions
         wall_ms = (time.monotonic() - t0) * 1000
-        return vecs, wall_ms, fut._xdna_batch_size  # type: ignore[attr-defined]
+        return BatchOutcome(vecs=vecs, wall_ms=wall_ms, batch_size=batch_size)
 
     def stop(self):
         self._stop = True
@@ -164,11 +179,12 @@ class BatchWorker:
                         fut.set_exception(e)
                 sys.stderr.write(f"[worker:{self.name}] batch failed: {e}\n")
                 continue
-            # split results back to each request's future
+            # split results back to each request's future: (slice, batch size).
+            # The batch size travels IN the future's result; it used to be an
+            # attribute stashed on the Future object (#167).
             off = 0
             for (_, fut), sz in zip(items, sizes):
-                fut._xdna_batch_size = len(all_texts)   # type: ignore[attr-defined]
-                fut.set_result(vecs[off:off + sz])
+                fut.set_result((vecs[off:off + sz], len(all_texts)))
                 off += sz
 
 
@@ -187,23 +203,33 @@ class EnginePool:
                                  else compile_requested())
         self.metrics = Metrics()
         self._workers: dict[tuple, BatchWorker] = {}
+        self._specs: dict[tuple, object] = {}
         self._lock = threading.Lock()
 
     def get(self, alias: str, backend: str) -> tuple[BatchWorker, object]:
         key = (alias, backend)
-        if key not in self._workers:
-            with self._lock:
-                if key not in self._workers:
-                    spec = resolve(alias)
-                    eng = make_backend(backend, spec,
-                                use_compile=self.use_compile)
-                    eng.warmup()
-                    self._workers[key] = BatchWorker(
-                        eng, self.metrics, self.max_batch, self.window_ms,
-                        name=f"{alias}:{backend}")
-                    sys.stderr.write(
-                        f"[pool] loaded {alias} ({backend}) -> worker started\n")
-        return self._workers[key], resolve(alias)
+        w = self._workers.get(key)
+        if w is not None:
+            return w, self._specs[key]
+        with self._lock:
+            w = self._workers.get(key)
+            if w is not None:
+                return w, self._specs[key]
+            spec = resolve(alias)          # once per (alias, backend)
+            eng = make_backend(backend, spec,
+                        use_compile=self.use_compile)
+            eng.warmup()
+            self._workers[key] = BatchWorker(
+                eng, self.metrics, self.max_batch, self.window_ms,
+                name=f"{alias}:{backend}")
+            self._specs[key] = spec
+            sys.stderr.write(
+                f"[pool] loaded {alias} ({backend}) -> worker started\n")
+            return self._workers[key], spec
+
+    def running(self) -> list[tuple[str, str]]:
+        """The (alias, backend) pairs whose workers are live (for /metrics)."""
+        return sorted(self._workers)
 
     def stop_all(self):
         for w in self._workers.values():
@@ -226,6 +252,8 @@ def _err(h, code, msg, etype="invalid_request_error"):
 
 
 def make_handler(pool: EnginePool, max_items: int, max_chars: int):
+    limits = Limits(max_items=max_items, max_chars=max_chars)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "xdna-embed/0.1"
         protocol_version = "HTTP/1.1"
@@ -271,7 +299,7 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                 snap = pool.metrics.snapshot()
                 snap["backends"] = [
                     {"model": a, "backend": b, "running": True}
-                    for (a, b) in pool._workers]
+                    for (a, b) in pool.running()]
                 return _send(self, 200, snap)
             if path == "/v1/models":
                 gpu_ok = gpu_available()
@@ -301,81 +329,17 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
             return _err(self, 404, f"unknown path {path}", "not_found")
 
         # ── POST /v1/embeddings ──
+        # Transport only: read JSON (the one failure the contract module cannot
+        # see -- an absent/invalid body), then the whole OpenAI contract is
+        # engine/embeddings.py#handle_embeddings (#167).
         def do_POST(self):
             if self.path.split("?", 1)[0] != "/v1/embeddings":
                 return _err(self, 404, "unknown path", "not_found")
             body = self._read_json()
             if body is None:
                 return _err(self, 400, "invalid or missing JSON body")
-            if not isinstance(body, dict):
-                return _err(self, 400, "request body must be a JSON object")
-
-            inp = body.get("input")
-            if inp is None:
-                return _err(self, 400, "missing required field: 'input'")
-            texts = [inp] if isinstance(inp, str) else list(inp)
-            if not isinstance(inp, (str, list)):
-                return _err(self, 400, "'input' must be a string or array of strings")
-            if not texts:
-                return _err(self, 400, "'input' is empty")
-            if len(texts) > max_items:
-                return _err(self, 413, f"too many inputs: {len(texts)} > {max_items}",
-                            "request_too_large")
-            for i, t in enumerate(texts):
-                if not isinstance(t, str):
-                    return _err(self, 400, f"input[{i}] is not a string")
-                if len(t) > max_chars:
-                    return _err(self, 413,
-                                f"input[{i}] too long: {len(t)} > {max_chars} chars",
-                                "request_too_large")
-
-            alias = body.get("model") or pool.default_alias
-            backend = body.get("backend") or pool.default_backend
-            if backend not in BACKENDS:
-                return _err(self, 400, f"unknown backend '{backend}'")
-
-            try:
-                worker, spec = pool.get(alias, backend)
-            # blind: model/backend load runs arbitrary HF/torch code; any
-            # failure is a 503 whose body carries the reason verbatim
-            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-                return _err(self, 503,
-                            f"cannot load model/backend '{alias}/{backend}': {e}",
-                            "service_unavailable")
-
-            try:
-                vecs, wall_ms, batch_size = worker.submit(texts)
-            # blind: inference runs arbitrary backend code; the 500 body
-            # carries the reason verbatim (also the future transport from
-            # the batch worker)
-            except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-                return _err(self, 500, f"inference failed: {e}", "inference_error")
-
-            fmt = body.get("encoding_format", "float")
-            if fmt not in ("float", "base64"):
-                return _err(self, 400, "encoding_format must be 'float' or 'base64'")
-            dims = body.get("dimensions")
-            data = []
-            for i, v in enumerate(vecs):
-                vv = v
-                if dims is not None and isinstance(dims, int) and dims > 0:
-                    vv = v[:dims]
-                emb = (base64.b64encode(vv.astype("float32").tobytes()).decode()
-                       if fmt == "base64" else vv.tolist())
-                data.append({"object": "embedding", "embedding": emb, "index": i})
-
-            approx_tokens = int(sum(len(t.split()) * 1.3 for t in texts))
-            out = {
-                "object": "list", "data": data, "model": alias,
-                "usage": {"prompt_tokens": approx_tokens,
-                          "total_tokens": approx_tokens},
-                "xdna_meta": {                       # extra, non-OpenAI; clients ignore
-                    "backend": getattr(worker.eng, "name", backend),
-                    "batch_size": batch_size, "wall_ms": round(wall_ms, 2),
-                    "dim": int(spec.dim or vecs.shape[1]),
-                },
-            }
-            return _send(self, 200, out)
+            status, payload = handle_embeddings(body, pool, limits)
+            return _send(self, status, payload)
 
     return Handler
 

@@ -575,9 +575,9 @@ def test_the_blind_catch_inventory_is_exactly_the_eight_documented_sites():
          "# blind: one poisoned batch must not kill the worker thread;"),
         ("engine/server.py",
          "# blind: a deep health probe runs arbitrary backend code;"),
-        ("engine/server.py",
+        ("engine/embeddings.py",
          "# blind: model/backend load runs arbitrary HF/torch code; any"),
-        ("engine/server.py",
+        ("engine/embeddings.py",
          "# blind: inference runs arbitrary backend code; the 500 body"),
     ]), documented_blind_sites()
 
