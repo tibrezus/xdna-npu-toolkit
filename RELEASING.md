@@ -1,0 +1,138 @@
+# Releasing xdna-npu-toolkit
+
+This document (`RELEASING.md`) is the release runbook. Releases are
+**tag-driven** and fully built/published by
+[`.github/workflows/release.yml`](.github/workflows/release.yml). No release
+artifact is built from a developer machine, and no long-lived PyPI token is
+used.
+
+## Versioning and the single version home
+
+The version lives in **one place**: `xdna_npu/__init__.py`'s `__version__`
+(re-exported by `engine/__init__.py`). `pyproject.toml` derives its version
+from that attribute (`dynamic = ["version"]`, `version = {attr =
+"xdna_npu.__version__"}`), and `tests/test_single_source.py` pins the
+packaging metadata to it. Release tags match `v*.*.*` in the PEP 440 release
+form `vMAJOR.MINOR.PATCH` (e.g. `v0.1.0`) and must equal `v` + `__version__`
+exactly.
+
+A version bump is a normal PR that changes:
+
+- `xdna_npu/__init__.py` (`__version__`),
+- `packaging/aur/PKGBUILD` (`pkgver`, pinned to the version by
+  `tests/test_packaging_artifacts.py`),
+- any user-facing docs that quote the version, if any.
+
+Merge that PR only when CI is green. Tags are created **on the merged commit on
+`main`**, never on a feature branch or an unmerged commit.
+
+## Release workflow (what a tag push runs)
+
+1. **Validate** — `scripts/verify_release.py "$TAG"` requires the tag to match
+   `v<xdna_npu.__version__>` and pyproject to derive its version from that
+   single home. The tag commit must be an ancestor of `origin/main`
+   (`git merge-base --is-ancestor HEAD FETCH_HEAD`).
+2. **Build once, verify, attest** — `python -m build` creates the sdist and
+   wheel; `twine check --strict` validates metadata/README; a clean venv
+   installs the wheel and smokes `xdna-npu --version` / `xdna-npu --help`; the
+   stdlib `.deb` builder produces `xdna-npu-toolkit_<version>_all.deb`;
+   `SHA256SUMS` covers every release file and is verified with `sha256sum -c`;
+   `actions/attest-build-provenance` stores SLSA build provenance for the
+   release files. The artifacts are uploaded once and fanned out.
+3. **PyPI** — `publish-pypi` downloads only the wheel/sdist and uploads via
+   **Trusted Publishing** (`pypa/gh-action-pypi-publish`, OIDC `id-token:
+   write`, `environment: pypi`, no API token), with `verify-metadata: true`
+   and PEP 740 attestations (`attestations: true`).
+4. **GitHub Release** — attaches the sdist, wheel, `.deb` and `SHA256SUMS` to
+   the tag's release with auto-generated notes (`gh release create
+   --generate-notes --verify-tag`). Re-runs upload with `--clobber`.
+5. **Container (GHCR)** — builds `containers/cli/Dockerfile` and pushes
+   `ghcr.io/<owner>/xdna-npu-cli` with semantic tags (`X.Y.Z`, `X.Y`) plus
+   `latest`, OCI provenance (`provenance: mode=max`) and an SBOM
+   (`sbom: true`).
+
+The workflow has no `pull_request` trigger, top-level permissions are `{}`,
+each job declares only the permissions it needs, a `concurrency` group prevents
+overlapping releases (`cancel-in-progress: false`), and every `uses:` is
+pinned to a full commit SHA (version in the trailing comment).
+
+## One-time repository setup
+
+These are repository/PyPI settings, not files in this repo:
+
+1. **PyPI Trusted Publisher** — on PyPI, add a *pending* (first release) or
+   normal trusted publisher for project `xdna-npu-toolkit`:
+   - Owner: `tibrezus`
+   - Repository: `xdna-npu-toolkit`
+   - Workflow filename: `release.yml`
+   - Environment: `pypi`
+
+   Do not create a PyPI API token; the workflow authenticates with OIDC.
+2. **GitHub environment `pypi`** — create it in repository Settings →
+   Environments. Restrict deployment to the tag pattern `v*` (or require a
+   reviewer) so a release needs an explicit approval. The environment name
+   must stay `pypi` to match the PyPI trusted publisher.
+3. **Tag protection** — protect `v*` tags with a repository ruleset so only
+   maintainers can create release tags. Signed tags (`git tag -s`) are
+   recommended. Keep `main` protected with the required CI checks.
+4. **GHCR** — the workflow uses `GITHUB_TOKEN` (`packages: write`). After the
+   first release, link the `xdna-npu-cli` package to this repository and set
+   its visibility to public (or leave private for internal use).
+
+## Cutting a release
+
+```bash
+# after the version-bump PR is merged and CI is green on main
+git checkout main
+git pull --ff-only
+git tag -s v0.1.0 -m "xdna-npu-toolkit 0.1.0"
+git push origin v0.1.0
+```
+
+Watch the **release** workflow in the Actions tab. It publishes to PyPI, then
+creates the GitHub Release and pushes the GHCR image. If a job fails before
+publishing, fix the cause and re-run the failed job (or delete and re-push an
+unpublished tag). **Never re-tag or overwrite a version already published to
+PyPI** — PyPI versions are immutable; fix forward with a new patch version.
+
+## Verifying a release
+
+```bash
+# GitHub Release assets + checksums
+gh release download v0.1.0 --repo tibrezus/xdna-npu-toolkit \
+  --pattern 'SHA256SUMS' --pattern '*.whl' --pattern '*.tar.gz' --pattern '*.deb'
+sha256sum -c SHA256SUMS
+
+# SLSA build provenance (stored in this repository)
+gh attestation verify xdna_npu_toolkit-0.1.0-py3-none-any.whl \
+  --repo tibrezus/xdna-npu-toolkit
+
+# PyPI install (PyPI publishes the PEP 740 attestation beside each file)
+python -m pip install --upgrade 'xdna-npu-toolkit==0.1.0'
+xdna-npu --version
+
+# GHCR image (OCI provenance/SBOM attestations are attached to the image index)
+docker pull ghcr.io/tibrezus/xdna-npu-cli:0.1.0
+docker run --rm ghcr.io/tibrezus/xdna-npu-cli:0.1.0 --version
+docker buildx imagetools inspect ghcr.io/tibrezus/xdna-npu-cli:0.1.0
+```
+
+## Rollback / yank
+
+- **PyPI**: "Yank" the file on the project's release page; consumers can still
+  install the pinned version if they already depend on it, but resolution
+  avoids it. You cannot delete/replace a published version; release a new
+  patch.
+- **GitHub Release**: mark it as a pre-release or delete the release entry;
+  do not rewrite the git tag that CI already built from.
+- **GHCR**: the immutable version tag (`X.Y.Z`) points at the published digest;
+  `latest` / `X.Y` move only on the next release. To withdraw an image, delete
+  the package version in GitHub Packages and release a patch.
+
+## AUR
+
+The release workflow does **not** push to the AUR (that needs personal SSH
+credentials, which are intentionally not stored in this repository). Update
+`packaging/aur/PKGBUILD` (`pkgver`, and `sha256sums` from the published tag
+tarball at tagging time — `SKIP` until then) and push the AUR package manually
+after the GitHub Release exists.

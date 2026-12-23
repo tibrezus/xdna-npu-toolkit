@@ -1,0 +1,190 @@
+name: release
+
+# Tag-driven release pipeline (#193). Publish only from an annotated or signed
+# tag vMAJOR.MINOR.PATCH on a commit that is an ancestor of origin/main and
+# matches the single version home (xdna_npu/__init__.py::__version__). Nothing
+# runs on pull_request; least-privilege permissions live per job; actions are
+# pinned to commit SHAs (version in the trailing comment) because this workflow
+# holds id-token/attestations/contents/packages write permissions.
+#
+# One-time repository setup (PyPI trusted publisher, protected `pypi`
+# environment, GHCR visibility, tag rules) is documented in RELEASING.md.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build, verify and attest release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write        # actions/attest-build-provenance OIDC signing
+      attestations: write    # store the SLSA provenance attestation
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate release tag and main ancestry
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python scripts/verify_release.py "$TAG"
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD FETCH_HEAD || {
+            echo "release tag $TAG commit $(git rev-parse HEAD) is not an ancestor of origin/main" >&2
+            exit 1
+          }
+      - name: Build sdist and wheel, verify metadata
+        run: |
+          version=$(python -c 'import xdna_npu; print(xdna_npu.__version__)')
+          python -m pip install --upgrade build twine
+          python -m build --outdir dist
+          test -f "dist/xdna_npu_toolkit-${version}-py3-none-any.whl"
+          test -f "dist/xdna_npu_toolkit-${version}.tar.gz"
+          python -m twine check --strict dist/*
+      - name: Smoke-test the built wheel in a clean venv
+        run: |
+          version=$(python -c 'import xdna_npu; print(xdna_npu.__version__)')
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/smoke/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/smoke/bin/python" -c "import xdna_npu; assert xdna_npu.__version__ == '$version'"
+          test "$("$RUNNER_TEMP/smoke/bin/xdna-npu" --version)" = "xdna-npu $version"
+          "$RUNNER_TEMP/smoke/bin/xdna-npu" --help > /dev/null
+      - name: Build Debian package and SHA256SUMS
+        run: |
+          mkdir -p release
+          cp dist/* release/
+          python packaging/deb/build_deb.py --root "$GITHUB_WORKSPACE" --out release
+          cd release
+          mapfile -t files < <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort)
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Upload Python distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload GitHub release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-artifacts
+          path: release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    name: publish to PyPI (Trusted Publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/xdna-npu-toolkit/
+    permissions:
+      id-token: write        # OIDC trusted publishing + PEP 740 attestations
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: python-dist
+          path: dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: dist/
+          verify-metadata: true
+          print-hash: true
+          attestations: true
+
+  publish-github-release:
+    name: GitHub Release
+    needs: [build, publish-pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-artifacts
+          path: release
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* \
+              --title "xdna-npu-toolkit $TAG" \
+              --generate-notes --verify-tag
+          fi
+
+  publish-container:
+    name: Publish CLI container to GHCR
+    needs: [build, publish-pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/xdna-npu-cli
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - name: Build and push CLI image with provenance and SBOM
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: containers/cli/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
