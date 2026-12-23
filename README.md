@@ -85,6 +85,14 @@ smokes both extracted console scripts (`--help`) on every CI run; the PKGBUILD
 and container files are checked against the same single version/package/script
 homes.
 
+**Releases** are tag-driven: pushing `vX.Y.Z` runs
+[`release.yml`](.github/workflows/release.yml), which validates the tag against
+`xdna_npu.__version__`, builds and attests the sdist/wheel/`.deb` +
+`SHA256SUMS`, publishes to PyPI via Trusted Publishing, creates the GitHub
+Release, and pushes `ghcr.io/<owner>/xdna-npu-cli` with OCI provenance and SBOM.
+See [`RELEASING.md`](RELEASING.md) for the one-time PyPI/Environment setup,
+cutting a release, verification commands, and rollback.
+
 ## Example output
 
 On a **Ryzen 7 7840HS** (XDNA 1, Phoenix) after `sudo xdna-npu enable`:
