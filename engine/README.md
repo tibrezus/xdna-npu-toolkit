@@ -158,6 +158,13 @@ are not comparable with eager rows). A ready-made issue template
 (`.github/ISSUE_TEMPLATE/benchmark-report.md`) accepts the pasted document
 without hand-editing.
 
+**Activation epilogue fusion was measured and NOT adopted** (#176):
+on the FFN1 shape (M=4096, K=384, N=1536, 64x64x32 tile) a GELU/SiLU epilogue
+fused into the last k-tile of the bf16 GEMM costs +37 % on the kernel alone,
+and against the engine's actual path (unfused GEMM + host GELU) the GELU
+variant is +0.7 % slower (within the spread); SiLU wins by 21.7 % but no
+shipped model uses SiLU. See `iron/results/fused-epilogue-measurements.md`.
+
 The `gpu` row is the **eager** forward from an earlier run; under `--compile` the same
 backend measures **0.65 ms/text at batch 64** (see "Compile mode" below), so 0.65 is
 this machine's best accelerator figure, not 0.96.
