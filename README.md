@@ -38,6 +38,7 @@ embed-runner, benchmarks) lives in the
 | `xdna-npu embed-export` | Export a HF embedding model to ONNX (CPU reference path) | no |
 | `xdna-npu embed-run` | Run an embedding model (NPU compiled, or CPU reference) | no |
 | `xdna-npu probe` | Live probes for this box (device/AIE/firmware/memlock) + recorded capability facts for the detected generation; `--json` says what could not run and why. Matrix: [`docs/capability-matrix.md`](docs/capability-matrix.md) | no |
+| Kernel library | Measured kernels (shape, dtype, rate, cos, record evidence) + pinned xclbin artifacts: [`docs/kernel-library.md`](docs/kernel-library.md) | no |
 | `xdna-npu status` | One-line machine-readable status | no |
 
 Separately, the **engine** ships as its own command — see
