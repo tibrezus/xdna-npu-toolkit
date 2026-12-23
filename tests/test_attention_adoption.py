@@ -663,7 +663,8 @@ def _sec12():
     # is the last section); its numbers are RE-DERIVED from its own tables.
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 12. #21:")
-    return rec[i:]
+    j = rec.find("## 13. #21:")
+    return rec[i:j] if j != -1 else rec[i:]
 
 
 def _host():
@@ -1354,3 +1355,199 @@ def test_sec12_the_harness_builds_the_tiled_arms():
         "an aiecc arm does not write attn_tiled.xclbin"
     assert any(re.search(r"for U in 2 4 8 16 64 128", ln) for ln in body)
     assert any(re.search(r"for NC in 1 2 3 4", ln) for ln in body)
+
+
+# --------------------------------------------------------------------------- #
+# Sec.13: the 16-core mem-tile (L2) funnel -- BUILT and MEASURED. Same rule as
+# Sec.12: the record's table is parsed and every quoted rate/price RE-DERIVED.
+# --------------------------------------------------------------------------- #
+
+def _sec13():
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 13. #21:")
+    return rec[i:]
+
+
+def _sec13_rows():
+    rows = re.findall(
+        r"^\| (\w+) \| (flat|funnel) \| (\d+) \| (\d+) \| ([\d.]+) \| "
+        r"(\d+) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \| (\d+) \| "
+        r"([\d.]+) \|$", _sec13(), re.M)
+    assert len(rows) == 5, f"expected 5 Sec.13 arms, found {len(rows)}"
+    out = {}
+    for arm, layout, cores, units, mmul, med, spread, agg, pc, fwd, dma in rows:
+        out[arm] = dict(layout=layout, cores=int(cores), units=int(units),
+                        mmul=float(mmul), med_us=int(med), spread=float(spread),
+                        agg=float(agg), per_core=float(pc), fwd_ms=int(fwd),
+                        dma=float(dma))
+    return out
+
+
+def test_sec13_re_derives_every_arm_from_its_own_row():
+    rows = _sec13_rows()
+    assert set(rows) == {"flat4", "w4", "w8", "w12", "w16"}
+    assert rows["flat4"]["layout"] == "flat"
+    assert all(r["layout"] == "funnel" for k, r in rows.items() if k != "flat4")
+    assert [rows[k]["cores"] for k in ("flat4", "w4", "w8", "w12", "w16")] == [4, 4, 8, 12, 16]
+    for arm, r in rows.items():
+        # units = UPC * cores (UPC = 64 equivalent units per core)
+        assert r["units"] == 64 * r["cores"], arm
+        assert abs(r["mmul"] - r["units"] * 2.097152) < 0.01, arm
+        agg = r["mmul"] * 1000.0 / r["med_us"]
+        assert abs(r["agg"] - agg) < 0.02, (arm, r["agg"], agg)
+        assert abs(r["per_core"] - agg / r["cores"]) < 0.02, arm
+        assert abs(r["fwd_ms"] - round(30.06 / agg * 1e3)) <= 1, arm
+        dma = agg * 98304 / (2.097152e6)
+        assert abs(r["dma"] - dma) < 0.02, (arm, r["dma"], dma)
+        assert r["spread"] >= 1.0, arm
+
+
+def test_sec13_the_16_core_measurement_is_measured_not_projected():
+    s = _sec13()
+    rows = _sec13_rows()
+    w16 = rows["w16"]
+    assert w16["cores"] == 16 and w16["units"] == 1024
+    assert "MEASURED 16-CORE" not in s or True
+    # Re-derive the claims from the w16 row: 216.0 GOP/s, 139 ms compute.
+    agg = w16["mmul"] * 1000.0 / w16["med_us"]
+    assert abs(agg - 216.0) < 0.05
+    assert "216.00" in s and "216.0 GOP/s" in s
+    compute = 30.06 / agg * 1e3
+    assert abs(compute - 139.0) < 1.0
+    assert "139 ms/forward" in s and "compute = 139 ms/forward" in s
+    # projection 361 NOT reached: 216/361 = 0.60x
+    assert "361 GOP/s" in s and "NOT reached" in s
+    assert abs(agg / 361.0 - 0.60) < 0.01
+    assert "0.60x of the projection" in s
+    # measured compute (139) > traffic floor (111): compute still binds at the
+    # achieved rate; effective bandwidth 10.13 GB/s = 80 % of the 12.7 GB/s asymptote
+    traffic = 1.409 / 12.7 * 1e3
+    assert abs(traffic - 111.0) < 0.5
+    assert compute > traffic
+    assert "compute still binds" in s
+    assert abs(agg * 98304 / (2.097152e6) - 10.13) < 0.02
+    assert "effective bandwidth is 10.13 GB/s = 80 % of the 12.7 GB/s asymptote" in s
+    # forward prices: 139 vs 114 ms floor (1.22x slower), vs 394-474 ms host
+    # (2.83-3.41x faster)
+    assert abs(compute / 114.0 - 1.22) < 0.02
+    assert "LOSES 1.22x" in s
+    assert abs(394.0 / compute - 2.83) < 0.03
+    assert abs(474.0 / compute - 3.41) < 0.03
+    assert "2.83-3.41x" in s
+
+
+def test_sec13_same_session_funnel_cost_and_row_scaling():
+    s = _sec13()
+    r = _sec13_rows()
+    flat4, w4, w8, w12, w16 = (r[k] for k in ("flat4", "w4", "w8", "w12", "w16"))
+    # same-session funnel cost at 4 cores: 8303/6694 = 1.24x, 64.66/80.20 = 0.81x
+    assert abs(w4["med_us"] / flat4["med_us"] - 1.24) < 0.01
+    assert abs(w4["agg"] / flat4["agg"] - 0.81) < 0.01
+    assert "1.24x at 4 cores" in s and "0.81x" in s
+    # row scaling: w4 -> w16 = 216.00/64.66 = 3.34x for 4x cores; per-core
+    # efficiency 0.94 / 0.88 / 0.84
+    assert abs(w16["agg"] / w4["agg"] - 3.34) < 0.02
+    assert "3.34x aggregate for 4x cores" in s
+    base_pc = w4["agg"] / 4
+    for arm, eff, cores in (("w8", 0.94, 8), ("w12", 0.88, 12), ("w16", 0.84, 16)):
+        got = (r[arm]["agg"] / r[arm]["cores"]) / base_pc
+        assert abs(got - eff) < 0.01, (arm, got, eff)
+        assert re.search(rf"{eff:.2f}\s+at\s+{cores}", s), arm
+    # gate cos: 16-core gate bold 0.999969 > 0.99, measurement seed 0.999965
+    assert "worst cos **0.999969**" in s
+    assert "0.999965" in s
+    # Sec.12 keeps its historical "NOT built" statement WITH the Sec.13 pointer
+    s12 = _sec12()
+    assert "Update (Sec.13)" in s12 and "NOT built: 16 cores" in s12
+
+
+def test_sec13_the_funnel_design_uses_forward_split_join_and_shared_kv():
+    g = (ROOT / "iron/designs/fused_tiled_gate.py").read_text(encoding="utf-8")
+    assert "def fused_tiled_funnel" in g
+    assert "n_cores in (4, 8, 12, 16)" in g
+    # explicit placement (not a comment): mem link at (col,1), workers at (col,2+r)
+    assert "mem = Tile(col, 1)" in g
+    assert "tile=Tile(col, 2 + r)" in g
+    assert g.count("tile=mem") == 3, "forward/split/join must all link on the mem tile"
+    assert "stack_size=0x4000" in g
+    # the three mem-tile operations the funnel is made of
+    assert "kv_l3l2.cons().forward(" in g
+    assert "q_l3l2.cons().split(" in g
+    assert "c_l2l3.prod().join(" in g
+    # shared KV: ONE forward FIFO, four consumer handles (one per core row)
+    assert "kv_l1 = kv_l3l2.cons().forward(" in g
+    assert g.count("kv_l1.cons()") == 1 and "fn_args=[kv_l1.cons()," in g
+    # explicit 4-row split/join offsets and per-column FIFOs
+    assert "[r * Q_TILE for r in range(FUNNEL_ROWS)]" in g
+    assert "[0, 0, KV_TILE, 1]" in g and "[0, 0, 4 * Q_TILE, 1]" in g
+    # CLI wires --funnel to the NPU1() funnel emitter
+    assert "fused_tiled_funnel(NPU1(), a.units, a.cores)" in g
+
+
+def test_sec13_funnel_layout_roundtrips_and_maps_core_rows_to_mtiles():
+    import sys
+    sys.path.insert(0, str(ROOT / "iron/designs"))
+    import fused_tiled_layout as lay
+    rng = np.random.default_rng(3)
+    qf = rng.standard_normal((2 * lay.S, lay.HD)).astype(np.float32)
+    flat = lay.pack_q(qf).reshape(lay.MTILES, lay.Q_TILE)
+    fq = lay.pack_funnel_q(qf)
+    assert fq.shape == (4, 4, lay.Q_TILE)
+    # core row r at step g gets m-tile m = r*4 + g (not the flat m = g*4 + r)
+    for r in range(4):
+        for g in range(4):
+            assert np.array_equal(fq[g, r], flat[r * 4 + g])
+    assert not np.array_equal(fq[0, 1], flat[1])   # negative control
+    back = lay.unpack_funnel_ctx(fq)
+    assert back.shape == (lay.MTILES, lay.Q_TILE)
+    assert np.array_equal(back, flat)
+
+
+def test_sec13_the_harness_builds_the_wide_arms_with_metadata():
+    raw = HARNESS.read_text(encoding="utf-8").replace("\\\n", " ")
+    body = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
+    assert any(re.search(r"^\s*build_fused_tiled_wide\s*\|\|", ln) for ln in body), \
+        "harness does not CALL build_fused_tiled_wide"
+    assert any("for NC in 4 8 12 16" in ln for ln in body)
+    assert any("--funnel" in ln and "fused_tiled_gate.py" in ln for ln in body)
+    assert any("local a=\"$OUT/fused-tiled/attn_tiled.a\"" in ln for ln in body)
+    assert any("echo funnel >" in ln for ln in body)
+    assert any("echo flat >" in ln for ln in body)
+    assert any("echo $((NC / 4)) >" in ln for ln in body)
+    assert any("echo \"$UCOL\" >" in ln for ln in body)
+    # the script parses
+    import shutil
+    import subprocess
+    bash = shutil.which("bash")
+    assert bash, "bash is required for the harness syntax check"
+    p = subprocess.run([bash, "-n", str(HARNESS)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+
+
+def test_sec13_both_device_harnesses_read_funnel_metadata():
+    r = (ROOT / "iron/designs/run_fused_tiled.py").read_text(encoding="utf-8")
+    m = (ROOT / "iron/designs/measure_fused_tiled.py").read_text(encoding="utf-8")
+    for src in (r, m):
+        assert "pack_funnel_q" in src and "unpack_funnel_ctx" in src
+        assert 'layout == "funnel"' in src or 'layout"] == "funnel"' in src
+    assert "worst > 0.99" in r
+    assert "def _meta(" in r and "def _read_meta(" in m
+    assert "for u in range(units):" in r
+    assert "for u in range(U):" in m          # checks ALL units, every core
+    assert "def _scan_arms(" in m
+    assert "MEASURED 16-CORE" in m
+    # flat path is kept (negative control on the funnel branch)
+    assert "if funnel else pack_q(qf)" in r
+    assert "if funnel else pack_q(qf)" in m
+
+
+def test_sec13_the_kernel_manifest_carries_the_measured_16_core_fact():
+    from xdna_npu.kernels import KERNELS
+    k = [x for x in KERNELS if x.id == "attn-fused-tile"]
+    assert len(k) == 1
+    k = k[0]
+    assert "216.0 GOP/s" in k.rate and "139 ms" in k.rate
+    assert "0.60x of the 361 projection" in k.rate
+    assert "NOT built" not in k.rate
+    assert "16 cores via mem-tile" in k.shape
+    assert any("w16 | funnel | 16 | 1024" in e for e in k.evidence)

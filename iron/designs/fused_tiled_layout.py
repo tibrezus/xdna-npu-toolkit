@@ -50,6 +50,21 @@ def unpack_ctx(ct: np.ndarray) -> np.ndarray:
               .reshape(128, HD))
 
 
+FUNNEL_ROWS = 4
+
+
+def pack_funnel_q(qf: np.ndarray) -> np.ndarray:
+    """[128,128] -> [g=0..3][r=0..3][Q_TILE]: core row r takes m-tile r*4+g."""
+    q = pack_q(qf).reshape(MTILES, Q_TILE)
+    return q.reshape(FUNNEL_ROWS, MTILES // FUNNEL_ROWS, Q_TILE).transpose(1, 0, 2)
+
+
+def unpack_funnel_ctx(c_unit: np.ndarray) -> np.ndarray:
+    """[g=0..3][r=0..3][Q_TILE] -> [MTILES, Q_TILE] (inverse of the Q order)."""
+    c = np.asarray(c_unit).reshape(FUNNEL_ROWS, MTILES // FUNNEL_ROWS, Q_TILE)
+    return c.transpose(1, 0, 2).reshape(MTILES, Q_TILE)
+
+
 def reference(qf: np.ndarray, kf: np.ndarray, vf: np.ndarray) -> np.ndarray:
     """scores = Q @ K^T ; row-softmax over the 64 keys ; ctx = probs @ V.
 

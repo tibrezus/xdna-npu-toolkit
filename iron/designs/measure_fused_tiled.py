@@ -45,8 +45,9 @@ import torch  # noqa: F401  (venue torch before pyxrt's)
 sys.path += glob.glob("/usr/lib/python3.*/site-packages")
 import pyxrt  # noqa: E402
 
-from fused_tiled_layout import (MTILES, UNIT_ELEMS,  # noqa: E402
-                                pack_q, pack_kv, unpack_ctx, reference, HD, S)
+from fused_tiled_layout import (MTILES, Q_TILE, FUNNEL_ROWS, UNIT_ELEMS,  # noqa: E402
+                                pack_q, pack_funnel_q, pack_kv, unpack_ctx,
+                                unpack_funnel_ctx, reference, HD, S)
 
 UNITS_MMUL = 2.097152          # 128*64*128*2 MAC / 1e6
 FORWARD_MMUL = 30.06           # Sec.7.4: 1073.7 MMUL/layer x 28 layers
@@ -73,7 +74,23 @@ def _load(dir_u):
     return dev, kern, instr
 
 
-def bench_one(dir_u, U, rng):
+def _read_meta(dir_u):
+    def rd(name, default=None):
+        p = os.path.join(dir_u, name)
+        if not os.path.exists(p):
+            return default
+        return open(p).read().strip()
+    layout = rd("layout", "flat")
+    cores = int(rd("cores", "0") or 0)
+    ncols = int(rd("ncols", "0") or 0)
+    ucol = int(rd("ucol", "0") or 0)
+    units = int(rd("units", "0") or 0)
+    return dict(layout=layout, cores=cores, ncols=ncols, ucol=ucol, units=units)
+
+
+def bench_one(dir_u, U, rng, meta=None):
+    meta = meta or {"layout": "flat"}
+    funnel = meta["layout"] == "funnel"
     dev, kern, instr = _load(dir_u)
     HOST = pyxrt.bo.flags.host_only
     CACHE = pyxrt.bo.flags.cacheable
@@ -94,7 +111,8 @@ def bench_one(dir_u, U, rng):
         kf = (rng.standard_normal((S, HD)) * 0.3).astype(ml_dtypes.bfloat16).astype(np.float32)
         vf = (rng.standard_normal((S, HD)) * 0.3).astype(ml_dtypes.bfloat16).astype(np.float32)
         qs.append(qf); ks.append(kf); vs.append(vf)
-        Qp.append(pack_q(qf).reshape(-1))
+        q_packed = pack_funnel_q(qf) if funnel else pack_q(qf)
+        Qp.append(q_packed.reshape(-1))
         KVp.append(pack_kv(kf, vf).reshape(-1))
     Q = np.concatenate(Qp).astype(ml_dtypes.bfloat16).view(np.int16)
     KV = np.concatenate(KVp).astype(ml_dtypes.bfloat16).view(np.int16)
@@ -115,8 +133,13 @@ def bench_one(dir_u, U, rng):
     bo_c.sync(FROM, Cz.nbytes, 0)            # correctness check (untimed)
     got_all = c_arr.view(ml_dtypes.bfloat16).astype(np.float32)
     cos = 1.0
-    for u in range(min(U, 2)):
-        got = unpack_ctx(got_all[u * UNIT_ELEMS:(u + 1) * UNIT_ELEMS].reshape(MTILES, -1))
+    for u in range(U):
+        cu = got_all[u * UNIT_ELEMS:(u + 1) * UNIT_ELEMS]
+        if funnel:
+            got = unpack_ctx(unpack_funnel_ctx(cu.reshape(
+                FUNNEL_ROWS, MTILES // FUNNEL_ROWS, Q_TILE)))
+        else:
+            got = unpack_ctx(cu.reshape(MTILES, -1))
         ref = reference(qs[u], ks[u], vs[u])
         num = float(np.dot(got.ravel(), ref.ravel()))
         den = float(np.linalg.norm(got.ravel()) * np.linalg.norm(ref.ravel())) + 1e-30
@@ -199,69 +222,114 @@ def mode_units(d, samples):
     return 0
 
 
+def _scan_arms(d):
+    arms = []
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        if not os.path.isdir(p) or not os.path.exists(os.path.join(p, "attn_tiled.xclbin")):
+            continue
+        meta = _read_meta(p)
+        if not meta["cores"] and name.startswith("c") and name[1:].isdigit():
+            meta["cores"] = int(name[1:])
+        if not meta["cores"]:
+            continue
+        if not meta["units"]:
+            try:
+                meta["units"] = _units_of(p)
+            except OSError:
+                continue
+        if not meta["ncols"]:
+            meta["ncols"] = meta["cores"]
+        if not meta["ucol"] and meta["ncols"]:
+            meta["ucol"] = meta["units"] // max(1, meta["ncols"])
+        arms.append((name, p, meta))
+    arms.sort(key=lambda a: (a[2]["cores"], 0 if a[2]["layout"] == "flat" else 1, a[0]))
+    return arms
+
+
 def mode_cores(d, samples):
-    arms = sorted(int(p[len("c"):]) for p in os.listdir(d)
-                  if p.startswith("c") and p[1:].isdigit()
-                  and os.path.exists(os.path.join(d, p, "attn_tiled.xclbin")))
+    arms = _scan_arms(d)
     if not arms:
-        print(f"no c<N>/attn_tiled.xclbin under {d}")
+        print(f"no arm directories with attn_tiled.xclbin under {d}")
+        return 1
+    if len(arms) > 6:
+        print(f"WARNING: {len(arms)} arms > 6 open hw_contexts per process")
         return 1
     rng = np.random.default_rng(4321)
     data, cos_min = {}, 1.0
-    for nc in arms:
-        # units per arm = (units baked into that design); recover it from the dir
-        units = _units_of(os.path.join(d, f"c{nc}"))
-        dev, ts, sample, cos = bench_one(os.path.join(d, f"c{nc}"), units, rng)
-        data[nc] = (units, ts, sample, dev)
+    for name, path, meta in arms:
+        units = meta["units"]
+        dev, ts, sample, cos = bench_one(path, units, rng, meta)
+        data[name] = (units, ts, sample, dev, meta)
         cos_min = min(cos_min, cos)
     for _ in range(samples):
-        for nc in arms:
-            data[nc][2]()
+        for name, _, _ in arms:
+            data[name][2]()
 
     print(f"CORE SCAN ({samples} samples/arm, interleaved, one session) "
-          f"worst cos {cos_min:.6f}")
-    print(f"{'cores':>5} {'units':>6} {'MMUL':>8} {'med_us':>9} {'spread':>7} "
-          f"{'agg_GOP/s':>10} {'per_core':>9}  histogram_us (top5 buckets)")
-    base = None
-    for nc in arms:
-        units, ts0, _, _ = data[nc]
+          f"worst cos over ALL units {cos_min:.6f}")
+    print(f"{'arm':>8} {'layout':>7} {'cores':>5} {'units':>5} {'MMUL':>8} "
+          f"{'med_us':>9} {'spread':>7} {'agg_GOP/s':>10} {'per_core':>8} "
+          f"{'fwd_ms':>7} {'DMA_GB/s':>8}  histogram_us (top5 buckets)")
+    rows = {}
+    for name, _, _ in arms:
+        units, ts0, _, _, meta = data[name]
         ts = sorted(ts0)
         med = ts[len(ts) // 2]
         agg = units * UNITS_MMUL / (med * 1e3)
-        if nc == 1:
-            base = agg
-        print(f"{nc:>5} {units:>6} {units*UNITS_MMUL:>8.2f} {med*1e6:>9.0f} "
-              f"{ts[-1]/ts[0]:>7.2f} {agg:>10.2f} {agg/nc:>9.2f}  {_hist(ts)}")
-    print("\nSCALING  (per-core rate vs the 1-core arm, and the forward price)")
-    for nc in arms:
-        units, ts0, _, _ = data[nc]
-        ts = sorted(ts0)
-        med = ts[len(ts) // 2]
-        agg = units * UNITS_MMUL / (med * 1e3)
-        fwd = FORWARD_MMUL / agg * 1e3
-        eff = (agg / nc) / base if base else float("nan")
-        print(f"  {nc} core(s): {agg:.1f} GOP/s  eff {eff:.2f}  "
-              f"forward {fwd:.0f} ms  (vs host {HOST_SPAN_MS[0]:.0f}-{HOST_SPAN_MS[1]:.0f} "
-              f"{'wins' if fwd < HOST_SPAN_MS[0] else 'loses'} "
-              f"{HOST_SPAN_MS[0]/fwd:.2f}-{HOST_SPAN_MS[1]/fwd:.2f}x)  "
-              f"DMA {agg*BYTES_PER_UNIT/(UNITS_MMUL*1e6):.2f} GB/s")
-    best = max(arms)
-    units, ts0, _, _ = data[best]
-    ts = sorted(ts0)
-    agg = units * UNITS_MMUL / (ts[len(ts)//2] * 1e3)
-    proj16 = agg / best * FLOOR_CORES
-    fwd16 = max(FORWARD_MMUL / proj16 * 1e3, TRAFFIC_MS)
-    print(f"  16-core projection from the {best}-core arm: {proj16:.0f} GOP/s -> "
-          f"compute {FORWARD_MMUL / proj16 * 1e3:.0f} ms, traffic {TRAFFIC_MS:.0f} ms "
-          f"-> {fwd16:.0f} ms/forward")
-    print("  (16 cores need the mem-tile funnel: this build is 1 core/column,")
-    print(f"   {best} columns = {best} cores; a 2nd core in a column needs the shim's")
-    print("   DMA channels the whole_array mem-tile path provides -- NOT built.)")
+        rows[name] = (meta, units, med, agg)
+        print(f"{name:>8} {meta['layout']:>7} {meta['cores']:>5} {units:>5} "
+              f"{units*UNITS_MMUL:>8.2f} {med*1e6:>9.0f} "
+              f"{ts[-1]/ts[0]:>7.2f} {agg:>10.2f} {agg/meta['cores']:>8.2f} "
+              f"{FORWARD_MMUL/agg*1e3:>7.0f} "
+              f"{agg*BYTES_PER_UNIT/(UNITS_MMUL*1e6):>8.2f}  {_hist(ts)}")
+
+    flat = next((n for n, (m, _, _, _) in rows.items() if m["layout"] == "flat"
+                 and m["cores"] == 4), None)
+    funnel = sorted(((n, r) for n, r in rows.items() if r[0]["layout"] == "funnel"),
+                    key=lambda x: x[1][0]["cores"])
+    if flat and funnel:
+        fm, fu, fmed, fagg = rows[flat]
+        print("\nSAME-SESSION  flat 4-core (1 col x 1 core, 4 shims) vs "
+              "funnel 4-core (1 col x 4 rows, mem-tile funnel)")
+        for name, (m, units, med, agg) in funnel:
+            if m["cores"] == 4:
+                print(f"  {name} vs {flat}: med {med*1e6:.0f} vs {fmed*1e6:.0f} us "
+                      f"({med/fmed:.2f}x), agg {agg:.1f} vs {fagg:.1f} GOP/s "
+                      f"({agg/fagg:.2f}x), per-core {agg/4:.2f} vs {fagg/4:.2f}")
+    if funnel:
+        w4 = next(((n, r) for n, r in funnel if r[0]["cores"] == 4), None)
+        w16 = next(((n, r) for n, r in funnel if r[0]["cores"] == 16), None)
+        if w4:
+            base_agg = w4[1][3]
+            base_pc = base_agg / 4
+            print("\nFUNNEL SCALING  (per-core rate vs the 4-row arm, and forward price)")
+            for name, (m, units, med, agg) in funnel:
+                fwd = FORWARD_MMUL / agg * 1e3
+                eff = (agg / m["cores"]) / base_pc
+                print(f"  {name}: {m['cores']} cores {agg:.1f} GOP/s  "
+                      f"per-core {agg/m['cores']:.2f}  eff {eff:.2f}  "
+                      f"forward {fwd:.0f} ms  (traffic floor {TRAFFIC_MS:.0f} ms -> "
+                      f"{max(fwd, TRAFFIC_MS):.0f} ms; vs host "
+                      f"{HOST_SPAN_MS[0]:.0f}-{HOST_SPAN_MS[1]:.0f} "
+                      f"{'wins' if max(fwd, TRAFFIC_MS) < HOST_SPAN_MS[0] else 'loses'} "
+                      f"{HOST_SPAN_MS[0]/max(fwd, TRAFFIC_MS):.2f}-"
+                      f"{HOST_SPAN_MS[1]/max(fwd, TRAFFIC_MS):.2f}x)")
+        if w16:
+            m, units, med, agg = w16[1]
+            fwd_c = FORWARD_MMUL / agg * 1e3
+            fwd = max(fwd_c, TRAFFIC_MS)
+            print(f"\nMEASURED 16-CORE: {agg:.1f} GOP/s (median {med*1e6:.0f} us, "
+                  f"{units} units), compute {fwd_c:.0f} ms/forward, traffic "
+                  f"{TRAFFIC_MS:.0f} ms -> {fwd:.0f} ms/forward")
+            print(f"  Sec.12 projection (22.5 GOP/s x 16 = 361 GOP/s) -> "
+                  f"{'MATCHED' if agg >= 361 * 0.95 else 'BELOW'} "
+                  f"({agg/361:.2f}x of projection)")
+            print(f"  vs 114 ms floor: {'WINS' if fwd < FLOOR_MS else 'LOSES'} "
+                  f"({fwd/FLOOR_MS:.2f}x); vs host span "
+                  f"{HOST_SPAN_MS[0]/fwd:.2f}-{HOST_SPAN_MS[1]/fwd:.2f}x faster")
     print(f"  floor per-core rate: {FLOOR_PER_CORE_GOP:.1f} GOP/s "
           f"({FLOOR_GOP:.0f} over {FLOOR_CORES} cores)")
-    print("  NOTE the per-core column is RAW (it includes the fixed launch")
-    print("  intercept the units-scan fit separates out as `a`); the multi-core")
-    print("  EFFICIENCY it shows is what the projection above uses.")
     return 0
 
 

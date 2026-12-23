@@ -20,7 +20,7 @@
 from ml_dtypes import bfloat16
 import numpy as np
 from aie.iron import Kernel, ObjectFifo, Program, Runtime, Worker
-from aie.iron.device import NPU1
+from aie.iron.device import NPU1, Tile
 
 # One core per COLUMN: the shim tile has 2 input + 1 output DMA channels and this
 # design needs all three (KV in, Q in, C out), so a second core in the SAME
@@ -92,10 +92,106 @@ def fused_tiled(dev, units, trace_size, n_cores=1):
     return Program(dev, rt).resolve_program()
 
 
+# Sec.13: the 16-core mem-tile (L2) funnel. The shim has 2 input + 1 output
+# DMA channels, so a 1-core-per-column design tops out at 4 cores. The funnel
+# keeps ONE stream per direction on the shim (KV in, Q in, C out) and fans it
+# out/in through the mem tile of each column:
+#   KV : shim -> mem (one unit) -> broadcast L1 -> 4 core rows  (shared KV)
+#   Q  : shim -> mem (4 cores' m-tile, 4*Q_TILE) -> split L1 -> 4 core rows
+#   C  : 4 core rows -> join L1 -> mem (4*Q_TILE) -> shim
+# Work assignment: a column owns `ucol` attention units; its 4 core rows each
+# take 4 of the 16 m-tiles of every unit (m = r*4 + g). Host layout per column:
+#   KV [ucol][KV_TILE]                        (one KV per unit, broadcast)
+#   Q  [ucol][g=0..3][r=0..3][Q_TILE]          (parent fill per (unit, g))
+#   C  same shape as Q                         (parent drain per (unit, g))
+# Total work = units * 2.097 MMUL, unchanged from fused_tiled; per-core work is
+# units/n_cores. Every worker is placed explicitly at Tile(col, 2+row), the
+# funnel link at Tile(col, 1); all arms use NPU1() so a scan keeps one geometry
+# (err -19 otherwise).
+FUNNEL_ROWS = 4
+
+
+def fused_tiled_funnel(dev, units, n_cores):
+    assert n_cores in (4, 8, 12, 16), "funnel cores must be 4, 8, 12 or 16"
+    ncols = n_cores // FUNNEL_ROWS
+    assert ncols <= 4, "NPU1 has 4 columns"
+    assert units % n_cores == 0, "units must divide over the cores"
+    ucol = units // ncols          # units per COLUMN (each split across 4 rows)
+    assert ucol % 1 == 0
+    total = units * UNIT_ELEMS
+
+    ty_q = np.ndarray[(Q_TILE,), np.dtype[bfloat16]]
+    ty_q4 = np.ndarray[(4 * Q_TILE,), np.dtype[bfloat16]]
+    ty_kv = np.ndarray[(KV_TILE,), np.dtype[bfloat16]]
+    ty_all = np.ndarray[(total,), np.dtype[bfloat16]]
+
+    kern = Kernel("attn_fused_tile_bf16", "attn_tiled.a",
+                  [ty_q, ty_kv, ty_q])
+
+    workers, columns = [], []
+    for col in range(ncols):
+        mem = Tile(col, 1)
+        kv_l3l2 = ObjectFifo(ty_kv, name=f"kv_l3l2_{col}", depth=1)
+        q_l3l2 = ObjectFifo(ty_q4, name=f"q_l3l2_{col}", depth=2)
+        c_l2l3 = ObjectFifo(ty_q4, name=f"c_l2l3_{col}", depth=2)
+
+        kv_l1 = kv_l3l2.cons().forward(
+            tile=mem, obj_type=ty_kv, depth=1, name=f"kv_l2l1_{col}")
+        q_l1 = q_l3l2.cons().split(
+            [r * Q_TILE for r in range(FUNNEL_ROWS)], tile=mem,
+            obj_types=[ty_q] * FUNNEL_ROWS, depths=[2] * FUNNEL_ROWS,
+            names=[f"q_l2l1_{col}_{r}" for r in range(FUNNEL_ROWS)])
+        c_l1 = c_l2l3.prod().join(
+            [r * Q_TILE for r in range(FUNNEL_ROWS)], tile=mem,
+            obj_types=[ty_q] * FUNNEL_ROWS, depths=[2] * FUNNEL_ROWS,
+            names=[f"c_l1l2_{col}_{r}" for r in range(FUNNEL_ROWS)])
+
+        def core_fn(of_kv, of_q, of_c, k, uc=ucol):
+            for _ in range_(uc):
+                kv = of_kv.acquire(1)
+                for _ in range_(MTILES // FUNNEL_ROWS):
+                    q = of_q.acquire(1)
+                    out = of_c.acquire(1)
+                    k(q, kv, out)
+                    of_q.release(1)
+                    of_c.release(1)
+                of_kv.release(1)
+
+        for r in range(FUNNEL_ROWS):
+            workers.append(Worker(
+                core_fn,
+                fn_args=[kv_l1.cons(), q_l1[r].cons(), c_l1[r].prod(), kern],
+                tile=Tile(col, 2 + r), stack_size=0x4000))
+        columns.append((col, kv_l3l2, q_l3l2, c_l2l3))
+
+    rt = Runtime()
+    with rt.sequence(ty_all, ty_all, ty_all) as (Q, KV, C):
+        rt.start(*workers)
+        for col, kv_l3l2, q_l3l2, c_l2l3 in columns:
+            base = col * ucol * UNIT_ELEMS
+            ktap = TensorAccessPattern((total,), base,
+                                       [1, 1, ucol, KV_TILE],
+                                       [0, 0, KV_TILE, 1])
+            qtap = TensorAccessPattern((total,), base,
+                                       [1, 1, ucol * MTILES // FUNNEL_ROWS,
+                                        4 * Q_TILE],
+                                       [0, 0, 4 * Q_TILE, 1])
+            rt.fill(kv_l3l2.prod(), KV, tap=ktap)
+            rt.fill(q_l3l2.prod(), Q, tap=qtap)
+            rt.drain(c_l2l3.cons(), C, tap=qtap, wait=True)
+
+    return Program(dev, rt).resolve_program()
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("units", type=int, nargs="?", default=8)
-    ap.add_argument("--cores", type=int, default=1, choices=[1, 2, 3, 4])
+    ap.add_argument("--cores", type=int, default=1, choices=[1, 2, 3, 4, 8, 12, 16])
+    ap.add_argument("--funnel", action="store_true",
+                    help="16-core mem-tile (L2) funnel (cores 4/8/12/16)")
     a = ap.parse_args()
-    print(fused_tiled(NPU1(), a.units, 0, n_cores=a.cores))
+    if a.funnel:
+        print(fused_tiled_funnel(NPU1(), a.units, a.cores))
+    else:
+        print(fused_tiled(NPU1(), a.units, 0, n_cores=a.cores))

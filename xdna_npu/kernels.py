@@ -128,16 +128,19 @@ KERNELS: tuple[KernelRecord, ...] = (
     KernelRecord(
         id="attn-fused-tile",
         kind="fused-attention",
-        shape="tiled fused body, narrow gate 1 core (4-core design measured)",
+        shape="tiled fused body, 16 cores via mem-tile (L2) funnel (4 cols x 4 rows)",
         dtype="bf16 -> bf16",
-        rate=("22.5 GOP/s per core sustained slope (R² 0.9992); 77.6 GOP/s at "
-              "4 cores; 16 cores projected 361 GOP/s — mem-tile funnel NOT built"),
-        cos="0.999975",
+        rate=("22.5 GOP/s per core sustained slope (R² 0.9992); 16 cores "
+              "MEASURED 216.0 GOP/s / 139 ms per forward (0.60x of the 361 "
+              "projection); flat 4-core 80.2 GOP/s, funnel 4-core 64.7 GOP/s"),
+        cos="0.999975 (Sec.12 gate); 0.999969 16-core gate worst over 1024 units",
         status="measured",
         record="iron/results/fused-attention-bound-measurements.md",
         evidence=(
             "sustained (slope) rate = 22.5 GOP/s on ONE core",
             "cos 0.999975",
+            "| w16 | funnel | 16 | 1024 | 2147.48 | 9942 | 1.08 | 216.00 | 13.50 | 139 | 10.13 |",
+            "worst cos **0.999969**",
         ),
     ),
     KernelRecord(

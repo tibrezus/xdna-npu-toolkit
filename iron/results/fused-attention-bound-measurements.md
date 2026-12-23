@@ -769,3 +769,87 @@ limit. So per-core linear scaling across COLUMNS is measured (0.94-0.99 to 4
 columns), across ROWS within a column it is not, and the 16-core 111 ms price is
 a projection -- the measured facts stop at 4 cores / 388 ms. Closing the gap is
 one more build (the mem-tile funnel), not another measurement of this one.
+
+**Update (Sec.13):** the mem-tile (L2) funnel WAS built after this section and
+the 16-core arm IS measured there: 216.0 GOP/s, 139 ms/forward. The paragraph
+above records what Sec.12 had built at the time.
+
+## 13. #21: the 16-core mem-tile (L2) funnel -- BUILT and MEASURED (216.0 GOP/s, 139 ms/forward)
+
+Sec.12's measured design put ONE core per column because the shim tile's DMA
+budget is 2 inputs + 1 output and the tiled body already uses all three (KV in,
+Q in, C out). Sec.13 builds the mem-tile (L2) funnel that fans the column's
+streams out to the other three core rows, so all 16 cores (4 columns x 4 rows)
+run the same tiled fused attention body (`attn_fused_tile_bf16`, unchanged
+kernel object `attn_tiled.a`).
+
+**The funnel (`fused_tiled_funnel` in `iron/designs/fused_tiled_gate.py`).**
+- SHIM keeps ONE stream per direction: KV in, Q in, C out (2-in/1-out budget).
+- MEM TILE (`Tile(col, 1)`) of each column does the fan-out/fan-in:
+  - KV: shim -> mem (`kv_l3l2`, depth 1) -> `forward(tile=mem)` to ONE
+    `kv_l2l1` FIFO with 4 consumer handles (4 core rows) -- the other three
+    rows **share the column's KV block** (broadcast, no 4x KV traffic).
+  - Q: shim -> mem parent `q_l3l2` (4*Q_TILE per fill, depth 2) ->
+    `split([r*Q_TILE], tile=mem)` into 4 L1 FIFOs, one per core row.
+  - C: four core rows produce `c_l1l2` -> `join([r*Q_TILE], tile=mem)` into
+    `c_l2l3` (4*Q_TILE, depth 2) -> shim drain.
+- Work assignment: a column owns `ucol` attention units; its 4 core rows each
+  take 4 of the 16 m-tiles of every unit (m = r*4 + g), so a core holds KV
+  resident for 4 m-tiles per unit (L1 budget unchanged: 32 + 2*2 + 2*2 KB =
+  40 KB + 16 KB stack). Workers are placed explicitly at `Tile(col, 2+r)`.
+- Host layout per column: `KV [ucol][KV_TILE]` (one KV per unit, broadcast),
+  `Q/C [ucol][g=0..3][r=0..3][Q_TILE]` (parent fills/drains are contiguous
+  4*Q_TILE). Total traffic is unchanged at 96 KB/unit (1.409 GB/forward).
+- All arms are emitted on `NPU1()` (5 arms in one session, one geometry --
+  err -19 otherwise); metadata files (`layout`, `cores`, `ncols`, `ucol`,
+  `units`) drive both the runner and the measurement harness.
+
+**Gate (`run_fused_tiled.py` on `w16`, all 1024 units):** worst cos **0.999969**
+against the same numpy fused reference (finite, all 16384 outputs nonzero per
+unit); measurement-seed worst over all units **0.999965** (seed 4321).
+
+**ONE-SESSION core scan** (`measure_fused_tiled.py . --mode cores --samples 60`,
+interleaved; inputs converted + packed + synced OUTSIDE the timed region;
+`flat4` = Sec.12 1 core/column layout, `w*` = Sec.13 funnel):
+
+| arm | layout | cores | units | MMUL | med_us | spread | agg_GOP/s | per_core | fwd_ms | DMA_GB/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| flat4 | flat | 4 | 256 | 536.87 | 6694 | 1.23 | 80.20 | 20.05 | 375 | 3.76 |
+| w4 | funnel | 4 | 256 | 536.87 | 8303 | 1.10 | 64.66 | 16.17 | 465 | 3.03 |
+| w8 | funnel | 8 | 512 | 1073.74 | 8851 | 1.08 | 121.32 | 15.16 | 248 | 5.69 |
+| w12 | funnel | 12 | 768 | 1610.61 | 9394 | 1.12 | 171.46 | 14.29 | 175 | 8.04 |
+| w16 | funnel | 16 | 1024 | 2147.48 | 9942 | 1.08 | 216.00 | 13.50 | 139 | 10.13 |
+
+Arms built by the committed harness (`build_fused_tiled_wide ||
+build_attention_gemms.sh`): flat4 45465 B, w4 46313 B (+420 B insts), w8 85791
+B (+824 B), w12 125263 B (+1228 B), w16 164735 B (+1632 B).
+
+### What the numbers say
+
+1. **The 16-core funnel works and is the measured 16-core design.** All 16
+   cores ran 1024 units with gate cos 0.999969 (> 0.99), one instruction
+   stream per core, KV shared across the 4 rows of each column.
+2. **Same session, the funnel costs 1.24x at 4 cores.** w4 (one column x 4
+   rows) med 8303 us / 64.66 GOP/s vs flat4 (4 columns x 1 core) 6694 us /
+   80.20 GOP/s: per-core 16.17 vs 20.05 GOP/s (0.81x). The mem-tile hop and
+   one shim serving 4 rows are not free; the 4-column flat design remains the
+   faster 4-core shape.
+3. **Scaling across rows: 3.34x aggregate for 4x cores.** w4 64.66 -> w16
+   216.00 GOP/s; per-core 16.17 -> 13.50 GOP/s (efficiency 0.94 at 8, 0.88 at
+   12, 0.84 at 16). The **Sec.12 projection (22.5 GOP/s x 16 = 361 GOP/s) is
+   NOT reached: measured 16 cores = 216.0 GOP/s = 0.60x of the projection.**
+4. **At the measured rate, compute still binds -- the projected binding-term
+   flip did not survive the build.** 16-core compute = 139 ms/forward
+   (30.06 / 216.0), ABOVE the traffic floor 111 ms (1.409 GB / 12.7 GB/s);
+   effective bandwidth is 10.13 GB/s = 80 % of the 12.7 GB/s asymptote. The
+   scaling loss is bandwidth/NoC contention as the columns ramp (fixed
+   per-unit traffic, per-core rate falling 16.17 -> 13.50), not MAC
+   throughput: the isolated core still has 22.5 GOP/s of MAC capacity.
+5. **Measured 16-core forward = 139 ms.** vs the 114 ms floor: LOSES 1.22x;
+   vs the host span 394-474 ms: WINS 2.83-3.41x. Compared with the 4-core
+   measured 388 ms (Sec.12), the funnel cuts the forward price 2.79x (same
+   session flat4 375 ms vs w16 139 ms = 2.70x).
+6. **Manifest update (`xdna_npu/kernels.py`):** `attn-fused-tile` now carries
+   the measured 16-core 216.0 GOP/s / 139 ms/forward alongside the Sec.12
+   22.5 GOP/s/core slope; no projection remains as the headline 16-core fact.
+   #21's two halves (kernel library + 16-core funnel measurement) are complete.
