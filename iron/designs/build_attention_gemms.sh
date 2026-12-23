@@ -237,6 +237,53 @@ build_fused_tiled() {
   done
 }
 
+build_fused_tiled_wide() {
+  # Sec.13: the 16-core mem-tile (L2) funnel. Same kernel archive as the tiled
+  # body (attn_tiled.a, built by build_fused_tiled above), emitted with --funnel
+  # on NPU1() for every arm (one geometry per session). Arms:
+  #   flat4  the Sec.12 4-core design (1 core per column, 4 shims) for the
+  #          SAME-SESSION comparison against the funnel at 4 cores
+  #   w4/w8/w12/w16  funnel on 1/2/3/4 columns x 4 core rows; units =
+  #          UPC*NC with UPC=64 equivalent units per core (ucol = 4*UPC units
+  #          per column, each unit split as 4 m-tiles per core row)
+  local d="$OUT/fused-tiled-wide"; mkdir -p "$d"
+  echo "=== fused-tiled-wide (Sec.13: 16-core mem-tile funnel) ==="
+  local a="$OUT/fused-tiled/attn_tiled.a"
+  [ -f "$a" ] || { echo "  missing $a (build_fused_tiled must run first)"; return 1; }
+  local UPC=${FUSED_TILED_UPC:-64}
+  # flat 4-core baseline (metadata layout=flat; units=4*UPC, cores=4)
+  mkdir -p "$d/flat4"; cp "$a" "$d/flat4/"
+  echo $((UPC * 4)) > "$d/flat4/units"; echo 4 > "$d/flat4/cores"
+  echo flat > "$d/flat4/layout"; echo 4 > "$d/flat4/ncols"
+  echo $((UPC * 4)) > "$d/flat4/ucol"
+  if ! ( cd "$(dirname "${BASH_SOURCE[0]}")" && python3 fused_tiled_gate.py $((UPC * 4)) --cores 4 ) > "$d/flat4/attn_tiled.mlir" 2>"$d/flat4/emit.err"; then
+    echo "  flat4: emitter failed:"; sed -n '1,3p' "$d/flat4/emit.err"; return 1
+  fi
+  if ! ( cd "$d/flat4" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+        --no-xchesscc --no-xbridge --xclbin-name=attn_tiled.xclbin \
+        --npu-insts-name=attn_tiled.insts.bin attn_tiled.mlir ) >"$d/flat4/aiecc.log" 2>&1; then
+    echo "  flat4: LINK/LOWER fails:"; grep -m2 -iE 'error|Failed' "$d/flat4/aiecc.log"; return 1
+  fi
+  echo "  flat4: $(wc -c <"$d/flat4/attn_tiled.xclbin") B xclbin, $((UPC * 4)) units"
+  local NC UCOL=$((UPC * 4))
+  for NC in 4 8 12 16; do
+    local arm="w$NC"
+    mkdir -p "$d/$arm"; cp "$a" "$d/$arm/"
+    echo $((UPC * NC)) > "$d/$arm/units"; echo "$NC" > "$d/$arm/cores"
+    echo funnel > "$d/$arm/layout"; echo $((NC / 4)) > "$d/$arm/ncols"
+    echo "$UCOL" > "$d/$arm/ucol"
+    if ! ( cd "$(dirname "${BASH_SOURCE[0]}")" && python3 fused_tiled_gate.py $((UPC * NC)) --cores "$NC" --funnel ) > "$d/$arm/attn_tiled.mlir" 2>"$d/$arm/emit.err"; then
+      echo "  $arm: emitter failed:"; sed -n '1,3p' "$d/$arm/emit.err"; return 1
+    fi
+    if ! ( cd "$d/$arm" && aiecc --aie-generate-xclbin --aie-generate-npu-insts --no-compile-host \
+          --no-xchesscc --no-xbridge --xclbin-name=attn_tiled.xclbin \
+          --npu-insts-name=attn_tiled.insts.bin attn_tiled.mlir ) >"$d/$arm/aiecc.log" 2>&1; then
+      echo "  $arm: LINK/LOWER fails:"; grep -m2 -iE 'error|Failed' "$d/$arm/aiecc.log"; return 1
+    fi
+    echo "  $arm: $(wc -c <"$d/$arm/attn_tiled.xclbin") B xclbin, $(wc -c <"$d/$arm/attn_tiled.insts.bin") B insts, $((UPC * NC)) units"
+  done
+}
+
 rc=0
 # availability, MEASURED not inferred: the ml/softmax example selects aie_kernels/aie2
 # for devicename=npu (its Makefile), and aie2/softmax.cc exports softmax_bf16. If this
@@ -265,4 +312,6 @@ build rb_s   -M 1024 -K 128  -N 512  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 build rb_v   -M 1024 -K 512  -N 128  -m 64 -k 64 -n 32 --n-aie-cols 4 || rc=1
 # Sec.12: the tiled fused attention body -- the units scan the sustained-rate fit uses.
 build_fused_tiled || rc=1
+# Sec.13: the 16-core mem-tile (L2) funnel (reuses attn_tiled.a from above).
+build_fused_tiled_wide || rc=1
 exit $rc
