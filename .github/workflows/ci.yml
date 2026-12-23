@@ -12,11 +12,15 @@ jobs:
   lint:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install ruff && ruff check xdna_npu tests
+      # --upgrade is load-bearing on the self-hosted runners: setup-python
+      # reuses the shared toolcache Python, so an unpinned `pip install` leaves
+      # an older already-installed package in place. Tested by
+      # tests/test_agent_declared_commands.py::test_every_ci_install_upgrades_to_latest_libraries.
+      - run: pip install --upgrade ruff && ruff check xdna_npu tests
       # Widened scope, kept as its own step so the check above stays the
       # single home for "lint the diagnostics + suite". engine/ is shipped
       # product surface (entry point xdna-embed) -> full rule set. serve/ and
@@ -40,13 +44,13 @@ jobs:
   test:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # The engine tests need torch. CPU-only wheel index: these runners have
       # no GPU, and GPU workloads are CI-only by policy anyway.
-      - run: pip install ".[serve]" pytest openai --extra-index-url https://download.pytorch.org/whl/cpu
+      - run: pip install --upgrade ".[serve]" pytest openai --extra-index-url https://download.pytorch.org/whl/cpu
       # Case-1 safety (#111) -- the mechanism is MEASURED, and it is exactly
       # this invocation shape: `python -m pytest` run from the CHECKOUT ROOT.
       # The -m form is load-bearing: it puts the checkout (sys.path[0] == '')
@@ -58,7 +62,7 @@ jobs:
       # invocation, and do not add a step that cd's elsewhere before pytest --
       # either way this job quietly reports green for code that is not there
       # (tests/test_env_hygiene.py fails loudly when run from a foreign cwd).
-      - run: pip install . pytest && python -m pytest -q tests && xdna-npu --help > /dev/null
+      - run: pip install --upgrade . pytest && python -m pytest -q tests && xdna-npu --help > /dev/null
       - run: xdna-embed --help > /dev/null
       # Coverage ratchet (issue #104). Baseline was TOTAL 65 % with
       # `xdna_npu/cli.py` -- the shipped `xdna-npu` command layer -- at 0 %;
@@ -141,7 +145,7 @@ jobs:
       # floor test imports it rather than re-deriving it, so the two cannot
       # disagree about what "fresh" means. A PR that adds well-covered
       # statements now goes RED here instead of silently loosening the ratchet.
-      - run: pip install pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=95.85 tests && python scripts/check_coverage_slack.py --json cov.json
+      - run: pip install --upgrade pytest-cov && python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing --cov-report=json:cov.json --cov-fail-under=95.85 tests && python scripts/check_coverage_slack.py --json cov.json
 
   # The declared floor, RUN rather than inferred. #138: the packaging guard
   # proves the floor claim for tests/ + scripts/ by AST scan on ONE interpreter,
@@ -158,15 +162,15 @@ jobs:
   floor-band:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # uv is the INSTALLER here, not the interpreter under test -- it fetches
       # the floor interpreter itself. Provisioning mirrors the test job (setup-
       # python + pip) rather than inventing a third shape (#94: extend the
       # existing home, never a parallel one).
-      - run: pip install uv
+      - run: pip install --upgrade uv
       # The interpreter comes FROM pyproject's requires-python (one home --
       # tests/test_agent_declared_commands.py::test_the_floor_band_job_runs_PY-
       # PROJECTS_FLOOR_NOT_A_GUESSED_ONE runs this grep against the real file
@@ -181,8 +185,8 @@ jobs:
           # + wheel: measured on a real 3.9 uv venv, the suite fails with
           # ModuleNotFoundError: setuptools (the 3.12 job gets them from pip's
           # own bootstrap, which uv venvs do not have).
-          uv pip install --python "$RUNNER_TEMP/floor-venv/bin/python" setuptools wheel
-          uv pip install --python "$RUNNER_TEMP/floor-venv/bin/python" ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
+          uv pip install --upgrade --python "$RUNNER_TEMP/floor-venv/bin/python" setuptools wheel
+          uv pip install --upgrade --python "$RUNNER_TEMP/floor-venv/bin/python" ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
           # Non-EDITABLE install + `-m pytest` from the checkout root, exactly
           # the test job's shape (#111): sys.path[0] == '' puts the working tree
           # ahead of the installed copy, so this runs THIS checkout's files at

@@ -874,7 +874,7 @@ def test_no_stray_file_sits_at_the_repo_root():
             "no git metadata for this checkout (a git-less interpreter, or an "
             "installed/sdist copy): the tracked-file set is unreadable. Not a "
             "silent skip on the suite's own path -- CI checks the repo out with "
-            "actions/checkout@v4, so git and .git/ are both present there and "
+            "actions/checkout@v7, so git and .git/ are both present there and "
             "this runs on every push."
         )
     proc = subprocess.run(
