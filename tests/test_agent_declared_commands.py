@@ -210,7 +210,7 @@ def test_build_is_deliberately_none_because_ci_builds():
         p
         for s in ci_run_values(ci_workflow())
         for p in shell_parts(s)
-        if re.match(r"pip install \.( |$)", p)
+        if re.match(r"pip install (?:\S+ )*\.( |$)", p)
     ]
     assert builds, (
         "ci.yml no longer installs the project from source, so the 'Build: "
@@ -328,6 +328,50 @@ CI_ONLY_TEST_STEPS = {
 }
 
 
+def test_ci_actions_are_on_the_latest_majors():
+    """Workflow action pins are dependencies too (#191).
+
+    Keep these on the current major tags: actions/checkout v7 and
+    actions/setup-python v7 are the latest as of 2026-12-23. A silent
+    downgrade (or a missed bump) goes RED here.
+    """
+    wf = ci_workflow()
+    for action, expected in (("actions/checkout", "v7"),
+                             ("actions/setup-python", "v7")):
+        tags = re.findall(rf"uses: {re.escape(action)}@(\S+)", wf)
+        assert tags, f"ci.yml does not use {action} -- parser broken"
+        assert all(t == expected for t in tags), (
+            f"ci.yml pins {action} at {sorted(set(tags))}, expected {expected}"
+        )
+    all_uses = re.findall(r"uses: (\S+)", wf)
+    assert {u.split("@")[0] for u in all_uses} == {
+        "actions/checkout", "actions/setup-python"}, all_uses
+
+
+def test_every_ci_install_upgrades_to_latest_libraries():
+    """Every package-install command in ci.yml must pass --upgrade.
+
+    These jobs run on self-hosted runners with a shared setup-python toolcache:
+    without --upgrade, `pip install <pkg>` is a no-op whenever an older version
+    is already present, so the suite silently runs against stale libraries
+    while pyproject declares unpinned "latest" dependencies (#191). The floor
+    job's uv installs are pinned too (fresh venv today, but the flag keeps the
+    contract uniform if provisioning changes).
+    """
+    installs = [
+        p
+        for s in ci_run_values(ci_workflow())
+        for p in shell_parts(s)
+        if re.match(r"(?:uv )?pip install\b", p)
+    ]
+    assert installs, "no package-install commands found in ci.yml -- parser broken"
+    missing = [p for p in installs if "--upgrade" not in p]
+    assert not missing, (
+        f"ci.yml installs without --upgrade (can stay on stale toolcache "
+        f"libraries): {missing}"
+    )
+
+
 def test_declared_test_mirrors_ci_test_job_in_order():
     """The Test declaration is CI's test purpose, mirrored locally exactly
     where local can honestly run it (`python -m pytest -q tests`, CI's pass
@@ -382,7 +426,7 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: a named step
         run: echo named
       - run: |

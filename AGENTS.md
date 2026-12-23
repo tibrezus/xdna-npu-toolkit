@@ -172,7 +172,7 @@ fact here and forbids it inside the block.
   and `packaging/` are dev tooling CI itself runs, so both get the full rule
   set (#108, #177).
 - **Build** `none` — CI-first by decision: ci.yml's test job builds the
-  project from source (`pip install ".[serve]" …`, `pip install . pytest`),
+  project from source (`pip install --upgrade ".[serve]" …`, `pip install --upgrade . pytest`),
   so a build break is caught on every push; the #106 dynamic-version and
   #97 `py.typed` packaging facts are asserted against installed metadata and
   `pyproject.toml`, which that build produces. A local builder in the
