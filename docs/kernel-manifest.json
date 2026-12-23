@@ -1,0 +1,149 @@
+{
+  "schema": "xdna-kernel-library/1",
+  "kernels": [
+    {
+      "id": "gemm-bf16-ffn1",
+      "kind": "gemm",
+      "shape": "M=4096, K=384, N=1536, tile 64x64x32, 4 AIE cols",
+      "dtype": "bf16 -> bf16",
+      "rate": "6.814 ms median per call (unfused kernel, one session, 60 samples)",
+      "cos": "0.999890 vs CPU fp32",
+      "status": "adopted",
+      "record": "iron/results/fused-epilogue-measurements.md",
+      "evidence": [
+        "| unfused | 4.512 | 4.751 | **6.814**",
+        "| unfused | 0.999890 | \u2014 | 0.0 |"
+      ]
+    },
+    {
+      "id": "gemm-dtype-rates",
+      "kind": "gemm-dtype",
+      "shape": "N=4096, tile 64x64x32 (interleaved one-session arm)",
+      "dtype": "bf16 vs i16",
+      "rate": "bf16 586.3 GOP/s vs i16 590.7 GOP/s (within 1%)",
+      "cos": "not applicable (rate comparison)",
+      "status": "adopted",
+      "record": "iron/results/accelerator-dtypes.md",
+      "evidence": [
+        "`bf16 -> bf16` 58.6 / 586.3",
+        "`i16 -> i16` 58.2 / 590.7"
+      ]
+    },
+    {
+      "id": "silu-bf16",
+      "kind": "vector",
+      "shape": "vector LUT bf16 (aie2/lut_based_ops)",
+      "dtype": "bf16 -> bf16",
+      "rate": "not measured here (record: on-device correctness gate)",
+      "cos": "0.99999666",
+      "status": "measured",
+      "record": "iron/results/npu-capability-coverage.md",
+      "evidence": [
+        "| silu | `ml/silu/` (`aie2/lut_based_ops`) | compiles | **built, ran on device** | **cos = 0.99999666** \u2713 |"
+      ]
+    },
+    {
+      "id": "rope-bf16",
+      "kind": "vector",
+      "shape": "Qwen half-split reference, 12288 rows",
+      "dtype": "bf16 -> bf16",
+      "rate": "1.32x SLOWER than host apply_rope (not adopted)",
+      "cos": "0.99998972",
+      "status": "measured-not-adopted",
+      "record": "iron/results/native-vector-kernel-adoption.md",
+      "evidence": [
+        "cos(device rope kernel, Qwen half-split reference) = 0.99998972"
+      ]
+    },
+    {
+      "id": "softmax-bf16",
+      "kind": "vector",
+      "shape": "softmax.xclbin (LUT-based, aie2)",
+      "dtype": "bf16 -> bf16",
+      "rate": "lowers + runs on device (rate not pinned in this record)",
+      "cos": "0.999858",
+      "status": "measured",
+      "record": "iron/results/fused-attention-bound-measurements.md",
+      "evidence": [
+        "already showed softmax LOWERS and RUNS (a real `softmax.xclbin`, cos 0.999858)"
+      ]
+    },
+    {
+      "id": "attn-fused-tile",
+      "kind": "fused-attention",
+      "shape": "tiled fused body, narrow gate 1 core (4-core design measured)",
+      "dtype": "bf16 -> bf16",
+      "rate": "22.5 GOP/s per core sustained slope (R\u00b2 0.9992); 77.6 GOP/s at 4 cores; 16 cores projected 361 GOP/s \u2014 mem-tile funnel NOT built",
+      "cos": "0.999975",
+      "status": "measured",
+      "record": "iron/results/fused-attention-bound-measurements.md",
+      "evidence": [
+        "sustained (slope) rate = 22.5 GOP/s on ONE core",
+        "cos 0.999975"
+      ]
+    },
+    {
+      "id": "epilogue-gelu-bf16",
+      "kind": "gemm-epilogue",
+      "shape": "M=4096, K=384, N=1536, last k tile only",
+      "dtype": "bf16 -> bf16",
+      "rate": "9.347 ms median (+0.7% vs unfused+host gelu, within spread)",
+      "cos": "0.999905 vs CPU fp32; 0.999963 vs torch host gelu",
+      "status": "measured-not-adopted",
+      "record": "iron/results/fused-epilogue-measurements.md",
+      "evidence": [
+        "| gelu | 0.999905 | 0.999963 | 0.015625 (1 bf16 step) |",
+        "## Decision: NOT adopted"
+      ]
+    },
+    {
+      "id": "epilogue-silu-bf16",
+      "kind": "gemm-epilogue",
+      "shape": "M=4096, K=384, N=1536, last k tile only",
+      "dtype": "bf16 -> bf16",
+      "rate": "8.436 ms median (-21.7% vs unfused+host silu)",
+      "cos": "0.999860 vs CPU fp32; 0.999932 vs torch host silu",
+      "status": "measured-not-adopted",
+      "record": "iron/results/fused-epilogue-measurements.md",
+      "evidence": [
+        "| silu | 0.999860 | 0.999932 | 0.015625 (1 bf16 step) |",
+        "## Decision: NOT adopted"
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "bert-384-1536/qkvfused.xclbin",
+      "family": "bert-384-1536",
+      "builder": "engine/compile.py (XDNA_GEMM_ROOT, xdna-npu-stack:46)",
+      "size_bytes": 79215,
+      "sha256": "9262d5145567920da5bc0da5f1ae458b2d3182fb4586f7d51f2c849206d97556"
+    },
+    {
+      "path": "bert-384-1536/o.xclbin",
+      "family": "bert-384-1536",
+      "builder": "engine/compile.py (XDNA_GEMM_ROOT, xdna-npu-stack:46)",
+      "size_bytes": 79215,
+      "sha256": "d2e67f92c34922e418d9ac115baa430a6edf545e62a753d37fd68641fcfd4f61"
+    },
+    {
+      "path": "bert-384-1536/ffn1.xclbin",
+      "family": "bert-384-1536",
+      "builder": "engine/compile.py (XDNA_GEMM_ROOT, xdna-npu-stack:46)",
+      "size_bytes": 79215,
+      "sha256": "29ceb14e21055720637cc81c79d07dfddfd30627fc71c562a482b6d462b6b79f"
+    },
+    {
+      "path": "bert-384-1536/ffn2.xclbin",
+      "family": "bert-384-1536",
+      "builder": "engine/compile.py (XDNA_GEMM_ROOT, xdna-npu-stack:46)",
+      "size_bytes": 73839,
+      "sha256": "6e75dd0649a767679816d6e5c797d226a039f93ab68ede2b253d8d77c77deeae"
+    }
+  ],
+  "published": {
+    "repo": "mrtib/phoenix-npu1-iron-kernels",
+    "status": "not reachable (HTTP 404 on 2026-12-22)",
+    "meaning": "artifact sha256/size pin a build from the committed harness (engine/compile.py in the xdna-npu-stack:46 toolchain); verify any published or locally rebuilt copy with verify_artifacts(directory)"
+  }
+}
