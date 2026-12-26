@@ -28,6 +28,8 @@ from .npu_geometry import (HOST_KERNEL_TARGET, KERNEL_TARGETS, NPU_BATCH,
 from xdna_npu.errors import XdnaToolkitError
 from xdna_npu.validate import Status, memlock_check
 from . import bench
+from . import provision
+from .provision import ProvisionError
 
 from xdna_npu.ansi import BOLD, CYAN, DIM, GREEN, RED, YELLOW
 from xdna_npu.ansi import c as _c  # the one colour vocabulary (#98)
@@ -304,6 +306,81 @@ def cmd_info(args):
              "`xdna-npu enable` (root) to fix memlock/power.", DIM))
 
 
+def cmd_models(args):
+    rep = provision.models_report()
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return 0
+    print(f"cache: {rep['cache']['xdna_home']}")
+    print(f"gemms: {rep['cache']['gemms_root']}")
+    print(f"{'alias':<22} {'npu':<10} {'weights':<9} {'kernels':<9} {'status':<18} next")
+    print("-" * 100)
+    for m in rep["models"]:
+        print(f"{m['alias']:<22} {str(m['npu'] or '-'):<10} {m['weights']:<9} "
+              f"{m['kernels']:<9} {m['status']:<18} {m['next_command']}")
+    return 0
+
+
+def cmd_prepare(args):
+    target = args.target
+    if target == "auto":
+        target = kernel_target_for_generation(machine_generation()) or HOST_KERNEL_TARGET
+    try:
+        res = provision.prepare_model(
+            args.model, compile_if_missing=args.compile, target=target)
+    except (ProvisionError, XdnaToolkitError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"  model      : {res['alias']} ({res['hf_id']})")
+        print(f"  status     : {res['status']} (changed: {res['changed']})")
+        for key in ("weights", "kernels"):
+            info = res.get(key) or {}
+            print(f"  {key:<10} : {info.get('status')}  {info.get('path') or ''}".rstrip())
+        if res.get("downloaded"):
+            print(f"  downloaded : {', '.join(res['downloaded'])}")
+        if res.get("already_present"):
+            print(f"  present    : {', '.join(res['already_present'])}")
+        if res.get("error"):
+            print(f"  error      : {res['error']}", file=sys.stderr)
+        print(f"  next       : {res['next_command']}")
+    return 0 if res.get("ok") else 1
+
+
+def cmd_doctor(args):
+    rep = provision.doctor_report(args.model)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return rep["exit_code"]
+    print(f"xdna-embed doctor — model {rep['model']}  [{rep['status']}]")
+    print("-" * 72)
+    for c in rep["checks"]:
+        print(f"  [{c['status']}] {c['id']:<16} ({c['category']}) {c['detail']}")
+        if c.get("hint"):
+            print(f"      → {c['hint']}")
+        if c.get("next_command"):
+            print(f"      next: {c['next_command']}")
+    return rep["exit_code"]
+
+
+def cmd_selftest(args):
+    rep = provision.selftest_report(args.model)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["ok"] else 1
+    print(f"xdna-embed selftest — model {rep['alias']}  [{rep['status']}]")
+    for name, info in rep["backends"].items():
+        if info.get("available"):
+            print(f"  {name:<4}: {info['ms']:.3f} ms  shape={info['shape']}")
+        else:
+            print(f"  {name:<4}: unavailable — {info.get('error', '')}")
+    if rep.get("cos_min") is not None:
+        print(f"  cos(cpu, npu) min : {rep['cos_min']:.6f}")
+    return 0 if rep["ok"] else 1
+
+
 # ─── arg parser ──────────────────────────────────────────────────────────────
 
 
@@ -395,13 +472,42 @@ def build_parser():
     pi = sub.add_parser("info", help="show NPU device + backend status")
     pi.set_defaults(func=cmd_info)
 
+    # models
+    pm = sub.add_parser("models", help="show model weights/kernels readiness")
+    pm.add_argument("--json", action="store_true", help="machine-readable report")
+    pm.set_defaults(func=cmd_models)
+
+    # prepare
+    pp = sub.add_parser("prepare", help="download/verify model weights and kernels")
+    pp.add_argument("model", help="model alias or HuggingFace id")
+    pp.add_argument("--compile", action="store_true",
+                    help="compile kernels when no published family exists")
+    pp.add_argument("--target", choices=[*KERNEL_TARGETS, "auto"], default="auto",
+                    help="kernel target for --compile (default: this device, else aie2)")
+    pp.add_argument("--json", action="store_true", help="machine-readable report")
+    pp.set_defaults(func=cmd_prepare)
+
+    # doctor
+    pd = sub.add_parser("doctor", help="diagnose device stack vs model artifacts")
+    pd.add_argument("-m", "--model", default=provision.DEFAULT_MODEL)
+    pd.add_argument("--json", action="store_true", help="machine-readable report")
+    pd.set_defaults(func=cmd_doctor)
+
+    # selftest
+    pst = sub.add_parser("selftest", help="tiny CPU-vs-NPU correctness/latency check")
+    pst.add_argument("-m", "--model", default=provision.DEFAULT_MODEL)
+    pst.add_argument("--json", action="store_true", help="machine-readable report")
+    pst.set_defaults(func=cmd_selftest)
+
     return p
 
 
 def main(argv=None):
     p = build_parser()
     args = p.parse_args(argv)
-    args.func(args)
+    rc = args.func(args)
+    if isinstance(rc, int):
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":

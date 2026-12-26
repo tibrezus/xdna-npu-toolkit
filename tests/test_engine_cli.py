@@ -101,7 +101,7 @@ def fake_stdin(text, tty):
 
 # --- parser surface -------------------------------------------------------------
 
-SUBCOMMANDS = ["embed", "server", "bench", "compile", "list", "info"]
+SUBCOMMANDS = ["embed", "server", "bench", "compile", "list", "info", "models", "prepare", "doctor", "selftest"]
 
 
 def test_help_lists_every_subcommand(capsys):
