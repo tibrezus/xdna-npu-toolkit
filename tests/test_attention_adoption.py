@@ -1415,7 +1415,8 @@ def test_sec13_the_16_core_measurement_is_measured_not_projected():
     rows = _sec13_rows()
     w16 = rows["w16"]
     assert w16["cores"] == 16 and w16["units"] == 1024
-    assert "MEASURED 16-CORE" not in s or True
+    assert "BUILT and MEASURED" in s
+    assert "NOT built: 16 cores" not in s
     # Re-derive the claims from the w16 row: 216.0 GOP/s, 139 ms compute.
     agg = w16["mmul"] * 1000.0 / w16["med_us"]
     assert abs(agg - 216.0) < 0.05
