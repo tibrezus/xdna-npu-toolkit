@@ -53,21 +53,41 @@ with no raised memlock limit and no root.
 
 ## Quick start
 
+Install the released package from PyPI in an isolated environment:
+
+```bash
+pipx install xdna-npu-toolkit   # or: uv tool install xdna-npu-toolkit
+xdna-npu setup
+```
+
+`xdna-npu setup` detects the NPU, prints the exact remediation plan (memlock
+drop-in, power mode, or a container recommendation for a mismatched XRT stack),
+asks before any root action, and verifies the post-state (`--dry-run` to inspect
+the plan without changing anything, `--yes` for automation, `--json` for
+machine-readable output).
+
+For the embedding engine:
+
+```bash
+pipx install 'xdna-npu-toolkit[serve]'
+xdna-embed models
+```
+
+Or use the released-artifact installer (installs the pinned PyPI wheel into an
+isolated venv under `~/.local/share/xdna-npu-toolkit` and writes `xdna-npu` /
+`xdna-embed` shims):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tibrezus/xdna-npu-toolkit/main/install.sh | bash
+# options: --version v0.1.0  --with-engine  --prefix DIR  --uninstall  --dev
+```
+
+For **development only**, clone the source and run it directly:
+
 ```bash
 git clone https://github.com/tibrezus/xdna-npu-toolkit
 cd xdna-npu-toolkit
 python3 -m xdna_npu setup
-```
-
-`setup` detects the NPU, prints the exact remediation plan (memlock drop-in,
-power mode, or a container recommendation for a mismatched XRT stack), asks
-before any root action, and verifies the post-state. Use `--dry-run` to inspect
-the plan without changing anything, or `--json` for automation.
-
-Or one-shot:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/tibrezus/xdna-npu-toolkit/main/install.sh | bash
 ```
 
 ### Packaging (`.deb`, AUR, end-user container)
