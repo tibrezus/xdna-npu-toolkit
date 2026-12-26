@@ -218,7 +218,10 @@ The engine mirrors `llama.cpp`'s surface for sentence embedders
 ([engine/README.md](engine/README.md)):
 
 ```bash
-pip install '.[serve]'
+pip install 'xdna-npu-toolkit[serve]'
+xdna-embed models                   # weights/kernels readiness + exact next command
+xdna-embed prepare minilm           # download/verify weights + published kernels
+xdna-embed doctor                   # device stack vs model-artifact diagnosis
 xdna-embed list                     # registered models + which have NPU kernels
 xdna-embed compile google-bert/bert-base-uncased   # build bf16 NPU kernels for a BERT-class encoder
 xdna-embed embed -m minilm -b npu "a dog runs"
@@ -227,7 +230,12 @@ xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings + /v1/
 xdna-embed bench -m minilm -b all
 xdna-embed bench -m minilm -b gpu --compile       # fused CUDA-graph forward (0.65 vs 1.04 ms/text at b64)
 xdna-embed bench -m minilm -b gpu --no-compile    # pin eager even if XDNA_TORCH_COMPILE is set globally
+xdna-embed selftest -m minilm       # tiny CPU-vs-NPU cosine/latency check
 ```
+
+`xdna-embed models --json` is the machine-readable readiness report; `prepare`
+is idempotent and verifies artifact SHA-256 digests; `doctor` exits 0 when
+healthy, 1 on device-stack failures, 2 on missing model artifacts.
 
 `--compile` / `--no-compile` (on `embed`, `server`, `bench`) select the accelerator's
 fused `torch.compile` forward: ~1.6x at batch >= 8, at a one-off 8.1 s cold compile, so
@@ -308,8 +316,10 @@ xdna-npu embed-check            # re-probe anytime
 - For `xdna-npu embed-*`: Python 3.12 (the AMD `pypi.amd.com` wheels are cp312).
 - For `xdna-embed -b npu`: `pip install '.[serve]'` plus `pyxrt` (Arch `xrt`
   package) and the `mlir-aie` / `llvm-aie` wheels — see
-  [iron/bootstrap.sh](iron/bootstrap.sh). Compiled kernels and weights live under
-  `$XDNA_HOME` (default `~/source/NPU`).
+  [iron/bootstrap.sh](iron/bootstrap.sh). Weights and compiled kernels default to
+  the XDG cache (`$XDG_CACHE_HOME/xdna-npu`, usually `~/.cache/xdna-npu`); a legacy
+  `XDNA_HOME` or `XDNA_GEMM_ROOT` override still resolves to the old tree.
+  `xdna-embed prepare <model>` fetches the pinned published families into it.
 
 ### When the host XRT stack is broken (no root needed)
 

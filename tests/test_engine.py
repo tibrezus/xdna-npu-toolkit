@@ -140,12 +140,54 @@ def test_xdna_home_stays_the_literal_default_when_home_is_undeterminable(monkeyp
     nothing raises, so every derived path degrades the way the frozen
     serve/ modules (os.path too) have always degraded."""
     monkeypatch.delenv("XDNA_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.delenv("HOME", raising=False)
     monkeypatch.setattr(os, "getuid", lambda: 99999999)  # uid absent from passwd
     reloaded = importlib.reload(models)
     try:
-        assert reloaded.XDNA_HOME == "~/source/NPU", reloaded.XDNA_HOME
+        assert reloaded.XDNA_HOME == "~/.cache/xdna-npu", reloaded.XDNA_HOME
     finally:
+        importlib.reload(models)
+
+
+def test_xdna_home_defaults_to_xdg_cache_with_legacy_override(monkeypatch, tmp_path):
+    """#207: XDG cache is the default; a legacy XDNA_HOME still resolves to the
+    old tree, and XDNA_GEMM_ROOT still overrides only the compiled kernels."""
+    monkeypatch.delenv("XDNA_HOME", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("XDNA_GEMM_ROOT", raising=False)
+    reloaded = importlib.reload(models)
+    try:
+        assert reloaded.XDNA_HOME == str(tmp_path / "xdg" / "xdna-npu")
+        assert reloaded.REGISTRY["minilm"].weights_dir == str(
+            tmp_path / "xdg" / "xdna-npu" / "weights" / "minilm")
+        assert reloaded.gemms_root() == str(
+            tmp_path / "xdg" / "xdna-npu" / "iron" / "gemms")
+        monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path / "gemms"))
+        assert reloaded.gemms_root() == str(tmp_path / "gemms")
+    finally:
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.delenv("XDNA_GEMM_ROOT", raising=False)
+        importlib.reload(models)
+
+
+def test_xdna_home_ignores_a_relative_xdg_cache_and_honours_legacy(monkeypatch, tmp_path):
+    monkeypatch.delenv("XDNA_HOME", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative-cache")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    reloaded = importlib.reload(models)
+    try:
+        assert reloaded.XDNA_HOME == str(tmp_path / "home" / ".cache" / "xdna-npu")
+        monkeypatch.setenv("XDNA_HOME", str(tmp_path / "legacy"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+        reloaded = importlib.reload(models)
+        assert reloaded.XDNA_HOME == str(tmp_path / "legacy")
+        assert reloaded.REGISTRY["minilm"].weights_dir == str(
+            tmp_path / "legacy" / "weights" / "minilm")
+    finally:
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.delenv("HOME", raising=False)
+        monkeypatch.delenv("XDNA_HOME", raising=False)
         importlib.reload(models)
 
 
@@ -1377,3 +1419,122 @@ def test_frozen_serve_imports_stay_in_backends_only():
                         importers.setdefault(f.name, []).append(a.name)
     assert set(importers) == {"backends.py"}, importers
     assert shim == ["backends.py"], shim
+
+
+# ─── #207: production XDG boundary mapping into frozen serve/ ───────────────
+
+def test_frozen_bf16_path_sync_maps_production_roots(monkeypatch):
+    class M:
+        _XDNA_HOME = "old"
+        _GEMM_ROOT = "old"
+        ROOTS = {4096: "old4096", 1024: "old1024"}
+    monkeypatch.setattr(models, "XDNA_HOME", "/xdg/cache")
+    monkeypatch.setattr(models, "gemms_root", lambda: "/xdg/gemms")
+    m = M()
+    backends._sync_frozen_bf16_paths(m)
+    assert m._XDNA_HOME == "/xdg/cache" and m._GEMM_ROOT == "/xdg/gemms"
+    assert m.ROOTS == {4096: "/xdg/gemms/minilm-gemms-bf16-M4096",
+                       1024: "/xdg/gemms/minilm-gemms-bf16-M1024"}
+
+
+def test_shared_bert384_backend_syncs_and_caches(monkeypatch):
+    import sys
+    import types
+    fake = types.ModuleType("bf16_backend")
+    fake.ROOTS = {4096: "old"}
+    calls = []
+    class B:
+        def __init__(self):
+            calls.append("built")
+    fake.Bf16Backend = B
+    monkeypatch.setitem(sys.modules, "bf16_backend", fake)
+    monkeypatch.setattr(backends, "_BF16_SINGLETON", None)
+    monkeypatch.setattr(models, "XDNA_HOME", "/xdg/cache")
+    monkeypatch.setattr(models, "gemms_root", lambda: "/xdg/gemms")
+    first = backends._shared_bert384_backend()
+    second = backends._shared_bert384_backend()
+    assert first is second and calls == ["built"]
+    assert fake.ROOTS[4096] == "/xdg/gemms/minilm-gemms-bf16-M4096"
+
+
+def test_resolve_qwen_weights_env_local_and_frozen_fallback(monkeypatch, tmp_path):
+    spec = models.REGISTRY["qwen3-0.6b"]
+    envf = tmp_path / "qwen.safetensors"
+    envf.write_bytes(b"x")
+    monkeypatch.setenv("QWEN_WEIGHTS", str(envf))
+    assert backends._resolve_qwen_weights(spec) == str(envf)
+    monkeypatch.delenv("QWEN_WEIGHTS")
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "model.safetensors").write_bytes(b"x")
+    spec2 = ModelSpec(alias="qwen3-0.6b", hf_id=spec.hf_id, dim=1024,
+                      max_seq=64, pooling="last_token", normalize=True,
+                      npu="qwen", weights_dir=str(local))
+    assert backends._resolve_qwen_weights(spec2) == str(local / "model.safetensors")
+    import sys
+    import types
+    fake = types.ModuleType("qwen_forward")
+    fake.find_weights = lambda: "/frozen/hf/model.safetensors"
+    monkeypatch.setitem(sys.modules, "qwen_forward", fake)
+    spec3 = ModelSpec(alias="qwen3-0.6b", hf_id=spec.hf_id, dim=1024,
+                      max_seq=64, pooling="last_token", normalize=True,
+                      npu="qwen", weights_dir=None)
+    monkeypatch.setattr(models, "XDNA_HOME", str(tmp_path / "empty"))
+    assert backends._resolve_qwen_weights(spec3) == "/frozen/hf/model.safetensors"
+
+
+def test_bert384_family_builds_from_resolved_weights(monkeypatch):
+    import sys
+    import types
+    fake_forward = types.ModuleType("forward_bf16")
+    fake_forward.build_bf16_model = lambda wdir, run, pooling: ("model", wdir, pooling)
+    fake_forward.forward_bf16 = lambda model, ids, mask, run: ("forward", model, ids, mask)
+    monkeypatch.setitem(sys.modules, "forward_bf16", fake_forward)
+    import transformers
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda x: "tok")
+    monkeypatch.setattr(backends, "_resolve_weights", lambda spec: "/w")
+    class Run:
+        run = staticmethod(lambda: None)
+    monkeypatch.setattr(backends, "_shared_bert384_backend", lambda: Run())
+    tok, fwd = backends._bert384_family(models.resolve("minilm"))
+    assert tok == "tok" and fwd(1, 2) == ("forward", ("model", "/w", "mean"), 1, 2)
+
+
+def test_qwen_family_builds_with_xdg_root_and_resolved_weights(monkeypatch, tmp_path):
+    import sys
+    import types
+    qb = types.ModuleType("qwen_backend")
+    qf = types.ModuleType("qwen_forward")
+    class QwenBf16Backend:
+        def run(self):
+            return None
+    qb.QwenBf16Backend = QwenBf16Backend
+    qb.ROOT = "old"
+    qf.forward = lambda model, ids, mask, run, weights: ("qwen", model, ids, mask)
+    qf.load_model = lambda sp, run: ("model", sp)
+    qf.load_weights = lambda sp: "weights"
+    monkeypatch.setitem(sys.modules, "qwen_backend", qb)
+    monkeypatch.setitem(sys.modules, "qwen_forward", qf)
+    import transformers
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda x: "tok")
+    monkeypatch.setattr(backends, "_resolve_qwen_weights", lambda spec: "/qw/model.safetensors")
+    monkeypatch.setattr(models, "XDNA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("XDNA_QWEN_ROOT", raising=False)
+    tok, fwd = backends._qwen_family(models.resolve("qwen3-0.6b"))
+    assert tok == "tok"
+    assert qb.ROOT == str(tmp_path / "xdg" / "iron" / "gemms" / "qwen-gemms-bf16")
+    assert fwd(1, 2) == ("qwen", ("model", "/qw/model.safetensors"), 1, 2)
+
+
+def test_open_npu_kernel_delegates_to_fast_kernel(monkeypatch):
+    import sys
+    import types
+    fk = types.ModuleType("fast_kernel")
+    calls = []
+    class K:
+        def __init__(self, *a, **k):
+            calls.append((a, k))
+    fk.FastNpuKernel = K
+    monkeypatch.setitem(sys.modules, "fast_kernel", fk)
+    backends.open_npu_kernel("x", "i", 4096, 384, 384, "in", "out")
+    assert calls and calls[0][0][:5] == ("x", "i", 4096, 384, 384)

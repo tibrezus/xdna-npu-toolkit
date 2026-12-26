@@ -22,10 +22,23 @@ kernels.
 from __future__ import annotations
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
-# Single source of truth for where compiled GEMMs + weights live. Override with
-# the XDNA_HOME env var; defaults to ~/source/NPU. All NPU paths derive from it.
-XDNA_HOME = os.path.expanduser(os.environ.get("XDNA_HOME", "~/source/NPU"))  # noqa: PTH111  -- Path.expanduser() raises at import when home is undeterminable (no $HOME, uid absent from passwd: arbitrary-uid containers); os.path keeps the literal `~` and degrades like the frozen serve/ modules (pinned in tests/test_engine.py)
+# Single source of truth for where compiled GEMMs + weights live. A legacy
+# XDNA_HOME override wins; otherwise use the XDG cache base (XDG_CACHE_HOME,
+# defaulting to ~/.cache) + xdna-npu (#207). All production NPU paths derive
+# from it; XDNA_GEMM_ROOT remains a separate legacy override for the gemms tree.
+def _default_xdna_home() -> str:
+    legacy = os.environ.get("XDNA_HOME")
+    if legacy:
+        return legacy
+    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    if not xdg or not Path(xdg).is_absolute():
+        xdg = "~/.cache"          # XDG spec: relative/empty XDG_CACHE_HOME is ignored
+    return str(Path(xdg) / "xdna-npu")
+
+
+XDNA_HOME = os.path.expanduser(_default_xdna_home())  # noqa: PTH111  -- Path.expanduser() raises at import when home is undeterminable (no $HOME, uid absent from passwd: arbitrary-uid containers); os.path keeps the literal `~` and degrades like the frozen serve/ modules (pinned in tests/test_engine.py)
 
 
 def _weights(alias: str) -> str:
@@ -71,7 +84,7 @@ REGISTRY: dict[str, ModelSpec] = {
         alias="qwen3-0.6b",
         hf_id="Qwen/Qwen3-Embedding-0.6B",
         dim=1024, max_seq=64, pooling="last_token", normalize=True,
-        npu="qwen",
+        npu="qwen", weights_dir=_weights("qwen3-0.6b"),
     ),
     # BERT-384 family: share MiniLM's compiled bf16 GEMM kernels (same shapes).
     "bge-small": ModelSpec(

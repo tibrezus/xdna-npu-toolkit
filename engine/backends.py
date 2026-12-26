@@ -27,6 +27,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from . import models
 from .models import ModelSpec
 from . import npu_geometry
 from .npu_geometry import NPU_BATCH, check_npu_geometry, HOST_KERNEL_TARGET
@@ -338,19 +339,38 @@ def embed_in_batches(tokenizer, forward, spec: ModelSpec,
     return out
 
 
+def _sync_frozen_bf16_paths(mod) -> None:
+    """Map the production XDG/legacy root onto the frozen module's path globals.
+
+    The frozen serve/ module computes its ROOTS at import from its own
+    environment default; the production boundary now owns the XDG cache root
+    (#207), so a lazy frozen import must be pointed at the SAME directory
+    without editing the frozen file (ADR-0001/ADR-0003).
+    """
+    mod._XDNA_HOME = models.XDNA_HOME
+    mod._GEMM_ROOT = models.gemms_root()
+    mod.ROOTS = {
+        M: str(Path(models.gemms_root()) / f"minilm-gemms-bf16-M{M}")
+        for M in mod.ROOTS
+    }
+
+
 def _shared_bert384_backend():
     """Process-wide singleton Bf16Backend (shared kernels/contexts)."""
     global _BF16_SINGLETON
     if _BF16_SINGLETON is None:
+        import bf16_backend
         from bf16_backend import Bf16Backend
+        _sync_frozen_bf16_paths(bf16_backend)
         _BF16_SINGLETON = Bf16Backend()
     return _BF16_SINGLETON
 
 
 def _resolve_weights(spec: ModelSpec):
-    """spec.weights_dir -> env XDNA_WEIGHTS_<ALIAS> -> HF cache download."""
+    """spec.weights_dir -> env XDNA_WEIGHTS_<ALIAS> -> local cache -> HF download."""
     env_key = "XDNA_WEIGHTS_" + spec.alias.upper().replace("-", "_")
-    for cand in (spec.weights_dir, os.environ.get(env_key)):
+    local_cache = str(Path(models.XDNA_HOME) / "weights" / spec.alias)
+    for cand in (spec.weights_dir, os.environ.get(env_key), local_cache):
         if cand and (Path(cand) / "model.safetensors").exists():
             return cand
     # fall back to HF cache (download if needed)
@@ -359,6 +379,20 @@ def _resolve_weights(spec: ModelSpec):
         "config.json", "model.safetensors", "tokenizer.json",
         "tokenizer_config.json", "vocab.txt"])
     return p
+
+
+def _resolve_qwen_weights(spec: ModelSpec) -> str:
+    """QWEN_WEIGHTS -> XDG/legacy weights dir -> frozen HF-cache fallback (#207)."""
+    env = os.environ.get("QWEN_WEIGHTS")
+    if env and Path(env).expanduser().exists():
+        return str(Path(env).expanduser())
+    for base in (spec.weights_dir, str(Path(models.XDNA_HOME) / "weights" / spec.alias)):
+        if base:
+            local = Path(base) / "model.safetensors"
+            if local.is_file():
+                return str(local)
+    from qwen_forward import find_weights
+    return find_weights()
 
 
 def _bert384_family(spec: ModelSpec):
@@ -389,10 +423,14 @@ def _qwen_family(spec: ModelSpec):
     XDNA_HOME/weights/qwen3-0.6b -> HF cache), deliberately NOT re-implemented:
     the published Qwen numbers were computed over whatever that resolver picks
     (ADR-0002)."""
+    import qwen_backend
     from qwen_backend import QwenBf16Backend
-    from qwen_forward import find_weights, forward, load_model, load_weights
+    from qwen_forward import forward, load_model, load_weights
     from transformers import AutoTokenizer
-    sp = find_weights()
+    qwen_backend.ROOT = os.environ.get(
+        "XDNA_QWEN_ROOT") or str(
+            Path(models.XDNA_HOME) / "iron" / "gemms" / "qwen-gemms-bf16")
+    sp = _resolve_qwen_weights(spec)
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-Embedding-0.6B")
     npu = QwenBf16Backend()
     model = load_model(sp, npu.run)

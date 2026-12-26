@@ -6,6 +6,12 @@ toolchain, with a CPU fallback that works for **any** HuggingFace model. Think
 `llama-embedding` / `llama-server --embedding`, but for the NPU.
 
 ```bash
+# discover/prepare/verify (weights + compiled kernels)
+xdna-embed models
+xdna-embed prepare minilm
+xdna-embed doctor
+xdna-embed selftest -m minilm
+
 # one-shot embeddings
 xdna-embed embed -m minilm -b npu "a dog runs in the park"
 xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
@@ -37,6 +43,10 @@ xdna-embed info        # NPU device + backend status
 | `compile`| —                          | compile bf16 GEMM kernels for a BERT-class encoder  |
 | `list`   | —                          | registered models + which run on the NPU            |
 | `info`   | —                          | NPU device, perms, memlock, compiled models         |
+| `models` | —                          | weights/kernels/target readiness + next command     |
+| `prepare`| —                          | download/verify weights + published kernels         |
+| `doctor` | —                          | device-stack vs model-artifact diagnosis            |
+| `selftest`| —                         | tiny CPU-vs-NPU cosine/latency smoke check          |
 
 ## Models
 
@@ -350,10 +360,16 @@ uv pip install -e . --no-deps
 ```
 
 Weights: BERT-384 aliases use `XDNA_WEIGHTS_<ALIAS>` or
-`$XDNA_HOME/weights/<alias>/` (default `XDNA_HOME=~/source/NPU`), falling back
-to the HF cache; Qwen3-0.6B uses `$QWEN_WEIGHTS` -> `$XDNA_HOME/weights/qwen3-0.6b`
--> the HF cache. Compiled GEMM families live under `$XDNA_GEMM_ROOT` or
-`$XDNA_HOME/iron/gemms/` (see "Compile a model" above).
+`$XDNA_HOME/weights/<alias>/`, falling back to the HF cache; Qwen3-0.6B uses
+`$QWEN_WEIGHTS` -> `$XDNA_HOME/weights/qwen3-0.6b` -> the HF cache. Compiled
+GEMM families live under `$XDNA_GEMM_ROOT` or `$XDNA_HOME/iron/gemms/` (see
+"Compile a model" above). `XDNA_HOME` defaults to the XDG cache
+(`$XDG_CACHE_HOME/xdna-npu`, usually `~/.cache/xdna-npu`); legacy `XDNA_HOME` /
+`XDNA_GEMM_ROOT` overrides still resolve to the old paths. `xdna-embed models`
+reports each model's weights/kernels/target status, `prepare` downloads and
+verifies the pinned published families, `doctor` separates device-stack
+failures (exit 1) from missing model artifacts (exit 2), and `selftest` runs a
+small CPU-vs-NPU cosine/latency check.
 
 ## Files
 
@@ -370,5 +386,6 @@ engine/
   prometheus.py Prometheus exposition renderer over the same Metrics snapshot
   bench.py      benchmark rows, JSON child protocol, cosine verification + report
   server.py     stdlib HTTP server: micro-batch worker, pool, thin handler
+  provision.py  model/kernel status + prepare + doctor + selftest (#207)
   models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter), all_specs + gemms_root
 ```
