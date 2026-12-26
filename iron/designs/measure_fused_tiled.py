@@ -29,12 +29,19 @@ Discipline (#156): inputs converted + packed + synced OUTSIDE the timed region,
 >=40 samples per arm, within-session SPREAD reported, per-sample HISTOGRAM
 printed, no cross-session ms comparison.
 
-Usage: measure_fused_tiled.py <dir> [--mode units|cores] [--samples N]
+Usage: measure_fused_tiled.py <dir> [--mode units|cores|wall] [--samples N]
+  wall expects one arm directory and times the full host path (pack, upload,
+  kernel submit/wait, read, decode) so kernel-only rate is never mistaken for
+  end-to-end wall time.
 """
 from __future__ import annotations
 import argparse
 import glob
+import hashlib
+import importlib.metadata as md
 import os
+import re
+import subprocess
 import sys
 import time
 
@@ -339,12 +346,154 @@ def _units_of(dir_u):
         return int(f.read().strip())
 
 
+def _platform_env():
+    """Best-effort environment record for wall measurements (power mode + toolchain)."""
+    info = {}
+    try:
+        p = subprocess.run(["xrt-smi", "examine", "--report", "platform"],
+                           capture_output=True, text=True, timeout=10)
+        m = re.search(r"Power Mode\s*:\s*(\S+)", p.stdout)
+        info["power_mode"] = m.group(1) if m else "unknown"
+    except Exception as e:  # pragma: no cover - device-host metadata is best effort
+        info["power_mode"] = f"unavailable({type(e).__name__})"
+    for k, dist in (("mlir-aie", "mlir-aie"), ("llvm-aie", "llvm-aie"),
+                    ("numpy", "numpy"), ("ml-dtypes", "ml-dtypes")):
+        try:
+            info[k] = md.version(dist)
+        except Exception:
+            info[k] = "unknown"
+    return info
+
+
+def _decode_wall(raw, units, funnel):
+    """Raw int16 output -> row-major FP32 [units, 2*S, HD] (host decode)."""
+    got = raw.view(ml_dtypes.bfloat16).astype(np.float32)
+    out = np.empty((units, 2 * S, HD), dtype=np.float32)
+    for u in range(units):
+        cu = got[u * UNIT_ELEMS:(u + 1) * UNIT_ELEMS]
+        if funnel:
+            cu = unpack_funnel_ctx(cu.reshape(
+                FUNNEL_ROWS, MTILES // FUNNEL_ROWS, Q_TILE))
+        out[u] = unpack_ctx(cu.reshape(MTILES, -1))
+    return out
+
+
+def mode_wall(dir_u, samples):
+    """End-to-end host wall split for ONE arm, timed from prepared FP32 arrays."""
+    meta = _read_meta(dir_u)
+    if not meta["units"]:
+        try:
+            meta["units"] = _units_of(dir_u)
+        except OSError:
+            meta["units"] = 1
+    units = meta["units"]
+    funnel = meta["layout"] == "funnel"
+    dev, kern, instr = _load(dir_u)
+    HOST = pyxrt.bo.flags.host_only
+    CACHE = pyxrt.bo.flags.cacheable
+    TO = pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
+    FROM = pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
+
+    def bo(n, dt, gid, flags=HOST, fill=None):
+        b = pyxrt.bo(dev, n, flags, kern.group_id(gid))
+        a = np.frombuffer(b.map(), dtype=dt)
+        if fill is not None:
+            a[:] = fill
+            b.sync(TO, n, 0)
+        return b, a
+
+    rng = np.random.default_rng(4321)
+    qs, ks, vs = [], [], []
+    for _ in range(units):
+        qf = (rng.standard_normal((2 * S, HD)) * 0.3).astype(ml_dtypes.bfloat16).astype(np.float32)
+        kf = (rng.standard_normal((S, HD)) * 0.3).astype(ml_dtypes.bfloat16).astype(np.float32)
+        vf = (rng.standard_normal((S, HD)) * 0.3).astype(ml_dtypes.bfloat16).astype(np.float32)
+        qs.append(qf); ks.append(kf); vs.append(vf)
+
+    def make_inputs():
+        Q = np.concatenate([
+            (pack_funnel_q(q) if funnel else pack_q(q)).reshape(-1)
+            for q in qs]).astype(ml_dtypes.bfloat16).view(np.int16)
+        KV = np.concatenate([
+            pack_kv(k, v).reshape(-1) for k, v in zip(ks, vs)]
+        ).astype(ml_dtypes.bfloat16).view(np.int16)
+        return Q, KV
+
+    Q0, KV0 = make_inputs()
+    bo_i, _ = bo(len(instr), np.uint8, 1, flags=CACHE, fill=instr)
+    bo_q, q_arr = bo(Q0.nbytes, np.int16, 3, fill=Q0)
+    bo_kv, kv_arr = bo(KV0.nbytes, np.int16, 4, fill=KV0)
+    bo_c, c_arr = bo(units * UNIT_ELEMS * 2, np.int16, 5,
+                     fill=np.zeros(units * UNIT_ELEMS, dtype=np.int16))
+
+    def launch():
+        h = kern(3, bo_i, len(instr), bo_q, bo_kv, bo_c, 0, 0)
+        st = h.wait()
+        assert str(st) == str(pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED), st
+
+    launch()
+    bo_c.sync(FROM, c_arr.nbytes, 0)
+    gate_raw = c_arr.copy()
+    gate = _decode_wall(gate_raw, units, funnel)
+    worst = 1.0
+    for u in range(units):
+        ref = reference(qs[u], ks[u], vs[u])
+        num = float(np.dot(gate[u].ravel(), ref.ravel()))
+        den = float(np.linalg.norm(gate[u]) * np.linalg.norm(ref)) + 1e-30
+        worst = min(worst, num / den)
+        assert np.isfinite(gate[u]).all()
+    assert worst > 0.99, worst
+    gate_digest = hashlib.sha256(gate_raw.tobytes()).hexdigest()
+
+    ts = {k: [] for k in ("pack", "upload", "kernel", "read", "decode", "wall")}
+    for _ in range(samples):
+        t0 = time.perf_counter()
+        Q, KV = make_inputs()
+        t1 = time.perf_counter()
+        q_arr[:] = Q
+        kv_arr[:] = KV
+        bo_q.sync(TO, Q.nbytes, 0)
+        bo_kv.sync(TO, KV.nbytes, 0)
+        t2 = time.perf_counter()
+        launch()
+        t3 = time.perf_counter()
+        bo_c.sync(FROM, c_arr.nbytes, 0)
+        raw = c_arr.copy()
+        t4 = time.perf_counter()
+        decoded = _decode_wall(raw, units, funnel)
+        t5 = time.perf_counter()
+        assert np.isfinite(decoded).all()
+        assert hashlib.sha256(raw.tobytes()).hexdigest() == gate_digest
+        for k, v in (("pack", t1 - t0), ("upload", t2 - t1),
+                     ("kernel", t3 - t2), ("read", t4 - t3),
+                     ("decode", t5 - t4), ("wall", t5 - t0)):
+            ts[k].append(v)
+
+    med = {k: sorted(v)[len(v) // 2] * 1e3 for k, v in ts.items()}
+    print(f"WALL SCAN ({samples} samples, one session) layout={meta['layout']} "
+          f"cores={meta['cores']} units={units} worst cos {worst:.6f}")
+    print(f"  median ms: pack {med['pack']:.3f}  upload {med['upload']:.3f}  "
+          f"kernel {med['kernel']:.3f}  read {med['read']:.3f}  "
+          f"decode {med['decode']:.3f}  wall {med['wall']:.3f}  "
+          f"(spread {max(ts['wall']) / min(ts['wall']):.2f}x)")
+    print(f"  share: pack {100 * med['pack'] / med['wall']:.1f}%  "
+          f"kernel {100 * med['kernel'] / med['wall']:.1f}%  "
+          f"decode {100 * med['decode'] / med['wall']:.1f}%  "
+          f"read {100 * med['read'] / med['wall']:.1f}%  "
+          f"upload {100 * med['upload'] / med['wall']:.1f}%")
+    env = _platform_env()
+    print("  env " + " ".join(f"{k}={v}" for k, v in env.items()))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir", nargs="?", default="/venv/_scratch/fused-tiled")
-    ap.add_argument("--mode", choices=["units", "cores"], default="units")
+    ap.add_argument("--mode", choices=["units", "cores", "wall"], default="units")
     ap.add_argument("--samples", type=int, default=40)
     a = ap.parse_args()
+    if a.mode == "wall":
+        return mode_wall(a.dir, a.samples)
     return mode_units(a.dir, a.samples) if a.mode == "units" else mode_cores(a.dir, a.samples)
 
 

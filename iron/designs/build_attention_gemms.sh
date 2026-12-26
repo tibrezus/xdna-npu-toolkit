@@ -196,12 +196,13 @@ build_fused_tiled() {
   local d="$OUT/fused-tiled"; mkdir -p "$d"
   echo "=== fused-tiled (Sec.12: tiled fused attention, units scan) ==="
   local cc="$PEANO_INSTALL_DIR/bin/clang++"
+  local opt=${FUSED_TILED_OPT:--O2}   # controlled test lever; default stays -O2
   local inc="-I$MLIR_AIE_DIR/include -I$MLIR_AIE/include -I$MLIR_AIE_DIR/aie_runtime_lib/AIE2"
-  if ! "$cc" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
+  if ! "$cc" $opt -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
         -c "$(dirname "${BASH_SOURCE[0]}")/attn_fused_tile.cc" -o "$d/attn_fused_tile.o" 2>"$d/cc.err"; then
     echo "  attn_fused_tile.cc does NOT COMPILE for AIE2:"; grep -m2 'error:' "$d/cc.err"; return 1
   fi
-  if ! "$cc" -O2 -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
+  if ! "$cc" $opt -std=c++20 --target=aie2-none-unknown-elf -DNDEBUG $inc \
         -c "$MLIR_AIE_DIR/aie_runtime_lib/AIE2/lut_based_ops.cpp" -o "$d/lut.o" 2>"$d/lut.err"; then
     echo "  lut_based_ops.cpp does NOT COMPILE:"; grep -m2 'error:' "$d/lut.err"; return 1
   fi
