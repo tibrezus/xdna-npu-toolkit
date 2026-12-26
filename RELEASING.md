@@ -134,5 +134,6 @@ docker buildx imagetools inspect ghcr.io/tibrezus/xdna-npu-cli:0.1.0
 The release workflow does **not** push to the AUR (that needs personal SSH
 credentials, which are intentionally not stored in this repository). Update
 `packaging/aur/PKGBUILD` (`pkgver`, and `sha256sums` from the published tag
-tarball at tagging time — `SKIP` until then) and push the AUR package manually
-after the GitHub Release exists.
+tarball at tagging time — `SKIP` until then; the committed `v0.1.0` entry
+carries that release's published tarball checksum) and push the AUR package
+manually after the GitHub Release exists.

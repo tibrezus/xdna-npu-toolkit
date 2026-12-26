@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -173,6 +174,8 @@ def test_pkgbuild_matches_the_one_version_home_and_the_packaging_contract():
     assert "python -m installer --destdir=\"$pkgdir\"" in pkgbuild
     assert "python -m build --wheel --no-isolation" in pkgbuild
     assert "depends=('python' 'python-numpy')" in pkgbuild
+    assert re.search(r"^sha256sums=\('(?:SKIP|[0-9a-f]{64})'\)$", pkgbuild, re.M), \
+        "PKGBUILD sha256sums must be SKIP (pre-tag) or one 64-hex checksum"
     for extra in _pyproject()["project"]["optional-dependencies"]["serve"]:
         # each serve extra must be named in optdepends (python-<name> AUR style)
         assert extra.replace("_", "-") in pkgbuild, f"optdepends missing {extra}"
