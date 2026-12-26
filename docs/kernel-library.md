@@ -26,6 +26,6 @@ asserted against the frozen record by `tests/test_kernels.py`.
 
 ## Published kernels repo
 
-- `mrtib/phoenix-npu1-iron-kernels`: **not reachable (HTTP 404 on 2026-12-22)** — artifact sha256/size pin a build from the committed harness (engine/compile.py in the xdna-npu-stack:46 toolchain); verify any published or locally rebuilt copy with verify_artifacts(directory).
+- `mrtib/phoenix-npu1-iron-kernels`: **reachable (HTTP 200 on 2026-12-26; layout differs from the pinned bert-384-1536 artifacts)** — the repo currently hosts kernels/minilm-gemms-bf16/M* and other artifacts, not the pinned bert-384-1536 paths; artifact sha256/size therefore pin a build from the committed harness (engine/compile.py in the xdna-npu-stack:46 toolchain), and verify_artifacts(directory) checks any published or locally rebuilt copy.
 
 Check a build directory with `python scripts/gen_kernel_manifest.py --verify-dir <XDNA_GEMM_ROOT>`.

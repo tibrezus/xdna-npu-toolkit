@@ -28,7 +28,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 
 | module | LOC | public surface | depth |
 |---|---|---|---|
-| `engine/models.py` | 126 | `ModelSpec`, `REGISTRY`, `resolve`, `XDNA_HOME`, `gemms_root` | **deep** — data in, data out; `resolve` falls through to compiled-family manifests (#175) |
+| `engine/models.py` | 139 | `ModelSpec`, `REGISTRY`, `resolve`, `all_specs`, `XDNA_HOME`, `gemms_root` | **deep** — data in, data out; `resolve` falls through to compiled-family manifests (#175) |
 | `engine/compile.py` | 493 | `BertGeometry`, `GemmShape`, `geometry_from_config`, `find_toolchain`, `build_kernels`, `write_manifest`, `read_manifest`, `compiled_specs`, `compile_model` | deep — the model compiler: config shapes -> whole_array/Peano/aiecc build -> family manifest under the gemms root (#175); `target` aie2/aie2p recorded and validated in the manifest (#179) |
 | `engine/npu_bert.py` | 286 | `ManifestGemms`, `build_model`, `forward`, `compiled_family` | deep — the manifest-driven GEMM backend + the generic BERT encoder forward for compiled families; reaches the frozen kernel runner through `backends.open_npu_kernel` (#175) |
 | `engine/backends.py` | 536 | `EmbedBackend`, `make_backend`, `BACKENDS`, `pool`, `npu_available`, `gpu_available`, `gpu_name`, `compile_requested`, `embed_in_batches`, `open_npu_kernel`, `NpuModelAdapter`, `_NPU_FAMILIES`, `kernel_target_of`, `require_kernel_target` | deep, but it is also the **only** file that couples to `serve/` (ADR-0002); the family seam is `ModelSpec -> (tokenizer, forward)` (#166), `_family_for` resolves a compiled family's manifest after the static families (#175), and `require_kernel_target` refuses a family built for another NPU generation before loading (#179) |
@@ -36,7 +36,7 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `engine/npu_geometry.py` | 113 | `NPU_COMPILED_M`, `NPU_MAX_SEQ`, `NPU_BATCH`, `check_npu_geometry`, `HOST_KERNEL_TARGET`, `KERNEL_TARGETS`, `kernel_target_problem`, `machine_generation`, `kernel_target_status` | deep — the published bf16 xclbin geometry, its device-free registry check (#81, #166), and the kernel-target-vs-NPU-generation gate: aie2 = AIE-ML/XDNA 1, aie2p = AIE2P/XDNA 2 (#179); an unknown generation refuses nothing — a mismatch needs a known generation |
 | `engine/server.py` | 435 | `serve()`, `BatchWorker`, `BatchOutcome`, `EnginePool`, `make_handler` | deep — `Metrics`, the micro-batch worker and the pool behind one call; the HTTP handler is a thin adapter (the request contract is `engine/embeddings.py`, #167) |
 | `engine/embeddings.py` | 313 | `Limits`, `EmbeddingsRequest`, `RerankRequest`, `ApiProblem`, `parse_request`, `parse_rerank_request`, `handle_embeddings`, `handle_rerank` | deep — the POST /v1/embeddings and POST /v1/rerank contracts (validation → pool → submit → shape) behind one call each, testable without a socket (#167, #176); `_execute` holds the module's only two catch-alls |
-| `engine/cli.py` | 409 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
+| `engine/cli.py` | 408 | `main`, `build_parser` | **shallow** by design: one `cmd_*` per subcommand, surface ≈ implementation |
 | `engine/prometheus.py` | 54 | `prometheus_text(snapshot, loaded_workers)` | deep — the Prometheus exposition renderer over the SAME `Metrics.snapshot()` the JSON `/metrics` uses (a formatter, not a second store); `/metrics` negotiates text via `?format=prometheus` or `Accept: text/plain` (#178) |
 | `engine/bench.py` | 253 | `BenchRow`, `measure`, `run_subprocess`, `render_row`, `rows_to_json`, `rows_from_json`, `cosine`, `verify_cos`, `report` | deep — the benchmark row value (now carrying samples + min/median/max spread, compiled flag, verify_cos_min), its one renderer, the per-backend measurement, the JSON child protocol (#168) and the `xdna-embed-bench/1` report document + `--verify` cos vs CPU (#180) |
 | `xdna_npu/errors.py` | 48 | `XdnaToolkitError`, `StackNotReadyError`, `DeviceOperationError` | deep — the exception taxonomy (#101): one base, two categories the CLI distinguishes (machine-missing vs device-refused), stdlib-only so `ioctl.py` can subclass on the no-torch path; shape pinned by `tests/test_errors.py` |
@@ -52,13 +52,17 @@ Depth verdict = how much behaviour a caller gets per name it must know.
 | `xdna_npu/runner.py` | 530 | `run_on_npu`, `run_on_cpu`, `EmbedConfig`, `EmbedResult`, `MODELS_DIR_ENV`, `default_models_dir` | moderate — generated-subprocess script strings (golden-pinned byte-identical); `EmbedResult.io` carries the model-I/O diagnostics the scripts' markers feed; `cpu_python_with_transformers` is public and used across modules (#84) |
 | `xdna_npu/cli.py` | 379 | `main`, `build_parser` | **shallow** by design, same as `engine/cli.py` |
 | `xdna_npu/capabilities.py` | 77 | `Capability`, `CAPABILITIES`, `render_matrix` | deep — the recorded XDNA 1 capability facts; every entry carries the exact evidence line its frozen record must still contain, and `render_matrix` is the one source of `docs/capability-matrix.md` (#177) |
-| `xdna_npu/kernels.py` | 307 | `KernelRecord`, `ArtifactRecord`, `KERNELS`, `ARTIFACTS`, `PUBLISHED`, `manifest`, `render_library`, `check_evidence`, `verify_artifacts` | deep — the measured kernel-library manifest (#21): shape/dtype/rate/cos per kernel with the exact evidence substring its frozen record must contain; artifacts pinned by sha256/size from the committed `engine/compile.py` build; `render_library`/`manifest_json` are the one source of `docs/kernel-library.md` + `docs/kernel-manifest.json` |
+| `xdna_npu/kernels.py` | 314 | `KernelRecord`, `ArtifactRecord`, `KERNELS`, `ARTIFACTS`, `PUBLISHED`, `manifest`, `render_library`, `check_evidence`, `verify_artifacts` | deep — the measured kernel-library manifest (#21): shape/dtype/rate/cos per kernel with the exact evidence substring its frozen record must contain; artifacts pinned by sha256/size from the committed `engine/compile.py` build; `render_library`/`manifest_json` are the one source of `docs/kernel-library.md` + `docs/kernel-manifest.json` |
 | `xdna_npu/probe.py` | 118 | `ProbeResult`, `ProbeReport`, `probe_report` | deep — `xdna-npu probe`: live device/memlock probes with reasons plus the recorded capability rows for the detected generation; never blends the two (`source` is `live` or the record path) (#177) |
 | `xdna_npu/ansi.py` | 40 | `c`, `use_color`, `GREEN`…`RESET` | deep — the ONE colour home for both CLIs (#98): `(text, code)` order, escape bytes and TTY gate exist only here |
 | `xdna_npu/export_model.py` | 65 | `export_to_onnx` | deep for its size |
 
-Untested entirely: `xdna_npu/{cli,enable,runner,export_model}.py`, all of `ioctl.py`
-except its dataclasses, and `detect.py`'s logic (#86).
+Test coverage: `xdna_npu/{cli,enable,detect}.py` are fully covered by
+`tests/test_cli.py`, `tests/test_runner_enable.py` and `tests/test_detect.py`;
+`ioctl.py` and `runner.py` have dedicated tests with only device-bound branches
+unexercised, and `export_model.py` remains the lowest-coverage module (its
+subprocess path is stubbed at the CLI boundary). No production module is now
+"untested entirely" (#86).
 
 ## Vocabulary
 
@@ -171,18 +175,18 @@ the next source — so an unset shell variable cannot redirect the lookup to CWD
 frozen (`serve/`): `XDNA_GEMM_ROOT`, `MINILM_GEMM_DIR`, `MINILM_WEIGHTS`,
 `QWEN_WEIGHTS`, `HF_HOME`, `XDNA_QWEN_ROOT`, `XDNA_HOME`.
 
-Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twice
+Overlap: `XDNA_HOME` and `XDNA_GEMM_ROOT` are read by both, and weight resolution therefore exists twice
 (`engine/backends.py#_resolve_weights` and the frozen `qwen_forward.find_weights`) — see ADR-0002.
 
 ## Known coupling (must be documented before merge)
 
 1. `engine` -> frozen `serve/`: one mechanism, one site. `engine/_frozen_seam.py`
    puts the frozen tree on `sys.path`; `engine/backends.py` imports it in its import
-   block and is the only place allowed to. Eight lazy frozen imports depend on it
-   (`bf16_backend`, `forward_bf16` x2, `qwen_backend`, `qwen_forward` x4 names,
-   plus `fast_kernel` inside `backends.open_npu_kernel` since #175 — the
-   compiled-family runtime constructs its kernels there, not by importing the
-   runner itself);
+   block and is the only place allowed to. Five lazy import statements resolving
+   nine names depend on it (`bf16_backend`, `forward_bf16` x2, `qwen_backend`,
+   `qwen_forward` x4 names, plus `fast_kernel` inside `backends.open_npu_kernel`
+   since #175 — the compiled-family runtime constructs its kernels there, not
+   by importing the runner itself);
    `tests/test_engine.py` declares the dependency at the use site because a bare
    `import qwen_forward` fails in a fresh interpreter (measured). The seam resolves
    from a source checkout *and* an installed wheel (both measured); `sys.path`
@@ -238,20 +242,25 @@ Overlap: `XDNA_HOME` is read by both, and weight resolution therefore exists twi
    records per ADR-0001, unlike engine/ and xdna_npu/ where they drift);
    what was missing was a check that runs without hardware.
 5. Timeout policy has one home for every bound with MORE THAN ONE consumer:
-   `xdna_npu/timeouts.py` (`PROBE_TIMEOUT`, `MODEL_RUN_TIMEOUT`; ADR-0004).
-   Inside `xdna_npu`, `enable`, `validate`, `verdict`, `embed` and `runner`
-   import it — plain intra-package imports. Across the boundary, `engine/cli.py`
-   imports `MODEL_RUN_TIMEOUT`, legal for the same reasons (no reverse
-   import; `xdna_npu.timeouts` is stdlib-only). Listed by SET, not by ordinal —
-   the direct `engine -> xdna_npu` edges, each with its reason, are:
+   `xdna_npu/timeouts.py` (`PROBE_TIMEOUT`, `COMPILE_TIMEOUT`, `MODEL_RUN_TIMEOUT`;
+   ADR-0004). Inside `xdna_npu`, `enable`, `validate`, `verdict`, `stack` and
+   `runner` import it — plain intra-package imports. Across the boundary,
+   `engine/compile.py` imports `COMPILE_TIMEOUT` and `engine/bench.py` imports
+   `MODEL_RUN_TIMEOUT`, legal for the same reasons (no reverse import;
+   `xdna_npu.timeouts` is stdlib-only). Listed by SET, not by ordinal — the
+   direct `engine -> xdna_npu` edges, each with its reason, are:
    `engine/__init__.py`'s `xdna_npu.__version__` re-export (item 2, #94),
    `engine/backends.py`'s `xdna_npu.ioctl` (item 2),
    `engine/backends.py`'s `xdna_npu.errors` (`StackNotReadyError`, item 6, #101),
+   `engine/bench.py`'s `xdna_npu.timeouts` (`MODEL_RUN_TIMEOUT`, this item),
    `engine/cli.py`'s `xdna_npu.ansi` (item 2, #98),
    `engine/cli.py`'s `xdna_npu.errors` (`XdnaToolkitError`, item 6, #101),
    `engine/cli.py`'s `xdna_npu.validate` (`Status`, `memlock_check`: the memlock
    verdict `info` prints is validate's own, #165),
-   and `engine/cli.py`'s `xdna_npu.timeouts` (this item). An ordinal for
+   `engine/compile.py`'s `xdna_npu.errors` (`StackNotReadyError`, item 6, #101),
+   `engine/compile.py`'s `xdna_npu.timeouts` (`COMPILE_TIMEOUT`, this item),
+   and `engine/npu_geometry.py`'s lazy `xdna_npu.detect` (`detect().xdna_gen` for
+   the kernel-target gate, #179). An ordinal for
    that list went stale the moment #98 added an edge, and again when #101
    added two — which is why it is written as a set. Single-site bounds
    stay local (`IMPORT_PROBE_TIMEOUT` in `runner.py`, `INSTALL_TIMEOUT` in

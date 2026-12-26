@@ -46,7 +46,7 @@ from .embeddings import (DEFAULT_MAX_INPUT_ITEMS, DEFAULT_MAX_TEXT_CHARS,
                          Limits, handle_embeddings, handle_rerank)
 from .prometheus import prometheus_text
 from .npu_geometry import NPU_BATCH
-from .models import REGISTRY, resolve
+from .models import all_specs, resolve
 
 # defaults tunable via CLI
 DEFAULT_MAX_BATCH = NPU_BATCH     # one NPU forward; CPU benefits too. Derived
@@ -329,7 +329,7 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                 # can tell 2.7 ms from 0.65 ms apart from the mode.
                 compiled = pool.use_compile
                 data = []
-                for s in REGISTRY.values():
+                for s in all_specs().values():
                     data.append({
                         "id": s.alias, "object": "model",
                         "owned_by": "xdna-embed",

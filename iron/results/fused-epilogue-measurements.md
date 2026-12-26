@@ -71,8 +71,11 @@ Accuracy (bf16, vs CPU fp32 reference and vs the torch host activation):
   two spreads overlapping (fused max 13.274 vs path max 10.377). The LUT tanh
   epilogue costs +37 % on the kernel itself over the unfused GEMM.
 - **SiLU fusion wins against the host path** (8.436 vs 10.781 ms median,
-  **-21.7 %**) but **no shipped model uses SiLU**: the BERT family is GELU and
-  the Qwen path is frozen provenance (ADR-0001). Turning a win on a model that
+  **-21.7 %**), but **Correction (2026-12-26): the earlier claim "no shipped
+  model uses SiLU" was false** — the frozen Qwen3-Embedding-0.6B path
+  (`serve/qwen_forward.py`) uses SiLU/SwiGLU. That path is frozen provenance
+  (ADR-0001) with a different GEMM shape, so this BERT-shape kernel cannot be
+  substituted there; the BERT family uses GELU. Turning a win on a model that
   cannot use it into runtime complexity is not justified; the `silu` variant
   stays reproducible from the scripts above if a SiLU encoder family is added.
 - `engine/compile.py` keeps the stock `mm.cc` kernel (no `EPILOGUE_` macro,

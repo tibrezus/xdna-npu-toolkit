@@ -218,7 +218,9 @@ nothing).
 
 **Measured verdict on XDNA 1 (Phoenix), same precision (bf16):** throughput ranks
 the **accelerator > CPU > NPU** — MiniLM 0.96 ms/text on the iGPU vs 1.34 CPU vs
-3.03 NPU at batch 64; CPU vs NPU is 2.7× at MiniLM scale (Qwen3-0.6B 1.88×).
+3.03 NPU at batch 64 (CPU vs NPU 2.3× at MiniLM scale, Qwen3-0.6B 1.88×; the
+separate bf16 benchmark in [serve/BENCHMARK.md](serve/BENCHMARK.md) reports
+2.72× from its 1.23 vs 3.34 ms/text pair).
 The NPU path is correct (cos 0.9995 vs CPU) and is useful for offload/power,
 not for speed, on this silicon. Numbers and method:
 [wiki Benchmarks](https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks).
@@ -317,6 +319,14 @@ xdna_npu/                  the `xdna-npu` diagnostic CLI (stdlib only)
   embed.py      AMD VitisAI EP setup + live probe (proves EP initializes on XDNA 1)
   runner.py     embedding runner: VitisAI NPU path + CPU reference path
   export_model.py  HF -> ONNX export for the CPU reference path
+  errors.py     shared error taxonomy (stack-not-ready vs device-refused)
+  timeouts.py   one home for cross-module subprocess bounds
+  machine.py    one-pass doctor report + its JSON document
+  stack.py      AMD VitisAI stack facts + the two readiness gates
+  capabilities.py  recorded XDNA 1 capability facts + matrix generator
+  kernels.py    measured kernel manifest + library generator
+  probe.py      live probes + recorded capability facts
+  ansi.py       shared colour vocabulary for both CLIs
   cli.py        argparse front-end
 engine/                   the `xdna-embed` engine: backends, registry, CLI, HTTP server
 serve/                  serving experiments + benchmarks (see BENCHMARK.md caveat: #24)

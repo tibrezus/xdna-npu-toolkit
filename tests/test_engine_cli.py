@@ -533,11 +533,8 @@ def test_list_flags_compiled_models_without_a_device(capsys, monkeypatch):
     assert "CPU-only" in out  # the guidance line survives
 
 
-def test_list_shows_a_compiled_family_model(capsys, monkeypatch, tmp_path):
-    """#175: a manifest in the gemms root shows up as NPU-ready in `list`."""
+def _write_compiled_family(root, alias="org/bert-base"):
     from engine.compile import geometry_from_config, write_manifest
-    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
-    monkeypatch.setattr(cli, "npu_available", lambda: True)
     geom = geometry_from_config({
         "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
         "num_attention_heads": 12, "num_hidden_layers": 12, "vocab_size": 30522,
@@ -549,8 +546,16 @@ def test_list_shows_a_compiled_family_model(capsys, monkeypatch, tmp_path):
                     "xclbin": f"{s.name}.xclbin", "insts": f"{s.name}.insts.bin",
                     "xclbin_bytes": 10, "insts_bytes": 4, "xclbin_sha256": "0" * 64}
                    for s in geom.shapes],
-        "models": [geom.model_entry("org/bert-base", "org/bert-base")],
-    }, tmp_path / geom.family / "manifest.json")
+        "models": [geom.model_entry(alias, alias)],
+    }, root / geom.family / "manifest.json")
+    return geom
+
+
+def test_list_shows_a_compiled_family_model(capsys, monkeypatch, tmp_path):
+    """#175: a manifest in the gemms root shows up as NPU-ready in `list`."""
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "npu_available", lambda: True)
+    _write_compiled_family(tmp_path)
     rc, out, _ = run_main(capsys, ["list"])
     assert rc == 0
     row = [ln for ln in out.splitlines() if "org/bert-base" in ln]
@@ -636,6 +641,19 @@ def _run_info(capsys, monkeypatch, tmp_path, limit, node=True):
     else:
         monkeypatch.setattr(resource, "getrlimit", lambda res: limit)
     return run_main(capsys, ["info"])
+
+
+def test_info_lists_a_compiled_family_model(capsys, monkeypatch, tmp_path):
+    """`info` reports compiled-family manifests, not only the static REGISTRY."""
+    import resource
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    _write_compiled_family(tmp_path)
+    rc, out, _ = _run_info(capsys, monkeypatch, tmp_path,
+                           (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+    assert rc == 0
+    row = [ln for ln in out.splitlines() if "org/bert-base" in ln]
+    assert row, out
+    assert "bert-768-3072" in row[0]
 
 
 def test_info_reports_unlimited_memlock_as_ok(capsys, monkeypatch, tmp_path):

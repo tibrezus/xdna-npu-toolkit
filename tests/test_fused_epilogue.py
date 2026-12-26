@@ -151,3 +151,11 @@ def test_the_record_pins_the_decision_and_the_evaluation():
     compile_py = (ROOT / "engine" / "compile.py").read_text()
     assert "EPILOGUE" not in compile_py and "matmul_epi" not in compile_py
     assert '"mm.cc"' in compile_py
+
+
+def test_the_record_records_the_silu_correction_with_the_old_claim_visible():
+    rec = (ROOT / "iron" / "results" / "fused-epilogue-measurements.md").read_text()
+    flat = " ".join(rec.split())
+    assert 'no shipped model uses SiLU' in flat
+    assert "was false" in flat
+    assert "Qwen3-Embedding-0.6B" in flat and "serve/qwen_forward.py" in flat

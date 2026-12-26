@@ -42,7 +42,7 @@ COMPILE_TIMEOUT = 600
 
 # One model run in a worker subprocess: a compiled-model embedding
 # (runner.run_on_npu / run_on_cpu) and, borrowed for the same workload
-# class, the engine's bench re-exec (engine/cli.py). Healthy runs are
+# class, the engine's bench re-exec (engine/bench.py). Healthy runs are
 # seconds to a couple of minutes on cold caches; the bound exists so a
 # wedged run ends as a diagnosable "no answer in 300 s" row instead of
 # hanging the caller forever -- it is not latency tuning.

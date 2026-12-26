@@ -85,7 +85,8 @@ def test_the_manifest_has_the_required_per_kernel_fields():
                 "record", "evidence"} <= set(row)
         assert isinstance(row["evidence"], list) and row["evidence"]
     assert json.loads(manifest_json()) == doc
-    assert "404" in doc["published"]["status"]
+    assert "reachable (HTTP 200" in doc["published"]["status"]
+    assert "404" not in doc["published"]["status"]
 
 
 def test_artifacts_are_pinned_and_verifiable(tmp_path):
@@ -126,7 +127,17 @@ def test_generated_docs_equal_the_generator_output():
         assert f"| `{k.id}` | {k.kind} |" in md, k.id
     for a in ARTIFACTS:
         assert f"`{a.path}`" in md and a.sha256 in md
-    assert "not reachable (HTTP 404" in md
+    assert "reachable (HTTP 200" in md
+    assert "not reachable (HTTP 404" not in md
+
+
+def test_module_scope_states_the_measured_16_core_and_reachable_repo():
+    import xdna_npu.kernels as km
+    doc = km.__doc__ or ""
+    assert "216.0 GOP/s" in doc
+    assert "144.6 ms/1024 units" in doc
+    assert "HTTP 200" in doc
+    assert "NOT built" not in doc
 
 
 def test_generator_check_mode_detects_drift_for_both_files(tmp_path, monkeypatch, capsys):
