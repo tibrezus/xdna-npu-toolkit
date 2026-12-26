@@ -265,6 +265,7 @@ def test_adoption_requires_a_shape_the_host_cannot_beat_in_fewer_calls():
 # cannot silently disagree with its own build script.
 REC = ROOT / "iron/results/fused-attention-bound-measurements.md"
 HARNESS = ROOT / "iron/designs/build_attention_gemms.sh"
+MEASURE = ROOT / "iron/designs/measure_fused_tiled.py"
 
 
 def _sec7():
@@ -1365,6 +1366,13 @@ def test_sec12_the_harness_builds_the_tiled_arms():
 def _sec13():
     rec = REC.read_text(encoding="utf-8")
     i = rec.index("## 13. #21:")
+    j = rec.find("## 14.", i)
+    return rec[i:] if j < 0 else rec[i:j]
+
+
+def _sec14():
+    rec = REC.read_text(encoding="utf-8")
+    i = rec.index("## 14.")
     return rec[i:]
 
 
@@ -1547,7 +1555,53 @@ def test_sec13_the_kernel_manifest_carries_the_measured_16_core_fact():
     assert len(k) == 1
     k = k[0]
     assert "216.0 GOP/s" in k.rate and "139 ms" in k.rate
+    assert "kernel-compute projection" in k.rate
+    assert "host pack/decode excluded" in k.rate
     assert "0.60x of the 361 projection" in k.rate
+    assert "Sec.14 Linux wall 144.6 ms/1024 units" in k.rate
     assert "NOT built" not in k.rate
     assert "16 cores via mem-tile" in k.shape
     assert any("w16 | funnel | 16 | 1024" in e for e in k.evidence)
+
+
+def test_sec14_correction_separates_kernel_compute_from_wall_time():
+    s = _sec14()
+    assert "## 14." in s
+    assert "Correction to Sec.13" in s
+    assert "kernel-compute projection" in s
+    assert "withdrawn as an" in s and "end-to-end claim" in s
+    assert "139 ms/forward" in s and "not an end-to-end forward" in s.replace("\n", " ")
+    # parse and re-derive the Linux wall split from its own row
+    m = re.search(
+        r"pack ([\d.]+) ms, upload ([\d.]+) ms, kernel\s+([\d.]+) ms, "
+        r"read ([\d.]+) ms, decode ([\d.]+) ms, \*\*wall ([\d.]+) ms per 1024 units\*\*",
+        s.replace("\n", " "))
+    assert m, "Sec.14 Linux wall split row missing"
+    pack, upload, kernel, read, decode, wall = map(float, m.groups())
+    # medians of components need not add exactly to the median wall
+    assert abs(pack + upload + kernel + read + decode - wall) < 0.5
+    assert abs(wall - 144.607) < 0.01
+    assert abs((pack + decode) / wall * 100 - 83.6) < 0.1
+    assert abs(kernel / wall * 100 - 5.9) < 0.1
+    assert "Pack+decode = 120.934 ms = 83.6% of wall" in s
+    # -O3 check and environment facts are recorded, not assumed
+    assert "FUSED_TILED_OPT=-O3" in s and "byte-identical" in s
+    assert "204.18 GOP/s" in s and "204.98 GOP/s" in s
+    assert "power_mode=Default" in s and "mlir-aie=1.3.2" in s
+    assert "Independent Windows replication" in s
+    assert "174.341 ms -> 35.925 ms" in s
+
+
+def test_sec14_wall_mode_and_compile_opt_are_reproducible():
+    m = MEASURE.read_text(encoding="utf-8")
+    h = HARNESS.read_text(encoding="utf-8")
+    assert 'choices=["units", "cores", "wall"]' in m
+    assert "def mode_wall(" in m
+    assert "WALL SCAN" in m
+    for key in ('"pack"', '"upload"', '"kernel"', '"read"', '"decode"', '"wall"'):
+        assert key in m, key
+    assert "hashlib.sha256" in m
+    assert "power_mode" in m and "Power Mode" in m
+    assert "FUSED_TILED_OPT" in h
+    assert "local opt=${FUSED_TILED_OPT:--O2}" in h
+    assert '"$cc" $opt' in h

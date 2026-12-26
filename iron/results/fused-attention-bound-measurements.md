@@ -853,3 +853,43 @@ B (+824 B), w12 125263 B (+1228 B), w16 164735 B (+1632 B).
    the measured 16-core 216.0 GOP/s / 139 ms/forward alongside the Sec.12
    22.5 GOP/s/core slope; no projection remains as the headline 16-core fact.
    #21's two halves (kernel library + 16-core funnel measurement) are complete.
+
+## 14. Correction: kernel-compute vs end-to-end wall time (and Linux wall split)
+
+**Correction to Sec.13.** `139 ms/forward` is a **kernel-compute projection**
+(9.942 ms resident `submit/wait` x 14 calls), not an end-to-end forward
+measurement: input packing, upload, readback and decode were outside the timed
+region. The comparison `139 ms ... vs host span 394-474 ms: WINS 2.83-3.41x`
+compared kernel-only compute against a full host span and is **withdrawn as an
+end-to-end claim**. The resident kernel rate (216.0 GOP/s at 16 cores) and the
+relative design conclusions (funnel cost, row scaling) stand; the kernel design
+is unchanged.
+
+**Independent Windows replication (issue #21, comment 2026-12-25).** Porting
+the same Sec.13 design gave a 24.7% funnel latency penalty at 4 cores (Linux
+24.0%) and 3.23x row scaling w4->w16 (Linux 3.34x), with a uniform ~1.7x
+absolute-kernel baseline difference (platform/toolchain, not an OS claim). Its
+full host path measured 174.341 ms -> 35.925 ms per 1024 units (pack 22.682,
+upload 0.307, kernel 4.655, read 1.494, decode 6.303), so the kernel was ~13%
+of optimized wall time; outputs were byte-identical to its original path.
+
+**Linux wall split (`measure_fused_tiled.py <w16> --mode wall --samples 30`,
+one session, worst cos 0.999969):** pack 95.814 ms, upload 4.213 ms, kernel
+8.575 ms, read 10.579 ms, decode 25.120 ms, **wall 144.607 ms per 1024 units**
+(spread 1.17x). Pack+decode = 120.934 ms = 83.6% of wall; kernel = 5.9%.
+Scaled to 14 calls = 2024.5 ms/forward for this Python/NumPy host path; it is
+not a full-forward measurement either.
+
+**Compile-flag check (`FUSED_TILED_OPT=-O3` vs default `-O2`):** kernel object
+and `attn_tiled.insts.bin` are byte-identical; same-session resident w16
+medians 10517 us / 204.18 GOP/s (-O2) vs 10476 us / 204.98 GOP/s (-O3),
+within spread. `-O3` is not the platform gap.
+
+**Environment:** power_mode=Default (mutating to Performance failed with
+EACCES inside the container; needs host root), mlir-aie=1.3.2,
+llvm-aie=22.0.0.2026120901+13962795, numpy=2.5.5, ml-dtypes=0.7.0, kernel
+compile default -O2.
+
+**Consequence:** end-to-end cost is host-layout dominated on both platforms;
+kernel-only wins do not establish an end-to-end win. `--mode wall` is the
+reproducible measurement; `--mode cores` remains the resident-kernel scan.
