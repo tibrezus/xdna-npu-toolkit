@@ -488,6 +488,44 @@ def test_bdf_is_extracted_from_examine_output():
     assert enable._parse_bdf("[zzzz:c8:00.1]") is None      # not hex
 
 
+def test_current_power_mode_reads_the_platform_report(monkeypatch):
+    """Setup must not blindly reconfigure a healthy machine: read the current
+    mode from the SAME `examine --report platform` output the frozen
+    measurement helper parses. The probe is bounded by PROBE_TIMEOUT."""
+    monkeypatch.setattr(enable.shutil, "which", lambda n: "/usr/bin/xrt-smi")
+    calls = []
+
+    def fake_run(cmd, *a, **k):
+        calls.append((cmd, k))
+        return subprocess.CompletedProcess(
+            cmd, 0, "Device: NPU\nPower Mode : Default\n", "")
+
+    monkeypatch.setattr(enable.subprocess, "run", fake_run)
+    assert enable.current_power_mode() == "Default"
+    cmd, kw = calls[0]
+    assert cmd == ["/usr/bin/xrt-smi", "examine", "--report", "platform"]
+    assert kw["timeout"] == enable.PROBE_TIMEOUT == 15
+
+
+def test_current_power_mode_degrades_to_none_when_unreadable(monkeypatch):
+    monkeypatch.setattr(enable.shutil, "which", lambda n: None)
+    assert enable.current_power_mode() is None
+    monkeypatch.setattr(enable.shutil, "which", lambda n: "/usr/bin/xrt-smi")
+    monkeypatch.setattr(enable.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess("x", 1, "", "err"))
+    assert enable.current_power_mode() is None
+    monkeypatch.setattr(enable.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess("x", 0, "no mode here", ""))
+    assert enable.current_power_mode() is None
+    monkeypatch.setattr(enable.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("gone")))
+    assert enable.current_power_mode() is None
+    monkeypatch.setattr(enable.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            subprocess.TimeoutExpired(cmd="x", timeout=15)))
+    assert enable.current_power_mode() is None
+
+
 def test_set_power_mode_targets_the_bdf_and_fails_loudly(monkeypatch, tmp_path):
     """As root (simulated), the configure call must carry -d <bdf> and the
     mode, and a non-zero return must raise rather than report success -- a

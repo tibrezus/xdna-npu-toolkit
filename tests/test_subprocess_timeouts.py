@@ -890,11 +890,14 @@ def test_every_production_s603_site_carries_a_provenance_leaf():
     # engine/compile.py:261 (the compile toolchain launch -- argv[0] is
     # sys.executable or an IronToolchain.{clang,aiecc} path resolved once in
     # find_toolchain, other elements are literal flags/ints from the emitted
-    # shape). The count is not decoration: a NEW launch carrying a boilerplate
-    # leaf WITHOUT the per-site review is exactly what a count pin catches --
-    # the reason's CLAIM is enforced separately by the S607 gate.
-    assert len(sites) == 17, (
-        f"the production launch surface is {len(sites)}, not 16: {sorted(sites)}. "
+    # shape). #205 adds enable.current_power_mode (absolute xrt-smi + fixed
+    # read-only argv) and onboarding.apply_setup (sys.executable or the
+    # shutil.which('sudo') absolute + fixed `-m xdna_npu enable`). The count
+    # is not decoration: a NEW launch carrying a boilerplate leaf WITHOUT the
+    # per-site review is exactly what a count pin catches -- the reason's
+    # CLAIM is enforced separately by the S607 gate.
+    assert len(sites) == 19, (
+        f"the production launch surface is {len(sites)}, not 19: {sorted(sites)}. "
         "A new launch needs a REAL review -- name where every argv element "
         "comes from, and if any reaches a binary/path from an untrusted caller, "
         "FIX the call rather than leafing it."
