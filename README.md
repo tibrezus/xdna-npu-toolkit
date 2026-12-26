@@ -31,6 +31,7 @@ embed-runner, benchmarks) lives in the
 | `xdna-npu doctor` | Full hardware detection + stack validation + feasibility verdict (the main command) | no |
 | `xdna-npu detect` | NPU hardware detection (PCI, driver, firmware, live AIE cols/rows) | no |
 | `xdna-npu validate` | Stack checks (kernel driver, device node, firmware, XRT, plugin, memlock) | no |
+| `xdna-npu setup` | Guided enablement: plans required fixes, asks before root, verifies the result (`--dry-run`, `--yes`, `--json`) | only if fixes needed |
 | `xdna-npu enable` | Install the memlock drop-in + set NPU power mode to performance | **yes** |
 | `xdna-npu embed-check` | Probe whether the AMD VitisAI EP initializes on the XDNA 1 NPU | no |
 | `xdna-npu embed-setup` | Install the AMD VitisAI stack (onnxruntime-vitisai, voe, dynamic-dispatch) | no |
@@ -55,8 +56,13 @@ with no raised memlock limit and no root.
 ```bash
 git clone https://github.com/tibrezus/xdna-npu-toolkit
 cd xdna-npu-toolkit
-python3 -m xdna_npu doctor
+python3 -m xdna_npu setup
 ```
+
+`setup` detects the NPU, prints the exact remediation plan (memlock drop-in,
+power mode, or a container recommendation for a mismatched XRT stack), asks
+before any root action, and verifies the post-state. Use `--dry-run` to inspect
+the plan without changing anything, or `--json` for automation.
 
 Or one-shot:
 

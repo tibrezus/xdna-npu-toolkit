@@ -4,6 +4,7 @@ Usage:
     xdna-npu doctor      Full diagnostic + feasibility verdict (the main command)
     xdna-npu detect      NPU hardware detection only
     xdna-npu validate    Stack checks (driver/fw/XRT/plugin/memlock)
+    xdna-npu setup       Guided, verified enablement plan (--dry-run/--yes)
     xdna-npu enable      Apply the memlock + power-mode fixes (needs root)
     xdna-npu probe       Live probes + recorded capability facts for this box
     xdna-npu status      One-line machine-readable status
@@ -27,6 +28,7 @@ from .runner import (EmbedConfig, MODELS_DIR_ENV, default_models_dir,
                      run_on_cpu, run_on_npu, status as runner_status)
 from .enable import enable
 from .machine import check_dict, device_dict, machine_report
+from .onboarding import apply_setup, setup_plan
 from .probe import probe_report
 from .validate import validate_stack
 from .verdict import assess
@@ -136,6 +138,74 @@ def cmd_enable(args: argparse.Namespace) -> int:
         else:
             print(_c(f"  ✓ {k}: {val}", GREEN))
     return 0
+
+
+def _render_setup_plan(plan) -> None:
+    _box("Setup plan")
+    _render_detect(plan.report.device)
+    if plan.power_mode is not None:
+        print(f"  Power mode      : {plan.power_mode}")
+    print(f"  Status          : {plan.status}")
+    for action in plan.actions:
+        root = "root" if action.needs_root else "no root"
+        mode = "automatic" if action.automatic else "manual"
+        print(f"  → {action.id}: {action.description} ({root}, {mode})")
+        print(f"      {action.reason}")
+        if action.command:
+            print(f"      {action.command}")
+    for blocker in plan.blockers:
+        print(_c(f"  ✗ {blocker.id}: {blocker.detail}", RED))
+        if blocker.hint:
+            print(_c(f"      → {blocker.hint}", YELLOW))
+    print(f"  Next command    : {plan.next_command}")
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    plan = setup_plan()
+    if args.json:
+        if args.dry_run or not args.yes:
+            doc = plan.to_dict()
+            doc["dry_run"] = bool(args.dry_run)
+            doc["applied"] = False
+            print(json.dumps(doc, indent=2))
+            return 1 if plan.blockers else 0
+        result = apply_setup(plan)
+        doc = result.to_dict()
+        doc["dry_run"] = False
+        doc["applied"] = bool(result.after is not plan and result.exit_code == 0)
+        print(json.dumps(doc, indent=2))
+        return result.exit_code
+
+    _render_setup_plan(plan)
+    if args.dry_run:
+        return 1 if plan.blockers else 0
+    if plan.blockers:
+        return 1
+    if not plan.automatic_actions:
+        return 0
+    if not args.yes:
+        verb = "Apply" if not plan.ready else "Plan contains"
+        try:
+            answer = input(f"{verb} {len(plan.automatic_actions)} action(s), some as root? [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Aborted; nothing was changed.")
+            return 1
+    result = apply_setup(plan)
+    _box("Setup result")
+    if result.stdout:
+        print(result.stdout.rstrip())
+    if result.stderr:
+        print(result.stderr.rstrip())
+    if result.error:
+        print(_c(f"  ✗ {result.error}", RED))
+    for note in result.notes:
+        print(f"  {note}")
+    if result.after is not None:
+        print(f"  Status          : {result.after.status}")
+    print(f"  Next command    : {result.next_command}")
+    return result.exit_code
 
 
 def cmd_embed_check(args: argparse.Namespace) -> int:
@@ -330,6 +400,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("validate", help="stack checks (driver/fw/XRT/memlock)")
     add_common(sp)
     sp.set_defaults(func=cmd_validate)
+
+    sp = sub.add_parser("setup", help="guided enablement plan + verified fixes")
+    add_common(sp)
+    sp.add_argument("--dry-run", action="store_true",
+                    help="show the plan without prompting or changing anything")
+    sp.add_argument("--yes", action="store_true",
+                    help="apply required fixes without an interactive confirmation")
+    sp.set_defaults(func=cmd_setup)
 
     sp = sub.add_parser("enable", help="apply memlock + power-mode fixes (needs root)")
     sp.set_defaults(func=cmd_enable)

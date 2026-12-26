@@ -44,6 +44,13 @@ XRT_SMI_CONFIGURE_TIMEOUT = 30
 _BDF_RE = re.compile(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])]")
 
 
+# xrt-smi examine --report platform prints the current power mode as a line,
+# e.g. `Power Mode : Default`. One home for the shape (same pattern as the
+# frozen measurement helper iron/designs/measure_fused_tiled.py uses).
+_POWER_MODE_RE = re.compile(r"Power Mode\s*:\s*(\S+)")
+POWER_MODE_TARGET = "performance"
+
+
 def _parse_bdf(text: str) -> str | None:
     """Pull the device BDF out of `xrt-smi examine` output, or None.
 
@@ -137,6 +144,30 @@ def set_power_mode(mode: str = "performance") -> str:
     return mode
 
 
+def current_power_mode(xrt_smi: str | None = None) -> str | None:
+    """Read the NPU power mode from `xrt-smi examine --report platform`.
+
+    Returns the token after `Power Mode :`, or None when xrt-smi is absent,
+    fails, times out, or does not print the field. Read-only probe: bounded by
+    PROBE_TIMEOUT like every inventory query (#99). The setup planner uses this
+    to decide whether setting performance is actually needed, so a healthy
+    machine is left untouched rather than reconfigured blindly.
+    """
+    cli = xrt_smi or shutil.which("xrt-smi")
+    if not cli:
+        return None
+    try:
+        r = subprocess.run(  # noqa: S603 -- argv[0]=shutil.which('xrt-smi') absolute (S607 pass) + fixed read-only `examine --report platform`
+            [cli, "examine", "--report", "platform"], capture_output=True,
+            text=True, timeout=PROBE_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    m = _POWER_MODE_RE.search(r.stdout or "")
+    return m.group(1) if m else None
+
+
 def enable() -> dict:
     results: dict = {}
     # The taxonomy split, made observable (#101 test plan: "assert on the
@@ -180,7 +211,7 @@ def enable() -> dict:
         # arise here, so catching the base would be dead breadth (#101 review).
         results["memlock_error"] = str(exc)
     try:
-        results["power_mode"] = set_power_mode("performance")
+        results["power_mode"] = set_power_mode(POWER_MODE_TARGET)
     except (OSError, XdnaToolkitError) as exc:
         # Exactly set_power_mode's reachable set: taxonomy (missing xrt-smi,
         # refused/wedged configure -- incl. #109's timeout diagnoses) plus
