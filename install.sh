@@ -15,6 +15,7 @@ if [ -d "$DEST/.git" ]; then
 else
   if ! git clone -q https://github.com/tibrezus/xdna-npu-toolkit "$DEST" 2>/dev/null; then
     echo "git clone failed; falling back to tarball"
+    mkdir -p "$DEST"
     curl -fsSL https://github.com/tibrezus/xdna-npu-toolkit/archive/refs/heads/main.tar.gz \
       | tar xz -C "$DEST" --strip-components=1
   fi
@@ -24,7 +25,8 @@ fi
 if [ -d "$HOME/.local/bin" ]; then
   cat > "$HOME/.local/bin/xdna-npu" <<EOF
 #!/usr/bin/env bash
-exec $PY -m xdna_npu "\$@"
+export PYTHONPATH="$DEST\${PYTHONPATH:+:\$PYTHONPATH}"
+exec "$PY" -m xdna_npu "\$@"
 EOF
   chmod +x "$HOME/.local/bin/xdna-npu"
   echo
