@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12
-- **Affects:** `xdna_npu/{enable,validate,verdict,embed,runner,cli}.py`, `xdna_npu/timeouts.py`, `engine/cli.py`. Not `ioctl.py` — it is ctypes/sysfs only and launches nothing.
+- **Affects:** `xdna_npu/{enable,validate,verdict,embed,runner,cli}.py`, `xdna_npu/timeouts.py`, `engine/bench.py`, `engine/compile.py`. Not `ioctl.py` — it is ctypes/sysfs only and launches nothing.
 - **Issue:** #99
 
 ## Context
@@ -27,9 +27,10 @@ only in the PR body.
    measured ~1-3 s healthy on the reference machine (same range `enable.py:34`
    records), so 15 s is ~5x, not 15x; the expiry diagnosis names the tool,
    so the bound is one fact, not five),
+   `COMPILE_TIMEOUT = 600` (one kernel-build step in `engine/compile.py`),
    `MODEL_RUN_TIMEOUT = 300` (one model run in a worker subprocess; the
-   engine's bench worker re-execs the same workload class and imports the
-   same constant instead of duplicating the value). Module-local single-site
+   engine's bench worker in `engine/bench.py` re-execs the same workload class
+   and imports the same constant instead of duplicating the value). Module-local single-site
    bounds stay at their site (the `transformers` import probe's 10 in
    `xdna_npu/runner.py` -- one consumer, and centralising it would be the
    single-site indirection this file forbids; `INSTALL_TIMEOUT` in

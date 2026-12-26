@@ -55,8 +55,9 @@ Registered models with NPU support (compiled bf16 GEMM kernels):
 **The six bert384 models share ONE set of compiled GEMM kernels** (identical
 shapes: qkv 384→1152, o 384→384, ffn1 384→1536, ffn2 1536→384) and a
 process-wide singleton backend — so minilm + bge + e5 + the three #176 models
-all run on the NPU on **one** context set. Layer count + pooling are inferred
-from each model's weights. Arbitrary HuggingFace ids also work on CPU.
+all run on the NPU on **one** context set. Layer count is inferred from each
+model's weights; pooling comes from the `ModelSpec` (or compiled-family
+manifest), not the checkpoint. Arbitrary HuggingFace ids also work on CPU.
 
 ## Backends (`-b`)
 
@@ -83,7 +84,7 @@ Linear shapes. Context count is **not** the obstacle — this box holds 24
 distinct xclbins and 96 `hw_context` objects at once (measured, see
 `iron/results/npu-capability-coverage.md`); what amdxdna *does* do is serialise
 kernel execution, so extra contexts buy no overlap.
-`minilm` and `qwen3-0.6b` are compiled and ready. For a BERT-class encoder,
+All six `bert384` aliases and `qwen3-0.6b` are compiled and ready. For a BERT-class encoder,
 `xdna-embed compile <hf-id>` does the whole job: it reads the model's
 `config.json`, derives the four Linear shapes (qkv fused, o, ffn1, ffn2),
 compiles the bf16 GEMM xclbins with whole_array + Peano + aiecc, and writes a
@@ -162,8 +163,11 @@ without hand-editing.
 on the FFN1 shape (M=4096, K=384, N=1536, 64x64x32 tile) a GELU/SiLU epilogue
 fused into the last k-tile of the bf16 GEMM costs +37 % on the kernel alone,
 and against the engine's actual path (unfused GEMM + host GELU) the GELU
-variant is +0.7 % slower (within the spread); SiLU wins by 21.7 % but no
-shipped model uses SiLU. See `iron/results/fused-epilogue-measurements.md`.
+variant is +0.7 % slower (within the spread); SiLU wins by 21.7 % against the
+host path, but the shipped BERT family uses GELU and the Qwen3-Embedding-0.6B
+path (SiLU/SwiGLU) is frozen provenance with different GEMM shapes (ADR-0001),
+so this BERT-shape kernel cannot be adopted there.
+See `iron/results/fused-epilogue-measurements.md`.
 
 The `gpu` row is the **eager** forward from an earlier run; under `--compile` the same
 backend measures **0.65 ms/text at batch 64** (see "Compile mode" below), so 0.65 is
@@ -335,8 +339,8 @@ mlir-aie, ml_dtypes) and the NPU stack (`xrt` + `xrt-plugin-amdxdna`, memlock
 unlimited — run under a login shell so `pam_limits` applies).
 
 ```bash
-source /tmp/iron/env/bin/activate
-# pyxrt + IRON are wired up internally; no PYTHONPATH needed.
+./containers/npu-stack/run.sh python -m engine info
+# or, with an existing env active:
 xdna-embed info     # confirm: NPU device present, memlock OK, models ready
 ```
 
@@ -345,9 +349,11 @@ Install (editable, no deps — runtime deps come from the IRON env):
 uv pip install -e . --no-deps
 ```
 
-Weights: MiniLM at `$MINILM_WEIGHTS` (default `/tmp/voe-inspect/minilm`),
-Qwen3-0.6B at `$QWEN_WEIGHTS` or the HF cache. Compiled GEMM xclbins at
-`/tmp/iron/{minilm-gemms-bf16-M*,qwen-gemms-bf16}/`.
+Weights: BERT-384 aliases use `XDNA_WEIGHTS_<ALIAS>` or
+`$XDNA_HOME/weights/<alias>/` (default `XDNA_HOME=~/source/NPU`), falling back
+to the HF cache; Qwen3-0.6B uses `$QWEN_WEIGHTS` -> `$XDNA_HOME/weights/qwen3-0.6b`
+-> the HF cache. Compiled GEMM families live under `$XDNA_GEMM_ROOT` or
+`$XDNA_HOME/iron/gemms/` (see "Compile a model" above).
 
 ## Files
 
@@ -355,12 +361,14 @@ Qwen3-0.6B at `$QWEN_WEIGHTS` or the HF cache. Compiled GEMM xclbins at
 engine/
   cli.py        argparse subcommands + llama.cpp-style banner/timings
   backends.py   the data plane: Cpu/Gpu/NpuBackend, NpuModelAdapter + _NPU_FAMILIES, batching
+  _frozen_seam.py  the one explicit serve/ import seam (ADR-0002)
   compile.py    xdna-embed compile: shape extraction, IRON GEMM build, family manifest
   npu_bert.py   compiled-family runtime: manifest GEMMs + the generic BERT forward
   auto.py       AutoBackend (calibrate + keep/drop pool + fallback)
   npu_geometry.py  the published bf16 xclbin geometry (NPU_COMPILED_M / BATCH)
   embeddings.py the POST /v1/embeddings + /v1/rerank contracts (validation/pool/shape)
   prometheus.py Prometheus exposition renderer over the same Metrics snapshot
+  bench.py      benchmark rows, JSON child protocol, cosine verification + report
   server.py     stdlib HTTP server: micro-batch worker, pool, thin handler
-  models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter) + gemms_root
+  models.py     ModelSpec registry (alias, hf_id, dim, pooling, npu adapter), all_specs + gemms_root
 ```

@@ -7,12 +7,16 @@ discipline as `xdna_npu/capabilities.py` (#177): the facts live in ONE place,
 the docs are generated from it, and a test fails if a record contradicts the
 manifest.
 
-Scope honesty: the entries are the kernels measured so far. The 16-core
-mem-tile funnel for the tiled fused attention body is NOT built (the 16-core
-number is a projection and is labelled as such in `rate`). The published HF
-kernels repo named in #21 (`mrtib/phoenix-npu1-iron-kernels`) answered HTTP 404
-on 2026-12-22, so artifact hashes pin a build from the committed harness
-(`engine/compile.py`) instead; `verify_artifacts` checks any supplied build dir.
+Scope honesty: the entries are the kernels measured so far. The tiled fused
+attention body's 16-core mem-tile funnel was subsequently BUILT and MEASURED
+(#190): the resident kernel reaches 216.0 GOP/s, while 139 ms/forward is a
+kernel-compute projection with host pack/decode excluded (Sec.14 measures the
+Linux wall at 144.6 ms/1024 units, 83.6 % pack+decode). The published HF
+kernels repo named in #21 (`mrtib/phoenix-npu1-iron-kernels`) is reachable
+(HTTP 200 on 2026-12-26) but currently has a different layout
+(`kernels/minilm-gemms-bf16/M*`, not the pinned `bert-384-1536` paths), so
+artifact hashes still pin a build from the committed harness
+(`engine/compile.py`); `verify_artifacts` checks any supplied build dir.
 """
 from __future__ import annotations
 
@@ -25,11 +29,14 @@ SCHEMA = "xdna-kernel-library/1"
 STATUSES = ("adopted", "measured", "measured-not-adopted")
 PUBLISHED = {
     "repo": "mrtib/phoenix-npu1-iron-kernels",
-    "status": "not reachable (HTTP 404 on 2026-12-22)",
+    "status": ("reachable (HTTP 200 on 2026-12-26; layout differs from the "
+               "pinned bert-384-1536 artifacts)"),
     "meaning": (
-        "artifact sha256/size pin a build from the committed harness "
-        "(engine/compile.py in the xdna-npu-stack:46 toolchain); verify any "
-        "published or locally rebuilt copy with verify_artifacts(directory)"),
+        "the repo currently hosts kernels/minilm-gemms-bf16/M* and other "
+        "artifacts, not the pinned bert-384-1536 paths; artifact sha256/size "
+        "therefore pin a build from the committed harness (engine/compile.py "
+        "in the xdna-npu-stack:46 toolchain), and verify_artifacts(directory) "
+        "checks any published or locally rebuilt copy"),
 }
 
 

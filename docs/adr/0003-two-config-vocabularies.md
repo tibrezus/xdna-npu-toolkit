@@ -7,10 +7,10 @@
 ## Context
 
 Production and frozen code read overlapping but non-identical environment variables
-(see the split list in `CONTEXT.md`). Production: `XDNA_HOME`, `XDNA_SYSTEM_SITE`,
-`XDNA_DISABLE_GPU`, `XDNA_TORCH_COMPILE`, `XDNA_WEIGHTS_<ALIAS>`. Frozen `serve/`:
-`XDNA_GEMM_ROOT`, `MINILM_GEMM_DIR`, `MINILM_WEIGHTS`, `QWEN_WEIGHTS`, `XDNA_QWEN_ROOT`,
-`HF_HOME`, plus `XDNA_HOME`.
+(see the split list in `CONTEXT.md`). Production: `XDNA_HOME`, `XDNA_GEMM_ROOT`,
+`XDNA_SYSTEM_SITE`, `XDNA_DISABLE_GPU`, `XDNA_TORCH_COMPILE`, `XDNA_WEIGHTS_<ALIAS>`,
+`XDNA_MODELS_DIR`. Frozen `serve/`: `XDNA_GEMM_ROOT`, `MINILM_GEMM_DIR`,
+`MINILM_WEIGHTS`, `QWEN_WEIGHTS`, `XDNA_QWEN_ROOT`, `HF_HOME`, plus `XDNA_HOME`.
 
 The obvious refactor — one `XDNA_` namespace, one config module, all readers
 migrated — would require editing frozen files (ADR-0001 forbids it) and would also

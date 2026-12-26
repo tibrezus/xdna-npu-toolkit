@@ -124,3 +124,16 @@ def resolve(model: str) -> ModelSpec:
         alias=model, hf_id=model, dim=0, max_seq=512,
         pooling="mean", normalize=True, npu=None,
     )
+
+
+def all_specs() -> dict[str, ModelSpec]:
+    """Static REGISTRY plus compiled-family manifests, static aliases winning.
+
+    One view for `list`, `info`, and `GET /v1/models`; `resolve()` follows the
+    same precedence (a static alias wins over a manifest entry with that name).
+    """
+    from .compile import compiled_specs
+    specs = dict(REGISTRY)
+    for alias, spec in compiled_specs().items():
+        specs.setdefault(alias, spec)
+    return specs

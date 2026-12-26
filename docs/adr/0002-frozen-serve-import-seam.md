@@ -25,13 +25,13 @@ if FROZEN_SERVE_DIR not in sys.path:
 current by hand when #92 moved the seam. Quoting drifts silently; a real
 `file#token` citation above is what the checker guards.)
 
-Six lazy imports depend on it (`bf16_backend`, `forward_bf16` ×2, `qwen_forward`
-×4 names, `qwen_backend`), all inside function bodies. A **second** consumer is
-invisible in the dependency graph: `tests/test_engine.py#test_qwen_weights_resolver_precedence` does a bare
-`import qwen_forward` and resolves only because importing `engine.backends` already
-mutated `sys.path`. A test whose imports depend on another module's import order
-is a latent failure: reorder the test file and it becomes an `ImportError` with
-no connection to the change that caused it.
+Five lazy import statements resolving nine names depend on it (`bf16_backend`,
+`forward_bf16` ×2, `qwen_backend`, `qwen_forward` ×4, and `fast_kernel` added
+in #175), all inside function bodies in `engine/backends.py`. The test consumer
+no longer relies on import order: `tests/test_engine.py#test_qwen_weights_resolver_precedence`
+imports `engine._frozen_seam` at its use site (measured: a bare
+`import qwen_forward` in a fresh interpreter fails with `No module named
+'qwen_forward'`).
 
 `pyproject.toml` already declares `packages = ["xdna_npu", "engine", "serve"]`,
 so `serve` is nominally an installed package and the clean form
@@ -66,8 +66,9 @@ puncturing for one import line. Revisit if a future decision lifts the freeze.
 
 - The coupling becomes **declarable**: `grep -rn _frozen_seam engine/` finds the
   one consumer site, and `grep -rn "serve" engine/*.py` should find no other
-  `sys.path` manipulation. Today there were seven lazy frozen imports plus one
-  accidental one in the tests, discoverable only by reading `backends.py`.
+  `sys.path` manipulation. Today the five lazy frozen import statements (nine
+  names) sit in `engine/backends.py`, and the test imports `_frozen_seam` at its
+  use site rather than inheriting the path from another module.
 - `engine` must not gain new bare-name frozen imports that bypass the seam;
   reviewers check against this ADR. `tests/test_engine.py` now declares the
   dependency at the use site rather than relying on the module's import order

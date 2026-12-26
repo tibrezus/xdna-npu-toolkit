@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
-from .models import REGISTRY, resolve
+from .models import all_specs, resolve
 from .auto import AutoBackend
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
                         compile_requested, npu_device_node)
@@ -244,11 +244,10 @@ def cmd_compile(args):
 
 
 def cmd_list(args):
-    from .compile import compiled_specs
     print(f"{'alias':<14} {'hf_id':<46} {'dim':>5} {'pool':<11} {'NPU':<5}")
     print("-" * 84)
     npu_ok = npu_available()
-    for s in [*REGISTRY.values(), *compiled_specs().values()]:
+    for s in all_specs().values():
         npu_state = (s.npu or "-")
         if s.npu and not npu_ok:
             npu_state += " (no device)"
@@ -297,7 +296,7 @@ def cmd_info(args):
     print(f"  kernels      : {_c(ks, ks_col)}")
     print()
     print("  compiled NPU models:")
-    for s in REGISTRY.values():
+    for s in all_specs().values():
         if s.npu:
             print(f"    - {s.alias:<12} (adapter: {s.npu})  {_c('ready', GREEN) if present else _c('device missing', YELLOW)}")
     print()

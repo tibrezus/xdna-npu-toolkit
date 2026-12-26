@@ -18,7 +18,7 @@ readme = "README.md"
 # use argparse.BooleanOptionalAction (3.9+) unconditionally, so `xdna-embed
 # --help` raised AttributeError on 3.8. Nothing is gained by a floor nobody
 # can install under, so the raise IS the root-cause fix, not a workaround.
-# Scope: the 18 modules of engine/ + xdna_npu/ -- the packages this repo
+# Scope: the 33 Python modules of engine/ + xdna_npu/ -- the packages this repo
 # authors and this claim describes. serve/ ships in the wheel too but is
 # frozen measurement provenance (ADR-0001): it may not be rewritten, so its
 # syntax floor can be neither claimed nor fixed here -- excluded for that

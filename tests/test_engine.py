@@ -560,12 +560,42 @@ def test_unloadable_model_returns_503(http_server, monkeypatch):
     assert _post(http_server, {"input": "x"})[0] == 503
 
 
+def _write_compiled_family(root, alias="org/bert-base"):
+    from engine.compile import geometry_from_config, write_manifest
+    geom = geometry_from_config({
+        "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
+        "num_attention_heads": 12, "num_hidden_layers": 12, "vocab_size": 30522,
+        "max_position_embeddings": 512})
+    write_manifest({
+        "family": geom.family, "M": 4096, "batch": 64, "max_seq": 64,
+        "hidden": geom.hidden, "intermediate": geom.intermediate,
+        "shapes": [{"name": s.name, "K": s.K, "N": s.N,
+                    "xclbin": f"{s.name}.xclbin", "insts": f"{s.name}.insts.bin",
+                    "xclbin_bytes": 10, "insts_bytes": 4, "xclbin_sha256": "0" * 64}
+                   for s in geom.shapes],
+        "models": [geom.model_entry(alias, alias)],
+    }, root / geom.family / "manifest.json")
+    return geom
+
+
 def test_models_endpoint(http_server):
     http_server.request("GET", "/v1/models")
     out = json.loads(http_server.getresponse().read())
     assert {m["id"] for m in out["data"]} >= {"minilm", "qwen3-0.6b"}
     assert all(m["npu"] is False for m in out["data"]), "NPU device faked absent"
     assert all(m["gpu"] is True for m in out["data"]), "accelerator faked present"
+
+
+def test_models_endpoint_lists_a_compiled_family_model(http_server, monkeypatch, tmp_path):
+    """GET /v1/models advertises compiled-family manifests too, not only REGISTRY."""
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    _write_compiled_family(tmp_path)
+    http_server.request("GET", "/v1/models")
+    out = json.loads(http_server.getresponse().read())
+    row = [m for m in out["data"] if m["id"] == "org/bert-base"]
+    assert row, out
+    assert row[0]["object"] == "model" and row[0]["dim"] == 768
+    assert row[0]["pooling"] == "mean" and row[0]["npu"] is False
 
 
 def test_health_and_metrics(http_server):
