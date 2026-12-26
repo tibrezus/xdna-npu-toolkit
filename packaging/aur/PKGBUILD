@@ -20,9 +20,10 @@ optdepends=(
 )
 makedepends=('python-build' 'python-installer' 'python-wheel')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# AUR release checksums are filled from the published tarball at tagging time;
-# the repo cannot contain the checksum of an artifact that does not exist yet.
-sha256sums=('SKIP')
+# v0.1.0 published tag tarball checksum. A future version bump leaves
+# sha256sums=('SKIP') until its tag exists, then fills it from the published
+# tarball (see RELEASING.md).
+sha256sums=('53fbb0c3ea0258e299165448406e389992dd7a3a00d0ea771626134367f19ddb')
 
 build() {
   cd "$pkgname-$pkgver"
