@@ -1,0 +1,52 @@
+[Unit]
+Description=xdna-embed OpenAI-compatible embedding server
+Documentation=https://github.com/tibrezus/xdna-npu-toolkit/blob/main/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xdna-embed
+Group=xdna-embed
+# Edit /etc/xdna-embed/env (template: deploy/systemd/xdna-embed.env.example).
+# The leading '-' makes the file optional; the Environment= line below sets
+# the defaults every ${...} in ExecStart expects.
+Environment=XDNA_EMBED_MODEL=minilm XDNA_EMBED_BACKEND=npu XDNA_EMBED_MODELS=minilm XDNA_EMBED_HOST=127.0.0.1 XDNA_EMBED_PORT=8080 XDNA_EMBED_LOG_LEVEL=info XDNA_EMBED_LOG_FORMAT=json
+EnvironmentFile=-/etc/xdna-embed/env
+# CacheDirectory/StateDirectory create these writable directories owned by the
+# service user; ProtectSystem=strict makes the rest of the host read-only.
+CacheDirectory=xdna-embed
+StateDirectory=xdna-embed
+Environment=XDG_CACHE_HOME=/var/cache/xdna-embed HF_HOME=/var/cache/xdna-embed/huggingface HOME=/var/lib/xdna-embed
+ExecStart=/usr/local/bin/xdna-embed server -m ${XDNA_EMBED_MODEL} -b ${XDNA_EMBED_BACKEND} --host ${XDNA_EMBED_HOST} --port ${XDNA_EMBED_PORT} --models ${XDNA_EMBED_MODELS} --log-level ${XDNA_EMBED_LOG_LEVEL} --log-format ${XDNA_EMBED_LOG_FORMAT}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+# Hardening. /dev/accel/accel0 stays a host device; only that node is allowed.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+DeviceAllow=/dev/accel/accel0 rw
+
+[Install]
+WantedBy=multi-user.target

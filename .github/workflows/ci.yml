@@ -50,7 +50,7 @@ jobs:
           python-version: "3.12"
       # The engine tests need torch. CPU-only wheel index: these runners have
       # no GPU, and GPU workloads are CI-only by policy anyway.
-      - run: pip install --upgrade ".[serve]" pytest openai --extra-index-url https://download.pytorch.org/whl/cpu
+      - run: pip install --upgrade ".[serve]" pytest openai jsonschema --extra-index-url https://download.pytorch.org/whl/cpu
       # Case-1 safety (#111) -- the mechanism is MEASURED, and it is exactly
       # this invocation shape: `python -m pytest` run from the CHECKOUT ROOT.
       # The -m form is load-bearing: it puts the checkout (sys.path[0] == '')
@@ -70,7 +70,7 @@ jobs:
       # `engine/cli.py` (the shipped `xdna-embed` layer, at 52 % on this tree --
       # 109 of 229 statements unexecuted, measured with the same command before
       # this change; it read 48 % on the older tree #119 was filed against).
-      # TOTAL is now 97.39 % (3512 of 3606 stmts), re-measured with this exact
+      # TOTAL is now 97.40 % (3560 of 3655 stmts), re-measured with this exact
       # command ON the rebased tree that carries it: the denominator moves with
       # every PR that adds production code, so a floor drafted on an older tree
       # is already stale when it lands (that is how 79 drifted 2.4 pt). That
@@ -82,7 +82,8 @@ jobs:
       # raw total exits 0 (the exit gate compares coverage's ROUNDED total) while
       # the banner prints "not reached" in the same green step, so a literal must
       # agree with BOTH comparators (mechanics (c) and (b), measured below). This
-      # tree's raw quotient is 97.39323, hence the literal 97.39. The agreement
+      # tree's raw quotient is 97.40082; truncation gives 97.40, which ends in a
+      # trailing zero and steps down to the literal 97.39. The agreement
       # between the measurement line, the literal and the prose homes is ENFORCED,
       # not aspirational -- see
       # tests/test_agent_declared_commands.py::
@@ -186,7 +187,7 @@ jobs:
           # ModuleNotFoundError: setuptools (the 3.12 job gets them from pip's
           # own bootstrap, which uv venvs do not have).
           uv pip install --upgrade --python "$RUNNER_TEMP/floor-venv/bin/python" setuptools wheel
-          uv pip install --upgrade --python "$RUNNER_TEMP/floor-venv/bin/python" ".[serve]" pytest --extra-index-url https://download.pytorch.org/whl/cpu
+          uv pip install --upgrade --python "$RUNNER_TEMP/floor-venv/bin/python" ".[serve]" pytest jsonschema --extra-index-url https://download.pytorch.org/whl/cpu
           # Non-EDITABLE install + `-m pytest` from the checkout root, exactly
           # the test job's shape (#111): sys.path[0] == '' puts the working tree
           # ahead of the installed copy, so this runs THIS checkout's files at

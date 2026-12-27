@@ -1,0 +1,11 @@
+# Example Prometheus scrape config for xdna-embed (#209).
+# Copy into your Prometheus configuration and adjust the target.
+scrape_configs:
+  - job_name: xdna-embed
+    metrics_path: /metrics
+    params:
+      format: ["prometheus"]
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+        labels:
+          service: xdna-embed

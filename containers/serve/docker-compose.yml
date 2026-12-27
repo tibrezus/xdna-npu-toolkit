@@ -1,18 +1,22 @@
-# Ready-made deployment for the embedding server (#178, #208).
+# Ready-made deployment for the embedding server (#178, #208, #209).
 #
-# Pulls the published serving image by default; no host source tree or
-# $HOME/source/NPU mount is required. Prepare the named cache volume once:
+# Published images by default; no host source tree or $HOME/source/NPU mount is
+# required. Named profiles:
+#   embed        -- NPU embedding server (default profile in this file's docs)
+#   diagnostics  -- one-shot xdna-npu probe from the stack image
+#   cpu          -- CPU fallback server (no /dev/accel device)
+#   gpu          -- GPU fallback server (needs a ROCm/CUDA torch image)
+#
+# Prepare the cache volume once:
 #   docker volume create xdna-npu-cache
 #   docker run --rm -v xdna-npu-cache:/cache \
 #     ghcr.io/tibrezus/xdna-embed:0.1.0 xdna-embed prepare minilm
-# Then, from the repo root:
-#   docker compose -f containers/serve/docker-compose.yml up -d
+# Then:
+#   docker compose -f containers/serve/docker-compose.yml --profile embed up -d
 #   curl -fsS 'http://127.0.0.1:8080/health?deep=1'
-#
-# The NPU node stays on the host (`/dev/accel/accel0`, world-writable); the
-# container carries the matched XRT user-space, non-root runtime and engine.
 services:
   xdna-embed:
+    profiles: ["embed"]
     image: ${XDNA_EMBED_IMAGE:-ghcr.io/tibrezus/xdna-embed:0.1.0}
     command:
       - xdna-embed
@@ -27,6 +31,10 @@ services:
       - "8080"
       - --models
       - ${XDNA_EMBED_MODELS:-minilm}
+      - --log-level
+      - ${XDNA_EMBED_LOG_LEVEL:-info}
+      - --log-format
+      - ${XDNA_EMBED_LOG_FORMAT:-json}
     devices:
       - /dev/accel/accel0:/dev/accel/accel0
     ulimits:
@@ -50,6 +58,113 @@ services:
       retries: 3
       start_period: 120s
     restart: unless-stopped
+
+  diagnostics:
+    profiles: ["diagnostics"]
+    image: ${XDNA_STACK_IMAGE:-ghcr.io/tibrezus/xdna-npu-stack:0.1.0}
+    command: ["xdna-npu", "probe", "--json"]
+    devices:
+      - /dev/accel/accel0:/dev/accel/accel0
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      XDG_CACHE_HOME: /cache
+      HF_HOME: /cache/huggingface
+      HOME: /cache
+    volumes:
+      - xdna-npu-cache:/cache
+
+  xdna-embed-cpu:
+    profiles: ["cpu"]
+    image: ${XDNA_EMBED_IMAGE:-ghcr.io/tibrezus/xdna-embed:0.1.0}
+    command:
+      - xdna-embed
+      - server
+      - -m
+      - ${XDNA_EMBED_MODEL:-minilm}
+      - -b
+      - cpu
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --models
+      - ${XDNA_EMBED_MODELS:-minilm}
+      - --log-level
+      - ${XDNA_EMBED_LOG_LEVEL:-info}
+      - --log-format
+      - ${XDNA_EMBED_LOG_FORMAT:-json}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      XDG_CACHE_HOME: /cache
+      HF_HOME: /cache/huggingface
+      HOME: /cache
+    volumes:
+      - xdna-npu-cache:/cache
+    ports:
+      - "127.0.0.1:${XDNA_CPU_PORT:-8081}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health?deep=1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+
+  xdna-embed-gpu:
+    profiles: ["gpu"]
+    image: ${XDNA_EMBED_GPU_IMAGE:-ghcr.io/tibrezus/xdna-embed:0.1.0}
+    command:
+      - xdna-embed
+      - server
+      - -m
+      - ${XDNA_EMBED_MODEL:-minilm}
+      - -b
+      - gpu
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --models
+      - ${XDNA_EMBED_MODELS:-minilm}
+      - --log-level
+      - ${XDNA_EMBED_LOG_LEVEL:-info}
+      - --log-format
+      - ${XDNA_EMBED_LOG_FORMAT:-json}
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      XDG_CACHE_HOME: /cache
+      HF_HOME: /cache/huggingface
+      HOME: /cache
+    volumes:
+      - xdna-npu-cache:/cache
+    ports:
+      - "127.0.0.1:${XDNA_GPU_PORT:-8082}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health?deep=1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+
 volumes:
   xdna-npu-cache:
     name: xdna-npu-cache

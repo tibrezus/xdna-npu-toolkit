@@ -7,7 +7,8 @@ Endpoints:
                            "top_n":N?,"return_documents":bool?}  -> {"results":[...]}
                            bi-encoder cosine (engine/embeddings.py#handle_rerank)
     GET  /v1/models       -> registered models (with NPU-availability flags)
-    GET  /health[?deep=1] -> shallow ok, or deep (runs a probe embed)
+    GET  /health[?deep=1] -> liveness ("ok") or deep probe (runs a probe embed)
+    GET  /readyz          -> readiness probe (same deep check as /health?deep=1)
     GET  /metrics         -> request/text/error counts, latency, avg batch, per-backend
                              (JSON; `?format=prometheus` or `Accept: text/plain`
                              returns Prometheus text exposition format, engine/prometheus.py)
@@ -52,6 +53,53 @@ from .models import all_specs, resolve
 DEFAULT_MAX_BATCH = NPU_BATCH     # one NPU forward; CPU benefits too. Derived
 # from engine.npu_geometry.NPU_COMPILED_M -- do not restate a literal here (#81).
 DEFAULT_BATCH_WINDOW_MS = 5.0   # coalesce window; 0 = no batching (still serialised)
+LOG_LEVELS = {"debug": 10, "info": 20, "warning": 30, "error": 40}
+LOG_FORMATS = ("text", "json")
+
+
+# ─── structured logging (#209) ──────────────────────────────────────────────
+
+class ServerLog:
+    """Small stderr logger with text/json formats and a level threshold.
+
+    Kept dependency-free so the stdlib-only diagnostics package shape stays
+    intact and tests can inject a stream. Fields are JSON-native values.
+    """
+
+    def __init__(self, level: str = "info", format: str = "text", stream=None):
+        if level not in LOG_LEVELS:
+            raise ValueError(f"unknown log level {level!r}; choose from {sorted(LOG_LEVELS)}")
+        if format not in LOG_FORMATS:
+            raise ValueError(f"unknown log format {format!r}; choose from {LOG_FORMATS}")
+        self.level = level
+        self.format = format
+        self.stream = stream if stream is not None else sys.stderr
+        self._threshold = LOG_LEVELS[level]
+        self._lock = threading.Lock()
+
+    def log(self, level: str, event: str, message: str = "", **fields):
+        if LOG_LEVELS[level] < self._threshold:
+            return
+        if self.format == "json":
+            record = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "level": level,
+                "event": event,
+            }
+            if message:
+                record["message"] = message
+            record.update(fields)
+            line = json.dumps(record, sort_keys=True)
+        else:
+            extra = " ".join(f"{k}={v}" for k, v in sorted(fields.items()))
+            line = f"[{level}] {event}"
+            if message:
+                line += f": {message}"
+            if extra:
+                line += f" {extra}"
+        with self._lock:
+            self.stream.write(line + "\n")
+            self.stream.flush()
 
 
 # ─── metrics ─────────────────────────────────────────────────────────────────
@@ -112,12 +160,13 @@ class BatchWorker:
     """
 
     def __init__(self, eng: EmbedBackend, metrics: Metrics,
-                 max_batch: int, window_ms: float, name: str):
+                 max_batch: int, window_ms: float, name: str, log=None):
         self.eng = eng
         self.metrics = metrics
         self.max_batch = max_batch
         self.window_ms = window_ms
         self.name = name
+        self.log = log if log is not None else ServerLog()
         self.q: Queue = Queue()
         self._stop = False
         self.thread = threading.Thread(target=self._loop, name=f"worker-{name}", daemon=True)
@@ -175,6 +224,8 @@ class BatchWorker:
                 vecs = self.eng.embed(all_texts)
                 ms = (time.monotonic() - t0) * 1000
                 self.metrics.observe(len(all_texts), ms, ok=True)
+                self.log.log("debug", "batch.done", texts=len(all_texts),
+                             ms=round(ms, 2), worker=self.name)
             # blind: one poisoned batch must not kill the worker thread;
             # the exception is TRANSPORTED to each awaiting caller via
             # fut.set_exception, not swallowed
@@ -183,7 +234,7 @@ class BatchWorker:
                 for _, fut in items:
                     if fut is not None:
                         fut.set_exception(e)
-                sys.stderr.write(f"[worker:{self.name}] batch failed: {e}\n")
+                self.log.log("error", "batch.failed", str(e), worker=self.name)
                 continue
             # split results back to each request's future: (slice, batch size).
             # The batch size travels IN the future's result; it used to be an
@@ -200,13 +251,14 @@ class EnginePool:
     """Lazily builds + caches one BatchWorker per (alias, backend)."""
 
     def __init__(self, default_alias, default_backend, max_batch, window_ms,
-                 use_compile: bool | None = None):
+                 use_compile: bool | None = None, log=None):
         self.default_alias = default_alias
         self.default_backend = default_backend
         self.max_batch = max_batch
         self.window_ms = window_ms
         self.use_compile = bool(use_compile if use_compile is not None
                                  else compile_requested())
+        self.log = log if log is not None else ServerLog()
         self.metrics = Metrics()
         self._workers: dict[tuple, BatchWorker] = {}
         self._specs: dict[tuple, object] = {}
@@ -227,10 +279,10 @@ class EnginePool:
             eng.warmup()
             self._workers[key] = BatchWorker(
                 eng, self.metrics, self.max_batch, self.window_ms,
-                name=f"{alias}:{backend}")
+                name=f"{alias}:{backend}", log=self.log)
             self._specs[key] = spec
-            sys.stderr.write(
-                f"[pool] loaded {alias} ({backend}) -> worker started\n")
+            self.log.log("info", "pool.loaded", f"{alias} ({backend})",
+                         model=alias, backend=backend)
             return self._workers[key], spec
 
     def running(self) -> list[tuple[str, str]]:
@@ -266,15 +318,33 @@ def _err(h, code, msg, etype="invalid_request_error"):
     _send(h, code, {"error": {"message": msg, "type": etype, "code": code}})
 
 
-def make_handler(pool: EnginePool, max_items: int, max_chars: int):
+def _deep_probe(pool: EnginePool) -> str | None:
+    """Run the default model/backend probe; return an error string or None.
+
+    One home for the deep health check shared by /health?deep=1 and /readyz.
+    """
+    try:
+        w, _ = pool.get(pool.default_alias, pool.default_backend)
+        w.submit(["health probe"])
+        return None
+    # blind: a deep health probe runs arbitrary backend code;
+    # any failure IS the "degraded"/"unready" answer, with the reason
+    # preserved in the 503 body
+    except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
+        return str(e)
+
+
+def make_handler(pool: EnginePool, max_items: int, max_chars: int, log=None):
     limits = Limits(max_items=max_items, max_chars=max_chars)
+    logger = log if log is not None else getattr(pool, "log", None) or ServerLog()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "xdna-embed/0.1"
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
-            sys.stderr.write(f"[http] {self.address_string()} {fmt % args}\n")
+            logger.log("info", "http.request", fmt % args,
+                       client=self.address_string())
 
         def _read_json(self):
             try:
@@ -299,17 +369,17 @@ def make_handler(pool: EnginePool, max_items: int, max_chars: int):
                 deep = "deep=1" in qs or "deep=true" in qs
                 if not deep:
                     return _send(self, 200, {"status": "ok"})
-                # deep: probe the default backend end-to-end
-                try:
-                    w, _ = pool.get(pool.default_alias, pool.default_backend)
-                    w.submit(["health probe"])
+                err = _deep_probe(pool)
+                if err is None:
                     return _send(self, 200, {"status": "ok", "deep": True,
                                              "model": pool.default_alias})
-                # blind: a deep health probe runs arbitrary backend code;
-                # any failure IS the "degraded" answer, with the reason
-                # preserved in the 503 body
-                except Exception as e:  # noqa: BLE001 -- the `# blind:` block above states WHY the catch is broad; tests/test_blind_handlers.py pins that this handler RECORDS the reason rather than silencing it
-                    return _send(self, 503, {"status": "degraded", "error": str(e)})
+                return _send(self, 503, {"status": "degraded", "error": err})
+            if path == "/readyz":
+                err = _deep_probe(pool)
+                if err is None:
+                    return _send(self, 200, {"status": "ready",
+                                             "model": pool.default_alias})
+                return _send(self, 503, {"status": "unready", "error": err})
             if path == "/metrics":
                 snap = pool.metrics.snapshot()
                 workers = pool.running()
@@ -394,10 +464,12 @@ def serve(host: str, port: int, alias: str, backend: str,
           max_items: int = DEFAULT_MAX_INPUT_ITEMS,
           max_chars: int = DEFAULT_MAX_TEXT_CHARS,
           use_compile: bool | None = None,
-          extra_models: list[str] | None = None):
-    pool = EnginePool(alias, backend, max_batch, window_ms, use_compile)
+          extra_models: list[str] | None = None,
+          log_level: str = "info", log_format: str = "text"):
+    log = ServerLog(level=log_level, format=log_format)
+    pool = EnginePool(alias, backend, max_batch, window_ms, use_compile, log=log)
     warmed = warm_models(pool, alias, extra_models)
-    Handler = make_handler(pool, max_items, max_chars)
+    Handler = make_handler(pool, max_items, max_chars, log=log)
     httpd = ThreadingHTTPServer((host, port), Handler)
 
     shutting = {"v": False}
@@ -406,30 +478,21 @@ def serve(host: str, port: int, alias: str, backend: str,
         if shutting["v"]:
             return
         shutting["v"] = True
-        sys.stderr.write(f"\n[server] caught signal {signum}; draining workers...\n")
+        log.log("info", "server.signal", f"caught signal {signum}; draining workers",
+                signal=signum)
         pool.stop_all()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, _shutdown)
 
-    sys.stderr.write(
-        f"\n  xdna-embed server\n"
-        f"  ────────────────────────────────────────────────\n"
-        f"  model    : {alias}   (override per-request: \"model\")\n"
-        f"  warmed   : {', '.join(warmed) if warmed else '-'}\n"
-        f"  backend  : {backend} (override per-request: \"backend\")\n"
-        f"  batching : max_batch={max_batch}, window={window_ms}ms\n"
-        f"  forward  : {'compiled (torch.compile reduce-overhead; ~8s cold)' if pool.use_compile else 'eager'}\n"
-        f"  limits   : {max_items} texts/req, {max_chars} chars/text\n"
-        f"  listen   : http://{host}:{port}\n\n"
-        f"  curl -X POST http://{host}:{port}/v1/embeddings \\\n"
-        f"    -H 'Content-Type: application/json' \\\n"
-        f"    -d '{{\"model\":\"{alias}\",\"input\":\"hello world\"}}'\n\n"
-        f"  GET /health?deep=1   /metrics   /v1/models\n\n")
+    log.log("info", "server.start", f"http://{host}:{port}",
+            model=alias, backend=backend, warmed=warmed, max_batch=max_batch,
+            window_ms=window_ms, use_compile=pool.use_compile,
+            max_items=max_items, max_chars=max_chars)
     try:
         httpd.serve_forever()
     finally:
         pool.stop_all()
         httpd.server_close()
-        sys.stderr.write("[server] stopped\n")
+        log.log("info", "server.stopped")

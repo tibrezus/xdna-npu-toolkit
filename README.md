@@ -245,6 +245,13 @@ xdna-embed selftest -m minilm       # tiny CPU-vs-NPU cosine/latency check
 is idempotent and verifies artifact SHA-256 digests; `doctor` exits 0 when
 healthy, 1 on device-stack failures, 2 on missing model artifacts.
 
+Production deployment presets are documented in
+[`docs/deployment.md`](docs/deployment.md): systemd units, compose profiles
+(`embed`/`diagnostics`/`cpu`/`gpu`), reverse-proxy TLS/auth patterns,
+`/health` liveness vs `/readyz` readiness, structured JSON logging, the
+OpenAPI 3.1 schema at [`docs/openapi.yaml`](docs/openapi.yaml), and a
+Prometheus scrape config + Grafana dashboard under `deploy/monitoring/`.
+
 `--compile` / `--no-compile` (on `embed`, `server`, `bench`) select the accelerator's
 fused `torch.compile` forward: ~1.6x at batch >= 8, at a one-off 8.1 s cold compile, so
 it is opt-in and `--no-compile` overrides a global `XDNA_TORCH_COMPILE=1`. `GET /v1/models`
