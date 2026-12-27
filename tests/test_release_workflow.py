@@ -84,22 +84,31 @@ def test_release_workflow_trigger_is_tag_only_and_least_privilege():
 
 def test_release_jobs_have_exact_least_privilege_permissions():
     jobs = _wf()["jobs"]
-    assert set(jobs) == {"build", "publish-pypi", "publish-github-release",
-                         "publish-container", "publish-runtime"}
+    assert set(jobs) == {"build", "clean-install", "publish-pypi",
+                         "publish-github-release", "publish-container",
+                         "publish-runtime", "smoke-containers"}
     assert jobs["build"]["permissions"] == {
         "contents": "read", "id-token": "write", "attestations": "write"}
+    assert jobs["clean-install"]["permissions"] == {"contents": "read"}
     assert jobs["publish-pypi"]["permissions"] == {"id-token": "write"}
     assert jobs["publish-github-release"]["permissions"] == {"contents": "write"}
     assert jobs["publish-container"]["permissions"] == {
         "contents": "read", "packages": "write"}
     assert jobs["publish-runtime"]["permissions"] == {
         "contents": "read", "packages": "write"}
-    assert jobs["publish-pypi"]["needs"] == "build"
+    assert jobs["smoke-containers"]["permissions"] == {
+        "contents": "read", "packages": "read"}
+    assert jobs["clean-install"]["needs"] == "build"
+    assert jobs["publish-pypi"]["needs"] == ["build", "clean-install"]
     # GitHub Release and GHCR publish only after the PyPI upload succeeded, so
     # a failed PyPI job never leaves an announced release whose files are absent.
-    for name in ("publish-github-release", "publish-container", "publish-runtime"):
+    for name in ("publish-container", "publish-runtime"):
         assert jobs[name]["needs"] == ["build", "publish-pypi"], (
             f"{name} must wait for build + publish-pypi")
+    assert jobs["smoke-containers"]["needs"] == [
+        "build", "publish-pypi", "publish-runtime"]
+    assert jobs["publish-github-release"]["needs"] == [
+        "build", "publish-pypi", "publish-runtime", "smoke-containers"]
     for name, job in jobs.items():
         assert job["runs-on"] == "ubuntu-latest", f"{name}: use isolated hosted runners"
         assert job.get("timeout-minutes"), f"{name}: missing timeout-minutes"
@@ -301,6 +310,57 @@ def test_runtime_images_matrix_pins_coordinates_tags_provenance_sbom_and_smoke()
     assert by_repo["actions/checkout"][0]["with"]["persist-credentials"] is False
 
 
+def test_clean_install_matrix_covers_diagnostics_and_engine_extras():
+    job = _wf()["jobs"]["clean-install"]
+    matrix = job["strategy"]["matrix"]["include"]
+    diagnostics = {item["python"] for item in matrix if item["extras"] == ""}
+    engine = {item["python"] for item in matrix if item["extras"] == "[serve]"}
+    assert diagnostics == {"3.9", "3.10", "3.11", "3.12", "3.13"}
+    assert engine == {"3.9", "3.12", "3.13"}
+    assert job["strategy"]["fail-fast"] is False
+    downloads = [s for s in job["steps"]
+                 if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert downloads and downloads[0]["with"]["name"] == "python-dist"
+    assert any(s.get("uses", "").startswith("actions/setup-python@")
+               for s in job["steps"])
+    run = _run_text(job)
+    for needle in (
+        "python -m venv", "pip install --upgrade",
+        "wheel=$(ls dist/*.whl)", "\"${wheel}${EXTRAS}\"",
+        "xdna\" --version", "xdna-npu\" --version",
+        "xdna\" diagnostics --output", "xdna-npu-diagnostics/1",
+        "xdna-embed\" --version",
+    ):
+        assert needle in run, f"clean-install step missing {needle!r}"
+    # the wheel artifact comes from build and no token/secret is referenced
+    job_yaml = yaml.safe_dump(job)
+    assert "secrets." not in job_yaml and "password" not in job_yaml
+
+
+def test_container_startup_smoke_job_pulls_by_digest_and_checks_health():
+    job = _wf()["jobs"]["smoke-containers"]
+    dl = [s for s in job["steps"]
+          if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert {s["with"]["name"] for s in dl} == {
+        "image-digest-xdna-npu-stack", "image-digest-xdna-embed"}
+    login = [s for s in job["steps"]
+             if s.get("uses", "").startswith("docker/login-action@")]
+    assert login and login[0]["with"]["registry"] == "ghcr.io"
+    run = _run_text(job)
+    for needle in (
+        "stack_ref=$(cat stack/image-digest-xdna-npu-stack.txt)",
+        "embed_ref=$(cat embed/image-digest-xdna-embed.txt)",
+        'docker run --rm "$stack_ref" xdna-npu --version',
+        'docker run --rm -d --name "$name"',
+        "xdna-embed server -m minilm -b cpu --host 0.0.0.0 --port 8080",
+        "curl -fsS http://127.0.0.1:18080/health",
+        "if curl -fsS http://127.0.0.1:18080/health; then ok=1; break; fi",
+        'test "$ok" = 1',
+        "trap 'docker logs",
+    ):
+        assert needle in run, f"smoke-containers step missing {needle!r}"
+
+
 def test_verify_release_accepts_the_current_version_on_the_repo():
     from xdna_npu import __version__
     assert vr.check_release(ROOT, f"v{__version__}") == []
@@ -317,6 +377,8 @@ def test_verify_release_rejects_tag_version_and_pyproject_drift(tmp_path):
     (root / "xdna_npu").mkdir()
     (root / "xdna_npu" / "__init__.py").write_text(
         '__version__ = "0.1.0"\n', encoding="utf-8")
+    (root / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [0.1.0] - 2026-12-26\n", encoding="utf-8")
     good_pyproject = (
         '[project]\nname = "xdna-npu-toolkit"\ndynamic = ["version"]\n\n'
         '[tool.setuptools.dynamic]\n'
@@ -363,6 +425,26 @@ def test_verify_release_rejects_tag_version_and_pyproject_drift(tmp_path):
         capture_output=True, text=True, timeout=30)
     assert proc.returncode == 1
     assert "release check:" in proc.stderr
+
+
+def test_verify_release_requires_a_changelog_section_for_the_version(tmp_path):
+    root = tmp_path
+    (root / "xdna_npu").mkdir()
+    (root / "xdna_npu" / "__init__.py").write_text(
+        '__version__ = "0.1.0"\n', encoding="utf-8")
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "xdna-npu-toolkit"\ndynamic = ["version"]\n\n'
+        '[tool.setuptools.dynamic]\n'
+        'version = {attr = "xdna_npu.__version__"}\n', encoding="utf-8")
+    probs = vr.check_release(root, "v0.1.0")
+    assert any("CHANGELOG.md is missing" in p for p in probs), probs
+    (root / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [0.1.0] - 2026-12-26\n", encoding="utf-8")
+    assert vr.check_release(root, "v0.1.0") == []
+    (root / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [0.2.0] - 2027-01-01\n", encoding="utf-8")
+    probs = vr.check_release(root, "v0.1.0")
+    assert any("no '## [0.1.0]' section" in p for p in probs), probs
 
 
 def test_releasing_docs_cover_setup_procedure_verification_and_rollback():

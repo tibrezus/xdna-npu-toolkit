@@ -180,7 +180,10 @@ homes.
 Release, and pushes `ghcr.io/<owner>/xdna-npu-cli`, `xdna-npu-stack` and
 `xdna-embed` with OCI provenance, SBOM and immutable version/digest references.
 See [`RELEASING.md`](RELEASING.md) for the one-time PyPI/Environment setup,
-cutting a release, verification commands, and rollback.
+cutting a release, verification commands, and rollback. Project governance:
+[`CHANGELOG.md`](CHANGELOG.md) (release notes, verified for every tag),
+[`SECURITY.md`](SECURITY.md) (reporting + scheduled pip-audit/Trivy scanning),
+and [`CONTRIBUTING.md`](CONTRIBUTING.md) (branch-based workflow and local checks).
 
 ## Example output
 

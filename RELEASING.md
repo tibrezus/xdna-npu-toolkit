@@ -29,9 +29,15 @@ Merge that PR only when CI is green. Tags are created **on the merged commit on
 ## Release workflow (what a tag push runs)
 
 1. **Validate** — `scripts/verify_release.py "$TAG"` requires the tag to match
-   `v<xdna_npu.__version__>` and pyproject to derive its version from that
-   single home. The tag commit must be an ancestor of `origin/main`
+   `v<xdna_npu.__version__>`, pyproject to derive its version from that
+   single home, and `CHANGELOG.md` to carry a `## [<version>]` release-notes
+   section. The tag commit must be an ancestor of `origin/main`
    (`git merge-base --is-ancestor HEAD FETCH_HEAD`).
+   The `clean-install` matrix then installs the built wheel in clean venvs on
+   the supported Python range (diagnostics on 3.9–3.13, `[serve]` extras on
+   3.9/3.12/3.13) before PyPI publishing; `smoke-containers` boots the
+   published serving image and checks `/health` before the GitHub Release is
+   created.
 2. **Build once, verify, attest** — `python -m build` creates the sdist and
    wheel; `twine check --strict` validates metadata/README; a clean venv
    installs the wheel and smokes `xdna-npu --version` / `xdna-npu --help`; the
@@ -87,6 +93,10 @@ These are repository/PyPI settings, not files in this repo:
    first release, link the `xdna-npu-cli`, `xdna-npu-stack` and `xdna-embed`
    packages to this repository and set their visibility to public (or leave
    private for internal use).
+5. **Scheduled security checks** — `.github/workflows/security.yml` runs
+   `pip-audit` and Trivy image scans every Monday at 03:17 UTC (and on
+   `workflow_dispatch`); `.github/dependabot.yml` opens weekly dependency PRs.
+   Documented in [`SECURITY.md`](SECURITY.md).
 
 ## Cutting a release
 
@@ -119,6 +129,11 @@ gh attestation verify xdna_npu_toolkit-0.1.0-py3-none-any.whl \
 # PyPI install (PyPI publishes the PEP 740 attestation beside each file)
 python -m pip install --upgrade 'xdna-npu-toolkit==0.1.0'
 xdna-npu --version
+
+# Post-release verification (also run by .github/workflows/post-release.yml
+# on release: published): PyPI clean install, GitHub assets + SHA256SUMS and
+# GHCR immutable tag digests.
+python scripts/verify_published_release.py 0.1.0 --with-engine
 
 # GHCR images (OCI provenance/SBOM attestations are attached to the image index)
 docker pull ghcr.io/tibrezus/xdna-npu-cli:0.1.0

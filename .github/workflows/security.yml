@@ -1,0 +1,76 @@
+name: security
+
+# Scheduled supply-chain checks (#212): pip-audit for the [serve] dependency
+# set and Trivy image scanning for the published NPU images. Also runnable by
+# hand with workflow_dispatch. Dependency update PRs are opened weekly by
+# .github/dependabot.yml; the schedule is documented in SECURITY.md.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pip-audit:
+    name: Audit Python dependencies (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install dependencies and audit
+        run: |
+          set -eux
+          python -m pip install --upgrade pip pip-audit
+          python -m pip install --upgrade ".[serve]" \
+            --extra-index-url https://download.pytorch.org/whl/cpu
+          pip-audit --strict --progress-spinner off
+
+  image-scan:
+    name: Scan ${{ matrix.image }} image (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [xdna-npu-stack, xdna-embed]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve source version
+        id: version
+        run: |
+          version=$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' xdna_npu/__init__.py)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ steps.version.outputs.version }}
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          vuln-type: os,library
