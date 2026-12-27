@@ -1,0 +1,46 @@
+.TH XDNA-NPU 1 "2026" "xdna-npu-toolkit 0.1.0" "User Commands"
+.SH NAME
+xdna\-npu \- AMD XDNA NPU diagnostics (compatibility entry point)
+.SH SYNOPSIS
+\fBxdna\-npu\fR \fICOMMAND\fR [\fIOPTIONS\fR]
+.SH DESCRIPTION
+xdna\-npu is the compatibility entry point; the unified xdna command is the primary surface.
+.SH COMMANDS
+.TP
+\fBdoctor\fR
+full diagnostic + feasibility verdict
+.TP
+\fBdetect\fR
+NPU hardware detection
+.TP
+\fBvalidate\fR
+stack checks (driver/fw/XRT/memlock)
+.TP
+\fBsetup\fR
+guided enablement plan + verified fixes
+.TP
+\fBenable\fR
+apply memlock + power\-mode fixes (needs root)
+.TP
+\fBembed\-check\fR
+probe the AMD VitisAI EP on the XDNA 1 NPU
+.TP
+\fBembed\-setup\fR
+install the AMD VitisAI stack for embeddings
+.TP
+\fBembed\-status\fR
+embedding runner readiness
+.TP
+\fBembed\-export\fR
+export a HF embedding model to ONNX
+.TP
+\fBembed\-run\fR
+run an embedding model (NPU compiled or CPU)
+.TP
+\fBprobe\fR
+live probes + recorded capability facts
+.TP
+\fBstatus\fR
+one\-line machine\-readable status
+.SH SEE ALSO
+.BR xdna (1)

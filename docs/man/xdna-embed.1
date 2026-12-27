@@ -1,0 +1,40 @@
+.TH XDNA-EMBED 1 "2026" "xdna-npu-toolkit 0.1.0" "User Commands"
+.SH NAME
+xdna\-embed \- AMD XDNA NPU embedding engine (compatibility entry point)
+.SH SYNOPSIS
+\fBxdna\-embed\fR \fICOMMAND\fR [\fIOPTIONS\fR]
+.SH DESCRIPTION
+xdna\-embed is the compatibility entry point; the unified xdna command is the primary surface.
+.SH COMMANDS
+.TP
+\fBembed\fR
+embed text(s) and print/store vectors
+.TP
+\fBserver\fR
+OpenAI\-compatible /v1/embeddings + /v1/rerank server
+.TP
+\fBbench\fR
+benchmark backends across batch sizes
+.TP
+\fBcompile\fR
+compile bf16 NPU GEMM kernels for a BERT\-class encoder
+.TP
+\fBlist\fR
+show models + which have NPU kernels
+.TP
+\fBinfo\fR
+show NPU device + backend status
+.TP
+\fBmodels\fR
+show model weights/kernels readiness
+.TP
+\fBprepare\fR
+download/verify model weights and kernels
+.TP
+\fBdoctor\fR
+full diagnostic + feasibility verdict
+.TP
+\fBselftest\fR
+tiny CPU\-vs\-NPU correctness/latency check
+.SH SEE ALSO
+.BR xdna (1)

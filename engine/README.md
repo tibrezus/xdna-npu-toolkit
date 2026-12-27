@@ -5,33 +5,40 @@ the **AMD XDNA1 NPU** (Phoenix, Ryzen 7 7840HS) via the open-source IRON/PEANO
 toolchain, with a CPU fallback that works for **any** HuggingFace model. Think
 `llama-embedding` / `llama-server --embedding`, but for the NPU.
 
+The primary surface is the unified `xdna` CLI (`xdna embed`, `xdna serve`,
+`xdna models`, `xdna model-doctor`, `xdna bench`, …); `xdna-embed` remains the
+unchanged compatibility alias (see [`docs/cli.md`](../docs/cli.md)).
+
 ```bash
 # discover/prepare/verify (weights + compiled kernels)
-xdna-embed models
-xdna-embed prepare minilm
-xdna-embed doctor
-xdna-embed selftest -m minilm
+xdna models
+xdna prepare minilm
+xdna model-doctor
+xdna selftest -m minilm
 
 # one-shot embeddings
-xdna-embed embed -m minilm -b npu "a dog runs in the park"
-xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
+xdna embed -m minilm -b npu "a dog runs in the park"
+xdna embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
 
 # OpenAI-compatible HTTP server
-xdna-embed server -m minilm -b auto --port 8080
+xdna serve -m minilm -b auto --port 8080
 curl -X POST http://127.0.0.1:8080/v1/embeddings \
   -H 'Content-Type: application/json' \
   -d '{"model":"minilm","input":["a dog runs","a puppy sprints"]}'
 
 # compile a BERT-class encoder for the NPU (config -> kernels -> manifest)
-xdna-embed compile google-bert/bert-base-uncased
+xdna compile google-bert/bert-base-uncased
 
 # benchmark / inspect
-xdna-embed bench -m minilm -b all
-xdna-embed bench -m minilm -b gpu --compile   # fused CUDA-graph forward (see "Compile mode")
-xdna-embed bench -m minilm -b all --json --verify   # one machine-readable report + cos vs cpu
-xdna-embed list        # which models have compiled NPU kernels
-xdna-embed info        # NPU device + backend status
+xdna bench -m minilm -b all
+xdna bench -m minilm -b gpu --compile   # fused CUDA-graph forward (see "Compile mode")
+xdna bench -m minilm -b all --json --verify   # one machine-readable report + cos vs cpu
+xdna list              # which models have compiled NPU kernels
+xdna info              # NPU device + backend status
 ```
+
+Legacy equivalents: `xdna-embed models`, `xdna-embed prepare`, `xdna-embed doctor`,
+`xdna-embed embed`, `xdna-embed server`, `xdna-embed bench`, … .
 
 ## Subcommands
 

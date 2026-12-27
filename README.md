@@ -4,8 +4,10 @@
 with it.** The diagnostics are dependency-free (stdlib Python ≥3.9 — the
 project's declared floor; on 3.8 the engine CLI dies at `argparse
 .BooleanOptionalAction`). The bundled
-engine `xdna-embed` needs `pip install '.[serve]'`, plus `pyxrt` and the `mlir-aie`
-(IRON) wheels to run on the NPU itself.
+engine needs `pip install '.[serve]'`, plus `pyxrt` and the `mlir-aie`
+(IRON) wheels to run on the NPU itself. The unified `xdna` command is the
+primary CLI; `xdna-npu` and `xdna-embed` remain compatibility aliases (see
+[`docs/cli.md`](docs/cli.md)).
 
 This toolkit answers the question every Ryzen-AI laptop owner eventually asks:
 *"Can I run LLMs on my NPU on Linux?"* It gives a **machine-specific, evidence-based
@@ -28,22 +30,24 @@ embed-runner, benchmarks) lives in the
 
 | Command | What it does | Needs root? |
 |---|---|---|
-| `xdna-npu doctor` | Full hardware detection + stack validation + feasibility verdict (the main command) | no |
-| `xdna-npu detect` | NPU hardware detection (PCI, driver, firmware, live AIE cols/rows) | no |
-| `xdna-npu validate` | Stack checks (kernel driver, device node, firmware, XRT, plugin, memlock) | no |
-| `xdna-npu setup` | Guided enablement: plans required fixes, asks before root, verifies the result (`--dry-run`, `--yes`, `--json`) | only if fixes needed |
-| `xdna-npu enable` | Install the memlock drop-in + set NPU power mode to performance | **yes** |
-| `xdna-npu embed-check` | Probe whether the AMD VitisAI EP initializes on the XDNA 1 NPU | no |
-| `xdna-npu embed-setup` | Install the AMD VitisAI stack (onnxruntime-vitisai, voe, dynamic-dispatch) | no |
-| `xdna-npu embed-status` | Embedding-runner readiness (NPU stack + custom-op lib) | no |
-| `xdna-npu embed-export` | Export a HF embedding model to ONNX (CPU reference path) | no |
-| `xdna-npu embed-run` | Run an embedding model (NPU compiled, or CPU reference) | no |
-| `xdna-npu probe` | Live probes for this box (device/AIE/firmware/memlock) + recorded capability facts for the detected generation; `--json` says what could not run and why. Matrix: [`docs/capability-matrix.md`](docs/capability-matrix.md) | no |
+| `xdna doctor` | Full hardware detection + stack validation + feasibility verdict (the main command) | no |
+| `xdna detect` | NPU hardware detection (PCI, driver, firmware, live AIE cols/rows) | no |
+| `xdna validate` | Stack checks (kernel driver, device node, firmware, XRT, plugin, memlock) | no |
+| `xdna setup` | Guided enablement: plans required fixes, asks before root, verifies the result (`--dry-run`, `--yes`, `--json`) | only if fixes needed |
+| `xdna enable` | Install the memlock drop-in + set NPU power mode to performance | **yes** |
+| `xdna embed-check` | Probe whether the AMD VitisAI EP initializes on the XDNA 1 NPU | no |
+| `xdna embed-setup` | Install the AMD VitisAI stack (onnxruntime-vitisai, voe, dynamic-dispatch) | no |
+| `xdna embed-status` | Embedding-runner readiness (NPU stack + custom-op lib) | no |
+| `xdna embed-export` | Export a HF embedding model to ONNX (CPU reference path) | no |
+| `xdna embed-run` | Run an embedding model (NPU compiled, or CPU reference) | no |
+| `xdna probe` | Live probes for this box (device/AIE/firmware/memlock) + recorded capability facts for the detected generation; `--json` says what could not run and why. Matrix: [`docs/capability-matrix.md`](docs/capability-matrix.md) | no |
 | Kernel library | Measured kernels (shape, dtype, rate, cos, record evidence) + pinned xclbin artifacts: [`docs/kernel-library.md`](docs/kernel-library.md) | no |
-| `xdna-npu status` | One-line machine-readable status | no |
+| `xdna status` | One-line machine-readable status | no |
 
-Separately, the **engine** ships as its own command — see
-[Run embeddings with `xdna-embed`](#run-embeddings-with-xdna-embed) below.
+The legacy `xdna-npu` commands remain aliases with unchanged behaviour. The
+**engine** commands (`xdna embed`, `xdna serve`, `xdna models`, `xdna prepare`,
+`xdna bench`, …) are the other half of the unified surface — see
+[Run embeddings with `xdna`](#run-embeddings-with-xdna) below.
 
 `doctor`, `detect`, `validate` and `status` issue the `DRM_IOCTL_AMDXDNA_GET_INFO`
 ioctl directly to `/dev/accel/accelN` to read the **live** AIE metadata (columns,
@@ -57,25 +61,25 @@ Install the released package from PyPI in an isolated environment:
 
 ```bash
 pipx install xdna-npu-toolkit   # or: uv tool install xdna-npu-toolkit
-xdna-npu setup
+xdna setup
 ```
 
-`xdna-npu setup` detects the NPU, prints the exact remediation plan (memlock
+`xdna setup` detects the NPU, prints the exact remediation plan (memlock
 drop-in, power mode, or a container recommendation for a mismatched XRT stack),
 asks before any root action, and verifies the post-state (`--dry-run` to inspect
 the plan without changing anything, `--yes` for automation, `--json` for
-machine-readable output).
+machine-readable output). `xdna-npu setup` remains the compatibility alias.
 
 For the embedding engine:
 
 ```bash
 pipx install 'xdna-npu-toolkit[serve]'
-xdna-embed models
+xdna models
 ```
 
 Or use the released-artifact installer (installs the pinned PyPI wheel into an
-isolated venv under `~/.local/share/xdna-npu-toolkit` and writes `xdna-npu` /
-`xdna-embed` shims):
+isolated venv under `~/.local/share/xdna-npu-toolkit` and writes `xdna`,
+`xdna-npu` and `xdna-embed` shims):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tibrezus/xdna-npu-toolkit/main/install.sh | bash
@@ -87,14 +91,14 @@ For **development only**, clone the source and run it directly:
 ```bash
 git clone https://github.com/tibrezus/xdna-npu-toolkit
 cd xdna-npu-toolkit
-python3 -m xdna_npu setup
+python3 -m xdna_npu.unified setup
 ```
 
 ### Packaging (`.deb`, AUR, end-user container)
 
 Three distribution artifacts live under `packaging/` and `containers/`, each
-installing the same two console scripts (`xdna-npu`, `xdna-embed`) declared in
-`pyproject.toml`:
+installing the same three console scripts (`xdna`, `xdna-npu`, `xdna-embed`)
+declared in `pyproject.toml`:
 
 - **`.deb`** — `python3 packaging/deb/build_deb.py` writes
   `dist/xdna-npu-toolkit_<version>_all.deb` with stdlib only (no dpkg-deb
@@ -129,7 +133,7 @@ cutting a release, verification commands, and rollback.
 
 ## Example output
 
-On a **Ryzen 7 7840HS** (XDNA 1, Phoenix) after `sudo xdna-npu enable`:
+On a **Ryzen 7 7840HS** (XDNA 1, Phoenix) after `sudo xdna enable`:
 
 ```
 ── NPU hardware ────────────────────────────────────────────────
@@ -220,30 +224,36 @@ tile (e.g. `gfx1100` on a `gfx1103` box) they break the build instead.
 The NPU stays enabled and ready for classic ONNX vision/NLP workloads once a
 redistributable Phoenix overlay exists.
 
-## Run embeddings with `xdna-embed`
+## Run embeddings with `xdna`
 
 The engine mirrors `llama.cpp`'s surface for sentence embedders
-([engine/README.md](engine/README.md)):
+([engine/README.md](engine/README.md)); `xdna-embed <command>` remains the
+unchanged compatibility alias. Run the engine through the unified CLI:
 
 ```bash
 pip install 'xdna-npu-toolkit[serve]'
-xdna-embed models                   # weights/kernels readiness + exact next command
-xdna-embed prepare minilm           # download/verify weights + published kernels
-xdna-embed doctor                   # device stack vs model-artifact diagnosis
-xdna-embed list                     # registered models + which have NPU kernels
-xdna-embed compile google-bert/bert-base-uncased   # build bf16 NPU kernels for a BERT-class encoder
-xdna-embed embed -m minilm -b npu "a dog runs"
-xdna-embed embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
-xdna-embed server -m minilm -b auto --port 8080   # OpenAI /v1/embeddings + /v1/rerank
-xdna-embed bench -m minilm -b all
-xdna-embed bench -m minilm -b gpu --compile       # fused CUDA-graph forward (0.65 vs 1.04 ms/text at b64)
-xdna-embed bench -m minilm -b gpu --no-compile    # pin eager even if XDNA_TORCH_COMPILE is set globally
-xdna-embed selftest -m minilm       # tiny CPU-vs-NPU cosine/latency check
+xdna models                         # weights/kernels readiness + exact next command
+xdna prepare minilm                 # download/verify weights + published kernels
+xdna model-doctor                   # device stack vs model-artifact diagnosis
+xdna list                           # registered models + which have NPU kernels
+xdna compile google-bert/bert-base-uncased   # build bf16 NPU kernels for a BERT-class encoder
+xdna embed -m minilm -b npu "a dog runs"
+xdna embed -m qwen3-0.6b -b cpu --input corpus.txt --output vecs.npy -f numpy
+xdna serve -m minilm -b auto --port 8080   # OpenAI /v1/embeddings + /v1/rerank
+xdna bench -m minilm -b all
+xdna bench -m minilm -b gpu --compile       # fused CUDA-graph forward (0.65 vs 1.04 ms/text at b64)
+xdna bench -m minilm -b gpu --no-compile    # pin eager even if XDNA_TORCH_COMPILE is set globally
+xdna selftest -m minilm             # tiny CPU-vs-NPU cosine/latency check
 ```
 
-`xdna-embed models --json` is the machine-readable readiness report; `prepare`
-is idempotent and verifies artifact SHA-256 digests; `doctor` exits 0 when
-healthy, 1 on device-stack failures, 2 on missing model artifacts.
+`xdna models --json` is the machine-readable readiness report; `prepare`
+is idempotent and verifies artifact SHA-256 digests; `xdna model-doctor` exits
+0 when healthy, 1 on device-stack failures, 2 on missing model artifacts.
+The `xdna-embed` equivalents (`xdna-embed models`, `xdna-embed doctor`,
+`xdna-embed server`, …) keep working. One recommended model alias per shipped
+family: `bert384 -> minilm`, `qwen -> qwen3-0.6b`; see
+[`docs/cli.md`](docs/cli.md) for config precedence, global flags, exit codes,
+shell completions and man pages.
 
 Production deployment presets are documented in
 [`docs/deployment.md`](docs/deployment.md): systemd units, compose profiles
