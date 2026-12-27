@@ -85,17 +85,19 @@ def test_release_workflow_trigger_is_tag_only_and_least_privilege():
 def test_release_jobs_have_exact_least_privilege_permissions():
     jobs = _wf()["jobs"]
     assert set(jobs) == {"build", "publish-pypi", "publish-github-release",
-                         "publish-container"}
+                         "publish-container", "publish-runtime"}
     assert jobs["build"]["permissions"] == {
         "contents": "read", "id-token": "write", "attestations": "write"}
     assert jobs["publish-pypi"]["permissions"] == {"id-token": "write"}
     assert jobs["publish-github-release"]["permissions"] == {"contents": "write"}
     assert jobs["publish-container"]["permissions"] == {
         "contents": "read", "packages": "write"}
+    assert jobs["publish-runtime"]["permissions"] == {
+        "contents": "read", "packages": "write"}
     assert jobs["publish-pypi"]["needs"] == "build"
     # GitHub Release and GHCR publish only after the PyPI upload succeeded, so
     # a failed PyPI job never leaves an announced release whose files are absent.
-    for name in ("publish-github-release", "publish-container"):
+    for name in ("publish-github-release", "publish-container", "publish-runtime"):
         assert jobs[name]["needs"] == ["build", "publish-pypi"], (
             f"{name} must wait for build + publish-pypi")
     for name, job in jobs.items():
@@ -236,6 +238,67 @@ def test_container_job_pushes_semver_image_with_provenance_and_sbom():
     assert build["labels"] == "${{ steps.meta.outputs.labels }}"
     co = by_repo["actions/checkout"][0]
     assert co["with"]["persist-credentials"] is False
+
+
+def test_runtime_images_matrix_pins_coordinates_tags_provenance_sbom_and_smoke():
+    job = _wf()["jobs"]["publish-runtime"]
+    strategy = job["strategy"]
+    assert strategy["fail-fast"] is False
+    images = {item["image"]: item for item in strategy["matrix"]["include"]}
+    assert set(images) == {"xdna-npu-stack", "xdna-embed"}
+    assert images["xdna-npu-stack"]["target"] == "runtime"
+    assert images["xdna-embed"]["target"] == "serve"
+    assert images["xdna-embed"]["healthcheck"] == "true"
+    assert images["xdna-npu-stack"]["healthcheck"] == "false"
+    steps = job["steps"]
+    by_repo = {}
+    for s in steps:
+        if "uses" in s:
+            by_repo.setdefault(s["uses"].split("@")[0], []).append(s)
+    login = by_repo["docker/login-action"][0]["with"]
+    assert login["registry"] == "ghcr.io"
+    assert login["password"] == "${{ secrets.GITHUB_TOKEN }}"
+    meta = by_repo["docker/metadata-action"][0]
+    assert meta["with"]["images"] == (
+        "ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}")
+    tags = meta["with"]["tags"]
+    assert "type=semver,pattern={{version}}" in tags
+    assert "type=sha,format=long" in tags
+    assert "latest" not in tags, "runtime/serving images must not have a mutable default"
+    labels = meta["with"]["labels"]
+    for prefix in ("org.opencontainers.image.title=",
+                   "org.opencontainers.image.description=",
+                   "org.opencontainers.image.vendor="):
+        assert prefix in labels, f"missing OCI label {prefix}"
+    build = by_repo["docker/build-push-action"][0]
+    assert build["id"] == "build"
+    with_ = build["with"]
+    assert with_["file"] == "containers/npu-stack/Dockerfile"
+    assert with_["target"] == "${{ matrix.target }}"
+    assert with_["push"] is True
+    assert with_["provenance"] == "mode=max"
+    assert with_["sbom"] is True
+    assert with_["tags"] == "${{ steps.meta.outputs.tags }}"
+    assert with_["labels"] == "${{ steps.meta.outputs.labels }}"
+    run = _run_text(job)
+    for needle in (
+        'image="ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST}"',
+        'docker run --rm "$image" xdna-npu --version',
+        'docker run --rm "$image" xdna-embed --version',
+        'test "$(id -u)" = "65534"',
+        '/health?deep=1',
+        '8080/tcp',
+        'image-digest-${IMAGE_NAME}.txt',
+        'ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST}',
+    ):
+        assert needle in run, f"publish-runtime smoke/digest step missing {needle!r}"
+    uploads = [s for s in steps
+               if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1
+    assert uploads[0]["with"]["name"] == "image-digest-${{ matrix.image }}"
+    assert uploads[0]["with"]["path"] == "image-digest-${{ matrix.image }}.txt"
+    assert uploads[0]["with"]["if-no-files-found"] == "error"
+    assert by_repo["actions/checkout"][0]["with"]["persist-credentials"] is False
 
 
 def test_verify_release_accepts_the_current_version_on_the_repo():

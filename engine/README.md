@@ -288,16 +288,23 @@ scrape_configs:
 
 ### Ready-made deployment + RAG example
 
-`containers/serve/docker-compose.yml` runs `xdna-embed server` in the repo's
-device-bound stack (`xdna-npu-stack:46`, device `/dev/accel/accel0`,
-`memlock=-1`, `--models minilm,bge-small`) with a healthcheck against
-`/health?deep=1`:
+`containers/serve/docker-compose.yml` runs `xdna-embed server` from the
+published serving image (`ghcr.io/tibrezus/xdna-embed:<version>`, device
+`/dev/accel/accel0`, `memlock=-1`, cache volume `xdna-npu-cache:/cache`,
+`--models minilm`) with a healthcheck against `/health?deep=1`. Prepare the
+model/kernel cache once, then start it:
 
 ```bash
-docker build -t xdna-npu-stack:46 containers/npu-stack
+docker volume create xdna-npu-cache
+docker run --rm -v xdna-npu-cache:/cache \
+  ghcr.io/tibrezus/xdna-embed:0.1.0 xdna-embed prepare minilm
 docker compose -f containers/serve/docker-compose.yml up -d
 curl -s 'http://127.0.0.1:8080/health?deep=1'
 ```
+
+For offline/contributor builds, build the local targets from
+`containers/npu-stack/Dockerfile` and set `XDNA_EMBED_IMAGE=xdna-embed:local`;
+see [`containers/npu-stack/README.md`](../containers/npu-stack/README.md).
 
 Minimal embed → index → query loop (stdlib only; run against the server above):
 

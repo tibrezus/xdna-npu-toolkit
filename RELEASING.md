@@ -46,10 +46,18 @@ Merge that PR only when CI is green. Tags are created **on the merged commit on
 4. **GitHub Release** — attaches the sdist, wheel, `.deb` and `SHA256SUMS` to
    the tag's release with auto-generated notes (`gh release create
    --generate-notes --verify-tag`). Re-runs upload with `--clobber`.
-5. **Container (GHCR)** — builds `containers/cli/Dockerfile` and pushes
-   `ghcr.io/<owner>/xdna-npu-cli` with semantic tags (`X.Y.Z`, `X.Y`) plus
-   `latest`, OCI provenance (`provenance: mode=max`) and an SBOM
-   (`sbom: true`).
+5. **Containers (GHCR)** — publishes three images with OCI labels, provenance
+   (`provenance: mode=max`) and SBOM (`sbom: true`):
+   - `ghcr.io/<owner>/xdna-npu-cli` from `containers/cli/Dockerfile`
+     (semantic tags `X.Y.Z`, `X.Y` plus `latest`);
+   - `ghcr.io/<owner>/xdna-npu-stack` (`--target runtime`) and
+     `ghcr.io/<owner>/xdna-embed` (`--target serve`) from the pinned
+     `containers/npu-stack/Dockerfile`, tagged with the immutable `X.Y.Z`
+     version and commit-SHA tag only (no floating `latest`). Each runtime image
+     is smoke-tested **by digest** (both console scripts, non-root UID 65534,
+     and for the serving image the healthcheck/port contract), and the
+     `image-digest-<image>` artifacts plus the job summary record the immutable
+     `ghcr.io/...@sha256:<digest>` references.
 
 The workflow has no `pull_request` trigger, top-level permissions are `{}`,
 each job declares only the permissions it needs, a `concurrency` group prevents
@@ -76,8 +84,9 @@ These are repository/PyPI settings, not files in this repo:
    maintainers can create release tags. Signed tags (`git tag -s`) are
    recommended. Keep `main` protected with the required CI checks.
 4. **GHCR** — the workflow uses `GITHUB_TOKEN` (`packages: write`). After the
-   first release, link the `xdna-npu-cli` package to this repository and set
-   its visibility to public (or leave private for internal use).
+   first release, link the `xdna-npu-cli`, `xdna-npu-stack` and `xdna-embed`
+   packages to this repository and set their visibility to public (or leave
+   private for internal use).
 
 ## Cutting a release
 
@@ -111,10 +120,19 @@ gh attestation verify xdna_npu_toolkit-0.1.0-py3-none-any.whl \
 python -m pip install --upgrade 'xdna-npu-toolkit==0.1.0'
 xdna-npu --version
 
-# GHCR image (OCI provenance/SBOM attestations are attached to the image index)
+# GHCR images (OCI provenance/SBOM attestations are attached to the image index)
 docker pull ghcr.io/tibrezus/xdna-npu-cli:0.1.0
 docker run --rm ghcr.io/tibrezus/xdna-npu-cli:0.1.0 --version
 docker buildx imagetools inspect ghcr.io/tibrezus/xdna-npu-cli:0.1.0
+
+# runtime/serving images: immutable version tag + the digest printed in the
+# release job summary / image-digest-<image> artifact (production default)
+docker pull ghcr.io/tibrezus/xdna-npu-stack:0.1.0
+docker pull ghcr.io/tibrezus/xdna-embed:0.1.0
+docker run --rm ghcr.io/tibrezus/xdna-npu-stack:0.1.0 xdna-npu --version
+docker run --rm ghcr.io/tibrezus/xdna-embed:0.1.0 xdna-embed --version
+docker buildx imagetools inspect ghcr.io/tibrezus/xdna-embed:0.1.0
+# pin by digest in deployments, e.g. ghcr.io/tibrezus/xdna-embed@sha256:<digest>
 ```
 
 ## Rollback / yank
