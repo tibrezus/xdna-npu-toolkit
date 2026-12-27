@@ -117,14 +117,18 @@ def test_double_dash_stops_global_flag_extraction():
 
 def test_missing_global_flag_value_and_conflicting_config_flags(capsys):
     for argv in (["--config"], ["--cache-dir"], ["--config="],
-                 ["--cache-dir="], ["--config", "x.json", "--no-config"]):
+                 ["--cache-dir="]):
         rc = unified.main(argv)
         assert rc == unified.EXIT_USAGE, argv
-        assert "error:" in capsys.readouterr().err
+        assert "requires" in capsys.readouterr().err
     rc = unified.main(["--json", "--config"])
     assert rc == unified.EXIT_USAGE
     doc = json.loads(capsys.readouterr().err)
     assert doc["error"]["type"] == "usage_error"
+    rc = unified.main(["--config", "x.json", "--no-config"])
+    assert rc == unified.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--config and --no-config cannot be used together" in err
 
 
 def test_json_on_unsupported_command_returns_structured_usage_error(
