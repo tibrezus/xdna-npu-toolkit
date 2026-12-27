@@ -890,9 +890,9 @@ def test_no_stray_file_sits_at_the_repo_root():
     # CI conformance to strict, or a Makefile) means editing this set as a
     # visible act, on the PR that adds it. The guard's job is the residue
     # shape -- a name that is a shell operator -- which no other check can see.
-    expected = {".gitignore", "AGENTS.md", "CONTEXT.md", "LICENSE",
-                "README.md", "RELEASING.md", "install.sh", "pyproject.toml",
-                "uv.lock"}
+    expected = {".gitignore", "AGENTS.md", "CHANGELOG.md", "CONTEXT.md",
+                "CONTRIBUTING.md", "LICENSE", "README.md", "RELEASING.md",
+                "SECURITY.md", "install.sh", "pyproject.toml", "uv.lock"}
     assert root_files == expected, (
         f"repo-root tracked files drifted to {sorted(root_files)}: expected "
         f"{sorted(expected)}. Extra entries are usually shell redirect residue "

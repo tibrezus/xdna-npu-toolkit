@@ -114,7 +114,19 @@ def check_release(root: Path, tag: str) -> list[str]:
             f"tag {tag!r} does not match v{version!r} from "
             "xdna_npu.__version__")
     problems.extend(_pyproject_version_problems(root))
+    problems.extend(_changelog_problems(root, version))
     return problems
+
+
+def _changelog_problems(root: Path, version: str) -> list[str]:
+    """The release notes home: CHANGELOG.md must carry a heading for version."""
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        return ["CHANGELOG.md is missing (release notes verification)"]
+    text = path.read_text(encoding="utf-8")
+    if not re.search(rf"^##\s+\[?v?{re.escape(version)}\]?(?:\s|$)", text, re.M):
+        return [f"CHANGELOG.md has no '## [{version}]' section (release notes verification)"]
+    return []
 
 
 def main(argv: list[str] | None = None) -> int:

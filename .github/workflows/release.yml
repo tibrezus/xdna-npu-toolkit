@@ -95,9 +95,67 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  clean-install:
+    name: Clean-install wheel (${{ matrix.python }}, ${{ matrix.extras || 'diagnostics' }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.9"
+            extras: ""
+          - python: "3.10"
+            extras: ""
+          - python: "3.11"
+            extras: ""
+          - python: "3.12"
+            extras: ""
+          - python: "3.13"
+            extras: ""
+          - python: "3.9"
+            extras: "[serve]"
+          - python: "3.12"
+            extras: "[serve]"
+          - python: "3.13"
+            extras: "[serve]"
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: python-dist
+          path: dist
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the built wheel in a clean venv and smoke it
+        env:
+          EXTRAS: ${{ matrix.extras }}
+        run: |
+          set -eux
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --upgrade pip
+          wheel=$(ls dist/*.whl)
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --upgrade \
+            "${wheel}${EXTRAS}" --extra-index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/wheel-venv/bin/python" -c "import xdna_npu; print(xdna_npu.__version__)"
+          test -x "$RUNNER_TEMP/wheel-venv/bin/xdna"
+          "$RUNNER_TEMP/wheel-venv/bin/xdna" --version
+          "$RUNNER_TEMP/wheel-venv/bin/xdna-npu" --version
+          "$RUNNER_TEMP/wheel-venv/bin/xdna" diagnostics --output "$RUNNER_TEMP/diagnostics.json"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['schema']=='xdna-npu-diagnostics/1'" "$RUNNER_TEMP/diagnostics.json"
+          if [ -n "$EXTRAS" ]; then
+            "$RUNNER_TEMP/wheel-venv/bin/xdna-embed" --version
+            "$RUNNER_TEMP/wheel-venv/bin/xdna" --help >/dev/null
+          fi
+
   publish-pypi:
     name: publish to PyPI (Trusted Publishing)
-    needs: build
+    needs: [build, clean-install]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -121,7 +179,7 @@ jobs:
 
   publish-github-release:
     name: GitHub Release
-    needs: [build, publish-pypi]
+    needs: [build, publish-pypi, publish-runtime, smoke-containers]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -280,3 +338,50 @@ jobs:
           path: image-digest-${{ matrix.image }}.txt
           if-no-files-found: error
           retention-days: 7
+
+  smoke-containers:
+    name: Container startup smoke test
+    needs: [build, publish-pypi, publish-runtime]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Download stack digest reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: image-digest-xdna-npu-stack
+          path: stack
+      - name: Download serving digest reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: image-digest-xdna-embed
+          path: embed
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Smoke-test runtime and serving images
+        run: |
+          set -eux
+          stack_ref=$(cat stack/image-digest-xdna-npu-stack.txt)
+          embed_ref=$(cat embed/image-digest-xdna-embed.txt)
+          docker run --rm "$stack_ref" xdna-npu --version
+          docker run --rm "$stack_ref" xdna-embed --version
+          docker run --rm --entrypoint /bin/sh "$stack_ref" -c 'test "$(id -u)" = "65534"'
+          docker run --rm "$embed_ref" xdna-embed --version
+          name="xdna-smoke-${GITHUB_RUN_ID}"
+          docker run --rm -d --name "$name" -p 127.0.0.1:18080:8080 "$embed_ref" \
+            xdna-embed server -m minilm -b cpu --host 0.0.0.0 --port 8080
+          trap 'docker logs "$name" || true; docker rm -f "$name" || true' EXIT
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health; then ok=1; break; fi
+            sleep 1
+          done
+          test "$ok" = 1
+          curl -fsS http://127.0.0.1:18080/health | grep -q '"ok"'
+          docker exec "$name" curl -fsS http://127.0.0.1:8080/health >/dev/null

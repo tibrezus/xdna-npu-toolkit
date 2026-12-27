@@ -18,5 +18,9 @@ Reference and generated pages:
 - [background.md](background.md) — LLM feasibility analysis and measurement-history pointers
 - [adr/](adr/README.md) — architecture decision records
 
+Project governance lives at the repository root: [CHANGELOG.md](../CHANGELOG.md),
+[SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md) and
+[RELEASING.md](../RELEASING.md).
+
 Generated pages are produced by scripts under `scripts/` and drift-checked by
 `tests/`; edit the source (`xdna_npu/*.py`) and regenerate.
