@@ -33,6 +33,7 @@ COMMAND_FLAGS = {
     "embed-status": "--python --help",
     "embed-export": "--out --python --help",
     "embed-run": "--model --models-dir --cpu --tokenizer --device --python --help",
+    "diagnostics": "--output --json --help",
     "embed": "-m --model -b --backend -i --input -o --output -f --format "
              "--pretty --compile --no-compile --help",
     "serve": "-m --model --models -b --backend --host --port --max-batch "

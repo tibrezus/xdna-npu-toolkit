@@ -11,6 +11,7 @@ complete -c xdna -f -n '__fish_use_subcommand' -a embed-setup -d 'install the AM
 complete -c xdna -f -n '__fish_use_subcommand' -a embed-status -d 'embedding runner readiness'
 complete -c xdna -f -n '__fish_use_subcommand' -a embed-export -d 'export a HF embedding model to ONNX'
 complete -c xdna -f -n '__fish_use_subcommand' -a embed-run -d 'run an embedding model (NPU compiled or CPU)'
+complete -c xdna -f -n '__fish_use_subcommand' -a diagnostics -d 'redacted support bundle (JSON) for bug reports'
 complete -c xdna -f -n '__fish_use_subcommand' -a embed -d 'embed text(s) and print/store vectors'
 complete -c xdna -f -n '__fish_use_subcommand' -a serve -d 'OpenAI-compatible /v1/embeddings + /v1/rerank server'
 complete -c xdna -f -n '__fish_use_subcommand' -a bench -d 'benchmark backends across batch sizes'

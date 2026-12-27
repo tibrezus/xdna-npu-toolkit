@@ -58,6 +58,7 @@ RECOMMENDED_MODELS = {"bert384": "minilm", "qwen": "qwen3-0.6b"}
 DIAGNOSTIC_COMMANDS = (
     "doctor", "detect", "validate", "setup", "enable", "probe", "status",
     "embed-check", "embed-setup", "embed-status", "embed-export", "embed-run",
+    "diagnostics",
 )
 # unified name -> engine.cli subcommand (serve is the primary name for server)
 ENGINE_COMMANDS = {
@@ -86,6 +87,7 @@ UNIFIED_COMMANDS = {
     "embed-status": ("diagnostics", "embedding runner readiness"),
     "embed-export": ("diagnostics", "export a HF embedding model to ONNX"),
     "embed-run": ("diagnostics", "run an embedding model (NPU compiled or CPU)"),
+    "diagnostics": ("diagnostics", "redacted support bundle (JSON) for bug reports"),
     "embed": ("engine", "embed text(s) and print/store vectors"),
     "serve": ("engine", "OpenAI-compatible /v1/embeddings + /v1/rerank server"),
     "bench": ("engine", "benchmark backends across batch sizes"),
@@ -98,7 +100,7 @@ UNIFIED_COMMANDS = {
     "selftest": ("engine", "tiny CPU-vs-NPU correctness/latency check"),
 }
 JSON_COMMANDS = frozenset({
-    "doctor", "detect", "validate", "setup", "probe",
+    "doctor", "detect", "validate", "setup", "probe", "diagnostics",
     "bench", "models", "prepare", "model-doctor", "selftest",
 })
 # Compatibility entry points stay on their existing parsers; tests pin these
@@ -106,7 +108,7 @@ JSON_COMMANDS = frozenset({
 LEGACY_COMMANDS = {
     "xdna-npu": ("doctor", "detect", "validate", "setup", "enable",
                  "embed-check", "embed-setup", "embed-status",
-                 "embed-export", "embed-run", "probe", "status"),
+                 "embed-export", "embed-run", "probe", "status", "diagnostics"),
     "xdna-embed": ("embed", "server", "bench", "compile", "list", "info",
                    "models", "prepare", "doctor", "selftest"),
 }
