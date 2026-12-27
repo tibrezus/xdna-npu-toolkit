@@ -143,14 +143,23 @@ def _install(tmp_path, version="0.1.0", extra_args=()):
     return proc, fake, fakebin, home, prefix
 
 
-def _clean_shim(prefix: Path, name: str = "xdna-npu") -> subprocess.CompletedProcess:
+def _clean_env(prefix: Path) -> dict[str, str]:
     env = {
         "HOME": str(prefix.parent / "empty-home"),
         "PATH": "/usr/bin:/bin",
     }
+    # CI toolcache interpreters can link libpython from their own lib dir; that
+    # is part of the interpreter installation, not package configuration. Keep
+    # it while still stripping PYTHONPATH/PYTHONHOME/package env.
+    if os.environ.get("LD_LIBRARY_PATH"):
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    return env
+
+
+def _clean_shim(prefix: Path, name: str = "xdna-npu") -> subprocess.CompletedProcess:
     return subprocess.run([str(prefix / "bin" / name), "--version"],
-                          cwd=prefix.parent, env=env, capture_output=True,
-                          text=True, timeout=60)
+                          cwd=prefix.parent, env=_clean_env(prefix),
+                          capture_output=True, text=True, timeout=60)
 
 
 def test_version_installs_released_wheel_and_shim_works_in_clean_env(tmp_path):
@@ -163,7 +172,7 @@ def test_version_installs_released_wheel_and_shim_works_in_clean_env(tmp_path):
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "xdna-npu 0.1.0"
     # The isolated venv is real: no source checkout/PYTHONPATH needed.
-    env = {"HOME": str(prefix.parent / "empty-home"), "PATH": "/usr/bin:/bin"}
+    env = _clean_env(prefix)
     eng = subprocess.run([str(prefix / "bin" / "xdna-embed"), "--version"],
                          cwd=prefix.parent, env=env, capture_output=True,
                          text=True, timeout=60)
