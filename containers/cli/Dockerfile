@@ -4,7 +4,7 @@
 #   docker run --rm --device /dev/accel/accel0 xdna-npu-cli probe
 # ). For the embedding CLI build with:
 #   docker build --build-arg EXTRAS='[serve]' -t xdna-embed-cli containers/cli
-FROM python:3.12-slim AS base
+FROM python:3.15-slim AS base
 
 ARG EXTRAS=
 WORKDIR /src
