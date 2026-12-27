@@ -11,6 +11,7 @@
 from __future__ import annotations
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -385,6 +386,26 @@ def cmd_selftest(args):
 
 # ─── arg parser ──────────────────────────────────────────────────────────────
 
+# Unified-CLI environment defaults (#210); explicit flags always override
+# these parsed defaults. The unified `xdna` resolver validates them first and
+# maps a JSON config file onto them, keeping flags > env > config > XDG.
+def _env_text(name: str, default):
+    value = (os.environ.get(name) or "").strip()
+    return value or default
+
+
+def _env_choice(name: str, choices, default: str) -> str:
+    value = _env_text(name, default)
+    return value if value in choices else default
+
+
+def _env_port(name: str, default: int) -> int:
+    value = _env_text(name, "")
+    try:
+        port = int(value) if value else default
+    except ValueError:
+        return default
+    return port if 1 <= port <= 65535 else default
 
 
 def build_parser():
@@ -398,8 +419,10 @@ def build_parser():
     # embed
     pe = sub.add_parser("embed", help="embed text(s) and print/store vectors")
     pe.add_argument("texts", nargs="*", help="text(s) to embed")
-    pe.add_argument("-m", "--model", default="minilm", help="model alias or HF id (default: minilm)")
-    pe.add_argument("-b", "--backend", default="auto", choices=BACKENDS)
+    pe.add_argument("-m", "--model", default=_env_text("XDNA_EMBED_MODEL", "minilm"),
+                    help="model alias or HF id (default: minilm)")
+    pe.add_argument("-b", "--backend", default=_env_choice("XDNA_EMBED_BACKEND", BACKENDS, "auto"),
+                    choices=BACKENDS)
     pe.add_argument("-i", "--input", help="input file (one text per line), or '-' for stdin")
     pe.add_argument("-o", "--output", help="output file (with --format numpy)")
     pe.add_argument("-f", "--format", default="compact", choices=["compact", "json", "numpy"])
@@ -414,21 +437,25 @@ def build_parser():
 
     # server
     ps = sub.add_parser("server", help="OpenAI-compatible /v1/embeddings HTTP server")
-    ps.add_argument("-m", "--model", default="minilm")
-    ps.add_argument("--models", help="comma-separated aliases to warm at startup "
+    ps.add_argument("-m", "--model", default=_env_text("XDNA_EMBED_MODEL", "minilm"))
+    ps.add_argument("--models", default=_env_text("XDNA_EMBED_MODELS", None),
+                    help="comma-separated aliases to warm at startup "
                     "(e.g. minilm,bge-small); each is loaded on the server's backend")
-    ps.add_argument("-b", "--backend", default="auto", choices=BACKENDS)
-    ps.add_argument("--host", default="127.0.0.1")
-    ps.add_argument("--port", type=int, default=8080)
+    ps.add_argument("-b", "--backend", default=_env_choice("XDNA_EMBED_BACKEND", BACKENDS, "auto"),
+                    choices=BACKENDS)
+    ps.add_argument("--host", default=_env_text("XDNA_EMBED_HOST", "127.0.0.1"))
+    ps.add_argument("--port", type=int, default=_env_port("XDNA_EMBED_PORT", 8080))
     ps.add_argument("--max-batch", type=int, default=NPU_BATCH,
                     help=f"max texts coalesced into one embed() call (default {NPU_BATCH} = one NPU forward)")
     ps.add_argument("--batch-window-ms", type=float, default=5.0,
                     help="coalesce window in ms (0 disables batching; calls still serialised)")
     ps.add_argument("--max-input-items", type=int, default=4096)
     ps.add_argument("--max-text-chars", type=int, default=32768)
-    ps.add_argument("--log-level", choices=list(LOG_LEVELS), default="info",
+    ps.add_argument("--log-level", choices=list(LOG_LEVELS),
+                    default=_env_choice("XDNA_EMBED_LOG_LEVEL", tuple(LOG_LEVELS), "info"),
                     help="minimum log level for structured server logs (default: info)")
-    ps.add_argument("--log-format", choices=list(LOG_FORMATS), default="text",
+    ps.add_argument("--log-format", choices=list(LOG_FORMATS),
+                    default=_env_choice("XDNA_EMBED_LOG_FORMAT", LOG_FORMATS, "text"),
                     help="server log format: text (default) or one JSON object per line")
     ps.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction,
                     default=None,
@@ -439,8 +466,10 @@ def build_parser():
 
     # bench
     pb = sub.add_parser("bench", help="benchmark backends across batch sizes")
-    pb.add_argument("-m", "--model", default="qwen3-0.6b")
-    pb.add_argument("-b", "--backend", default="cpu", choices=[*BACKENDS, "all"])
+    pb.add_argument("-m", "--model", default=_env_text("XDNA_EMBED_MODEL", "qwen3-0.6b"))
+    pb.add_argument("-b", "--backend",
+                    default=_env_choice("XDNA_EMBED_BACKEND", [*BACKENDS, "all"], "cpu"),
+                    choices=[*BACKENDS, "all"])
     pb.add_argument("--sizes", help="comma-separated batch sizes (default 1,8,32,64)")
     pb.add_argument("--json", action="store_true",
                     help="emit one JSON report document (schema xdna-embed-bench/1) "

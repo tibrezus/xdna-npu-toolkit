@@ -5,7 +5,8 @@
 #
 # Default: install the latest released wheel from PyPI into an isolated venv
 # under $PREFIX/share/xdna-npu-toolkit (or XNPU_HOME), verify its SHA-256 from
-# the PyPI JSON metadata, and write xdna-npu / xdna-embed shims into $PREFIX/bin.
+# the PyPI JSON metadata, and write xdna / xdna-npu / xdna-embed shims into
+# $PREFIX/bin.
 #
 #   install.sh --version v0.1.0
 #   install.sh --with-engine
@@ -134,7 +135,7 @@ path_warning() {
 
 do_uninstall() {
     local removed=0
-    for name in xdna-npu xdna-embed; do
+    for name in xdna xdna-npu xdna-embed; do
         local shim="$BIN/$name"
         if [ -f "$shim" ] && grep -q 'xdna-npu-toolkit installer shim' "$shim"; then
             rm -f "$shim"
@@ -178,6 +179,7 @@ if [ "$DEV" = 1 ]; then
                 | tar xz -C "$DEST" --strip-components=1
         fi
     fi
+    write_dev_shim xdna xdna_npu.unified
     write_dev_shim xdna-npu xdna_npu
     write_dev_shim xdna-embed engine
     echo "Installed (dev) in $DEST."
@@ -267,10 +269,11 @@ else
         || die "pip install of ${PACKAGE} ${META_VERSION} failed"
 fi
 
+write_shim xdna xdna_npu.unified
 write_shim xdna-npu xdna_npu
 write_shim xdna-embed engine
 
 echo
 echo "Installed xdna-npu-toolkit ${META_VERSION} in $DEST."
-echo "Run:  xdna-npu setup"
+echo "Run:  xdna setup"
 path_warning

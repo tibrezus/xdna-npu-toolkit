@@ -1,0 +1,137 @@
+.TH XDNA 1 "2026" "xdna-npu-toolkit 0.1.0" "User Commands"
+.SH NAME
+xdna \- unified CLI for the AMD XDNA NPU toolkit
+.SH SYNOPSIS
+\fBxdna\fR [\fIGLOBAL OPTIONS\fR] \fICOMMAND\fR [\fIOPTIONS\fR]
+.SH DESCRIPTION
+The unified xdna CLI dispatches diagnostics and embedding\-engine commands. The legacy xdna\-npu and xdna\-embed entry points remain compatible aliases.
+.SH COMMANDS
+.TP
+\fBdoctor\fR
+full diagnostic + feasibility verdict
+.TP
+\fBdetect\fR
+NPU hardware detection
+.TP
+\fBvalidate\fR
+stack checks (driver/fw/XRT/memlock)
+.TP
+\fBsetup\fR
+guided enablement plan + verified fixes
+.TP
+\fBenable\fR
+apply memlock + power\-mode fixes (needs root)
+.TP
+\fBprobe\fR
+live probes + recorded capability facts
+.TP
+\fBstatus\fR
+one\-line machine\-readable status
+.TP
+\fBembed\-check\fR
+probe the AMD VitisAI EP on the XDNA 1 NPU
+.TP
+\fBembed\-setup\fR
+install the AMD VitisAI stack for embeddings
+.TP
+\fBembed\-status\fR
+embedding runner readiness
+.TP
+\fBembed\-export\fR
+export a HF embedding model to ONNX
+.TP
+\fBembed\-run\fR
+run an embedding model (NPU compiled or CPU)
+.TP
+\fBembed\fR
+embed text(s) and print/store vectors
+.TP
+\fBserve\fR
+OpenAI\-compatible /v1/embeddings + /v1/rerank server
+.TP
+\fBbench\fR
+benchmark backends across batch sizes
+.TP
+\fBcompile\fR
+compile bf16 NPU GEMM kernels for a BERT\-class encoder
+.TP
+\fBlist\fR
+show models + which have NPU kernels
+.TP
+\fBinfo\fR
+show NPU device + backend status
+.TP
+\fBmodels\fR
+show model weights/kernels readiness
+.TP
+\fBprepare\fR
+download/verify model weights and kernels
+.TP
+\fBmodel\-doctor\fR
+diagnose device stack vs model artifacts
+.TP
+\fBselftest\fR
+tiny CPU\-vs\-NPU correctness/latency check
+.SH GLOBAL OPTIONS
+.TP
+\fB\-V, \-\-version\fR
+print the xdna version
+.TP
+\fB\-\-json\fR
+machine\-readable output (where supported) and JSON errors
+.TP
+\fB\-\-verbose\fR
+print resolved config sources to stderr
+.TP
+\fB\-\-quiet\fR
+suppress non\-error unified messages
+.TP
+\fB\-\-yes\fR
+apply actions without prompting (xdna setup)
+.TP
+\fB\-\-config FILE\fR
+use FILE as the JSON config
+.TP
+\fB\-\-no\-config\fR
+ignore config files
+.TP
+\fB\-\-cache\-dir DIR\fR
+override the model/kernel cache root (XDNA_HOME)
+.SH CONFIGURATION
+Precedence: command flags > environment (XDNA_EMBED_MODEL, XDNA_EMBED_BACKEND, XDNA_EMBED_HOST, XDNA_EMBED_PORT, XDNA_EMBED_MODELS, XDNA_EMBED_LOG_LEVEL, XDNA_EMBED_LOG_FORMAT, XDNA_HOME, XDNA_GEMM_ROOT, XDNA_TORCH_COMPILE, XDG_CACHE_HOME) > config file > XDG defaults.
+.PP
+Config file: $XDG_CONFIG_HOME/xdna/config.json (or \-\-config FILE). Keys: model, backend, host, port, models, cache_dir, log_level, log_format, torch_compile, verbose, quiet.
+.PP
+Recommended model alias per family: bert384 \-> minilm, qwen \-> qwen3\-0.6b.
+.SH EXIT STATUS
+.TP
+.B 0
+success
+.TP
+.B 1
+command failure
+.TP
+.B 2
+usage error
+.TP
+.B 3
+optional dependency unavailable
+.TP
+.B 4
+configuration error
+.SH EXAMPLES
+.TP
+.B xdna doctor --json
+machine-readable hardware diagnostic report
+.TP
+.B xdna setup --dry-run
+print the enablement plan without changing anything
+.TP
+.B xdna models
+show model weights/kernels readiness
+.TP
+.B xdna serve -m minilm -b npu --port 8080
+start the OpenAI-compatible embedding server
+.SH SEE ALSO
+.BR xdna-npu (1),
+.BR xdna-embed (1)

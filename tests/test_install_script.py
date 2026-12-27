@@ -42,6 +42,7 @@ def _make_wheel(path: Path, version: str) -> str:
             "else:\n"
             "    print('fake-install-ok')\n"
         ),
+        "xdna_npu/unified.py": "print('fake-unified-ok')\n",
         "engine/__init__.py": "",
         "engine/__main__.py": "print('fake-engine-ok')\n",
         f"{dist}/METADATA": (
@@ -166,11 +167,14 @@ def test_version_installs_released_wheel_and_shim_works_in_clean_env(tmp_path):
     proc, _, _, _, prefix = _install(tmp_path, "0.1.0")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Installed xdna-npu-toolkit 0.1.0" in proc.stdout
+    assert (prefix / "bin" / "xdna").is_file()
     assert (prefix / "bin" / "xdna-npu").is_file()
     assert (prefix / "bin" / "xdna-embed").is_file()
     out = _clean_shim(prefix)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "xdna-npu 0.1.0"
+    unified = _clean_shim(prefix, "xdna")
+    assert unified.returncode == 0 and "fake-unified-ok" in unified.stdout
     # The isolated venv is real: no source checkout/PYTHONPATH needed.
     env = _clean_env(prefix)
     eng = subprocess.run([str(prefix / "bin" / "xdna-embed"), "--version"],
@@ -276,6 +280,7 @@ def test_uninstall_removes_shims_and_venv_and_is_idempotent(tmp_path):
         os.environ.update(old)
     assert un.returncode == 0 and "Uninstalled" in un.stdout
     assert again.returncode == 0 and "Nothing to uninstall" in again.stdout
+    assert not (prefix / "bin" / "xdna").exists()
     assert not (prefix / "bin" / "xdna-npu").exists()
     assert not (prefix / "bin" / "xdna-embed").exists()
     assert not (prefix / "share" / "xdna-npu-toolkit" / "venv").exists()
@@ -323,6 +328,7 @@ def _fake_tree(root: Path) -> None:
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text('__version__ = "0.0-test"\n', encoding="utf-8")
     (pkg / "__main__.py").write_text("print('fake-install-ok')\n", encoding="utf-8")
+    (pkg / "unified.py").write_text("print('fake-unified-ok')\n", encoding="utf-8")
 
 
 def _run_dev_installer(tmp_path: Path, fakebin: Path, dest_name: str) -> tuple[Path, Path]:
