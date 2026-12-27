@@ -105,6 +105,13 @@ installing the same two console scripts (`xdna-npu`, `xdna-embed`) declared in
 - **End-user container** — `containers/cli/Dockerfile` (+ compose): diagnostics
   by default, `--build-arg EXTRAS='[serve]'` adds the embedding engine.
   `docker compose -f containers/cli/docker-compose.yml run --rm cli probe`.
+- **Official NPU stack / serving images** — the release workflow publishes
+  `ghcr.io/<owner>/xdna-npu-stack:<version>` and
+  `ghcr.io/<owner>/xdna-embed:<version>` with the pinned XRT stack and
+  provenance/SBOM. Pull them instead of building locally:
+  [`containers/npu-stack/README.md`](containers/npu-stack/README.md) covers
+  cache preparation, `/dev/accel` + memlock requirements, and the local-build
+  contributor path.
 
 `tests/test_packaging_artifacts.py` builds the `.deb`, parses it back, and
 smokes both extracted console scripts (`--help`) on every CI run; the PKGBUILD
@@ -115,7 +122,8 @@ homes.
 [`release.yml`](.github/workflows/release.yml), which validates the tag against
 `xdna_npu.__version__`, builds and attests the sdist/wheel/`.deb` +
 `SHA256SUMS`, publishes to PyPI via Trusted Publishing, creates the GitHub
-Release, and pushes `ghcr.io/<owner>/xdna-npu-cli` with OCI provenance and SBOM.
+Release, and pushes `ghcr.io/<owner>/xdna-npu-cli`, `xdna-npu-stack` and
+`xdna-embed` with OCI provenance, SBOM and immutable version/digest references.
 See [`RELEASING.md`](RELEASING.md) for the one-time PyPI/Environment setup,
 cutting a release, verification commands, and rollback.
 
@@ -331,7 +339,13 @@ versions. The same mismatch blocks device-bound work in this repo, and it does
 not have to be fixed on the host:
 
 ```bash
-./containers/npu-stack/run.sh                       # doctor inside the stack
+# Use the published matched stack (no local build):
+docker run --rm --device /dev/accel/accel0 --ulimit memlock=-1:-1 \
+  ghcr.io/tibrezus/xdna-npu-stack:0.1.0 xdna-npu doctor
+
+# Or the local contributor path:
+docker build -f containers/npu-stack/Dockerfile --target runtime \
+  -t xdna-npu-stack:local .
 ./containers/npu-stack/run.sh python -m engine bench -m minilm -b npu
 ./containers/npu-stack/run.sh python -m pytest -q tests
 ```
@@ -340,7 +354,11 @@ The image owns a *consistent* XRT core + amdxdna plugin + `pyxrt` + boost set
 (pinned by `BUILDINFO` build dates, since the same version from a newer build
 carries a different boost and fails to load). Only the `amdxdna` kernel module
 and `/dev/accel/accel0` stay host-side — the node is world-writable, so no
-privileged container and no host writes are involved. Requires Docker and
+privileged container and no host writes are involved. The published images run
+as non-root UID 65534 and store weights/kernels in the `xdna-npu-cache` named
+volume (`/cache`, XDG default). See
+[`containers/npu-stack/README.md`](containers/npu-stack/README.md) for the
+copy-paste embedding-server runbook and digest references. Requires Docker and
 unlimited `memlock`.
 
 ## Project layout
@@ -365,6 +383,7 @@ xdna_npu/                  the `xdna-npu` diagnostic CLI (stdlib only)
   ansi.py       shared colour vocabulary for both CLIs
   cli.py        argparse front-end
 engine/                   the `xdna-embed` engine: backends, registry, CLI, HTTP server
+containers/               published NPU-stack/serving images + local build paths
 serve/                  serving experiments + benchmarks (see BENCHMARK.md caveat: #24)
 iron/                    open-source IRON/Peano kernels: designs/, builds/, results/
 scripts/enable-npu.sh    standalone shell enablement (no Python needed)

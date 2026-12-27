@@ -14,14 +14,13 @@
 # to mmap DMA buffers.
 set -euo pipefail
 
-IMAGE=${IMAGE:-xdna-npu-stack:46}
+IMAGE=${IMAGE:-xdna-npu-stack:local}
 REPO=${REPO:-"$(cd "$(dirname "$0")/../.." && pwd)"}
-# The engine derives every NPU path from XDNA_HOME (weights/, iron/gemms/), so
-# the host tree is mounted at the same shape the code already expects.
-XDNA=${XDNA:-"$HOME/source/NPU"}
-# The venv is reused across runs so the torch/transformers install is paid once
-# per host, not per invocation. A named docker volume (not a host dir) so no
-# root-owned files land in $HOME -- the container runs as root.
+# Weights, kernels and HF downloads live in the named cache volume under the
+# XDG default ($XDG_CACHE_HOME/xdna-npu), so no host source tree is required.
+# A legacy XDNA=/path/to/NPU mount is still honoured when explicitly set.
+CACHE_VOL=${CACHE_VOL:-xdna-npu-cache}
+# The venv is reused across runs so pytest/dev extras are paid once per host.
 VENV_VOL=${VENV_VOL:-xdna-npu-venv}
 
 if [[ ! -e /dev/accel/accel0 ]]; then
@@ -43,14 +42,21 @@ cmd=$(printf '%q ' "$@")
 # venv lives on a host-cached volume, so that cost is paid once per host,
 # not per invocation.
 
+legacy_mounts=()
+if [[ -n "${XDNA:-}" ]]; then
+  legacy_mounts=(-v "$XDNA:/xdna:ro" -e XDNA_HOME=/xdna)
+fi
+
 exec docker run --rm -i \
   --device /dev/accel/accel0 \
   --ulimit memlock=-1:-1 \
   -v "$REPO:/repo:ro" \
-  -v "$XDNA:/xdna:ro" \
+  -v "$CACHE_VOL:/cache" \
   -v "$VENV_VOL:/venv" \
-  -e XDNA_HOME=/xdna \
+  -e XDG_CACHE_HOME=/cache \
+  -e HF_HOME=/cache/huggingface \
   -e PYTHONPATH=/repo \
   -w /repo \
+  "${legacy_mounts[@]}" \
   "$IMAGE" \
-  "test -x /venv/bin/pip || python3 -m venv /venv; . /venv/bin/activate; pip install -q --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple numpy torch transformers safetensors tokenizers ml_dtypes pytest >/dev/null; exec ${cmd}"
+  sh -c "test -x /venv/bin/pip || python3 -m venv /venv; . /venv/bin/activate; pip install -q --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple numpy torch transformers safetensors tokenizers ml_dtypes pytest >/dev/null; exec ${cmd}"

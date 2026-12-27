@@ -1,4 +1,5 @@
-# Container-local NPU user-space stack (Closes #46).
+# Container-local NPU user-space stack (Closes #46) and published runtime/serve
+# images (#208).
 #
 # WHY a container works for a hardware problem: the amdxdna kernel module and
 # /dev/accel/accel0 stay on the HOST (the node is world-writable, major/minor
@@ -22,8 +23,14 @@
 # `xrt-1:2.21.75-9` is the same version but a NEWER build (boost 1.91.0) and
 # then fails to load -- version matching is not enough, the build vintage is
 # what matters.
+#
+# Targets:
+#   runtime -> ghcr.io/<owner>/xdna-npu-stack:VERSION  (xdna-npu + xdna-embed)
+#   serve   -> ghcr.io/<owner>/xdna-embed:VERSION      (same + HTTP healthcheck)
+# Both carry the repository's package and `[serve]` deps; the cache volume is
+# mounted at /cache and populated with `xdna-embed prepare <model>`.
 
-FROM archlinux:latest
+FROM archlinux:latest AS base
 
 ARG XRT_VER='1%3A2.21.75-2'
 ARG PLUG_VER='1%3A2.21.75-2'
@@ -50,4 +57,46 @@ RUN set -eux; \
 ENV PATH=/usr/bin:/bin \
     XDNA_SYSTEM_SITE=/usr/lib/python3.14/site-packages
 
-ENTRYPOINT ["/bin/bash", "-lc"]
+FROM base AS runtime
+
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    XDNA_SYSTEM_SITE=/usr/lib/python3.14/site-packages \
+    HOME=/cache \
+    XDG_CACHE_HOME=/cache \
+    XDG_DATA_HOME=/cache \
+    HF_HOME=/cache/huggingface \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /src
+COPY pyproject.toml README.md LICENSE ./
+COPY xdna_npu ./xdna_npu
+COPY engine ./engine
+COPY serve ./serve
+
+RUN set -eux; \
+  python3 -m venv /opt/venv; \
+  /opt/venv/bin/python -m pip install --no-cache-dir --upgrade pip; \
+  /opt/venv/bin/python -m pip install --no-cache-dir \
+      --index-url https://download.pytorch.org/whl/cpu \
+      --extra-index-url https://pypi.org/simple \
+      '.[serve]'; \
+  rm -rf /src; \
+  mkdir -p /cache/xdna-npu /cache/huggingface; \
+  chown -R 65534:65534 /cache
+
+COPY containers/npu-stack/entrypoint.sh /usr/local/bin/xdna-entrypoint
+RUN chmod 0755 /usr/local/bin/xdna-entrypoint
+
+USER 65534:65534
+VOLUME ["/cache"]
+ENTRYPOINT ["/usr/local/bin/xdna-entrypoint"]
+CMD ["xdna-npu", "--help"]
+
+# The serving variant is the same runtime plus the container contract; model
+# weights/kernels live in the /cache volume, prepared with `xdna-embed prepare`.
+FROM runtime AS serve
+
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:8080/health?deep=1" >/dev/null || exit 1
+CMD ["xdna-embed", "server", "-m", "minilm", "-b", "npu", "--host", "0.0.0.0", "--port", "8080"]

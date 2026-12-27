@@ -188,3 +188,95 @@ jobs:
           sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  publish-runtime:
+    name: Publish ${{ matrix.image }} to GHCR
+    needs: [build, publish-pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: xdna-npu-stack
+            target: runtime
+            healthcheck: "false"
+          - image: xdna-embed
+            target: serve
+            healthcheck: "true"
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=long
+          labels: |
+            org.opencontainers.image.title=xdna-npu-toolkit ${{ matrix.image }}
+            org.opencontainers.image.description=Matched AMD XDNA NPU runtime from xdna-npu-toolkit
+            org.opencontainers.image.vendor=xdna-npu-toolkit
+      - name: Build and push image with provenance and SBOM
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: containers/npu-stack/Dockerfile
+          target: ${{ matrix.target }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+      - name: Smoke-test published image by digest
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE_NAME: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          HAS_HEALTHCHECK: ${{ matrix.healthcheck }}
+        run: |
+          set -eux
+          image="ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST}"
+          docker run --rm "$image" xdna-npu --version
+          docker run --rm "$image" xdna-embed --version
+          docker run --rm --entrypoint /bin/sh "$image" -c 'test "$(id -u)" = "65534"'
+          if [ "$HAS_HEALTHCHECK" = "true" ]; then
+            docker run --rm "$image" xdna-embed server --help >/dev/null
+            hc=$(docker image inspect --format '{{json .Config.Healthcheck}}' "$image")
+            echo "$hc" | grep -q '/health?deep=1'
+            ports=$(docker image inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$image")
+            echo "$ports" | grep -q '8080/tcp'
+          fi
+      - name: Record image digest reference
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE_NAME: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          printf '%s\n' "ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST}" \
+            | tee "image-digest-${IMAGE_NAME}.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload image digest reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: image-digest-${{ matrix.image }}
+          path: image-digest-${{ matrix.image }}.txt
+          if-no-files-found: error
+          retention-days: 7
