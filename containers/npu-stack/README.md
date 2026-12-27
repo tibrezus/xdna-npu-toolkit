@@ -60,7 +60,7 @@ The image's default command runs `xdna-embed server -m minilm -b npu --host
 deployment is in [`containers/serve/docker-compose.yml`](../serve/docker-compose.yml):
 
 ```bash
-docker compose -f containers/serve/docker-compose.yml up -d
+docker compose -f containers/serve/docker-compose.yml --profile embed up -d
 curl -fsS 'http://127.0.0.1:8080/health?deep=1'
 ```
 
@@ -74,7 +74,7 @@ docker build -f containers/npu-stack/Dockerfile --target runtime \
 docker build -f containers/npu-stack/Dockerfile --target serve \
   -t xdna-embed:local .
 XDNA_EMBED_IMAGE=xdna-embed:local \
-  docker compose -f containers/serve/docker-compose.yml up -d
+  docker compose -f containers/serve/docker-compose.yml --profile embed up -d
 ```
 
 For repo tests inside the matched stack, `containers/npu-stack/run.sh` can

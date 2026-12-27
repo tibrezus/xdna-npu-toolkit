@@ -1,0 +1,379 @@
+openapi: 3.1.0
+info:
+  title: xdna-embed API
+  version: 0.1.0
+  description: |
+    OpenAI-compatible embedding server plus the rerank, model-list, health,
+    readiness and metrics endpoints exposed by `xdna-embed server`.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Liveness check, or deep readiness when ?deep=1
+      parameters:
+        - name: deep
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
+      responses:
+        "200":
+          description: Server is alive (shallow) or the default backend passed its probe (deep).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Deep probe failed; the default model/backend is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DegradedResponse"
+  /readyz:
+    get:
+      operationId: getReadyz
+      summary: Readiness probe (deep default-model check)
+      responses:
+        "200":
+          description: Default model/backend is ready to serve.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+        "503":
+          description: Default model/backend cannot serve yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DegradedResponse"
+  /v1/embeddings:
+    post:
+      operationId: createEmbeddings
+      summary: Create embeddings (OpenAI-compatible)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmbeddingRequest"
+      responses:
+        "200":
+          description: Embedding vectors in OpenAI response shape.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmbeddingResponse"
+        "400":
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request exceeds configured item/character limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Inference failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Model or backend could not be loaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/rerank:
+    post:
+      operationId: createRerank
+      summary: Bi-encoder cosine reranking (Cohere/Jina-shaped)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RerankRequest"
+      responses:
+        "200":
+          description: Ranked documents.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerankResponse"
+        "400":
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request exceeds configured item/character limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Inference failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Model or backend could not be loaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/models:
+    get:
+      operationId: listModels
+      summary: Registered models with machine capability flags
+      responses:
+        "200":
+          description: Model list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelList"
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Metrics as JSON or Prometheus text (?format=prometheus / Accept text/plain)
+      responses:
+        "200":
+          description: Metrics snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+            text/plain:
+              schema:
+                type: string
+components:
+  schemas:
+    EmbeddingRequest:
+      type: object
+      required: [input]
+      properties:
+        model:
+          type: string
+          description: Model alias; defaults to the server's configured model.
+        backend:
+          type: string
+          enum: [auto, cpu, gpu, npu]
+        input:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        encoding_format:
+          type: string
+          enum: [float, base64]
+          default: float
+        dimensions:
+          type: integer
+          minimum: 1
+    EmbeddingResponse:
+      type: object
+      required: [object, data, model, usage, xdna_meta]
+      properties:
+        object:
+          type: string
+          const: list
+        model:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/EmbeddingObject"
+        usage:
+          $ref: "#/components/schemas/Usage"
+        xdna_meta:
+          $ref: "#/components/schemas/XdnaMeta"
+    EmbeddingObject:
+      type: object
+      required: [object, embedding, index]
+      properties:
+        object:
+          type: string
+          const: embedding
+        embedding:
+          oneOf:
+            - type: string
+              description: Base64-encoded float32 bytes when encoding_format=base64.
+            - type: array
+              items:
+                type: number
+        index:
+          type: integer
+          minimum: 0
+    RerankRequest:
+      type: object
+      required: [query, documents]
+      properties:
+        model:
+          type: string
+        backend:
+          type: string
+          enum: [auto, cpu, gpu, npu]
+        query:
+          type: string
+          minLength: 1
+        documents:
+          type: array
+          minItems: 1
+          items:
+            oneOf:
+              - type: string
+              - type: object
+                required: [text]
+                properties:
+                  text:
+                    type: string
+        top_n:
+          type: integer
+          minimum: 1
+        return_documents:
+          type: boolean
+          default: false
+    RerankResponse:
+      type: object
+      required: [object, model, results, usage, xdna_meta]
+      properties:
+        object:
+          type: string
+          const: list
+        model:
+          type: string
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/RerankResult"
+        usage:
+          $ref: "#/components/schemas/Usage"
+        xdna_meta:
+          $ref: "#/components/schemas/XdnaMeta"
+    RerankResult:
+      type: object
+      required: [index, relevance_score]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        relevance_score:
+          type: number
+        document:
+          type: object
+          required: [text]
+          properties:
+            text:
+              type: string
+    ModelList:
+      type: object
+      required: [object, data]
+      properties:
+        object:
+          type: string
+          const: list
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Model"
+    Model:
+      type: object
+      required: [id, object, owned_by, npu, gpu, compiled, dim, pooling]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          const: model
+        owned_by:
+          type: string
+        npu:
+          type: boolean
+        gpu:
+          type: boolean
+        compiled:
+          type: boolean
+        dim:
+          type: integer
+          minimum: 0
+        pooling:
+          type: string
+          enum: [mean, cls, last_token]
+    Usage:
+      type: object
+      required: [prompt_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+          minimum: 0
+        total_tokens:
+          type: integer
+          minimum: 0
+    XdnaMeta:
+      type: object
+      required: [backend, batch_size, wall_ms, dim]
+      properties:
+        backend:
+          type: string
+        batch_size:
+          type: integer
+          minimum: 1
+        wall_ms:
+          type: number
+        dim:
+          type: integer
+          minimum: 0
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        deep:
+          type: boolean
+        model:
+          type: string
+    ReadyResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+        model:
+          type: string
+    DegradedResponse:
+      type: object
+      required: [status, error]
+      properties:
+        status:
+          type: string
+          enum: [degraded, unready]
+        error:
+          type: string
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+            code:
+              type: integer

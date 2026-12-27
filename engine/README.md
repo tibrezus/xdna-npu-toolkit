@@ -249,9 +249,16 @@ OpenAI-compatible, production-minded:
   `POST /v1/rerank` (bi-encoder cosine: `query` + `documents`, optional `top_n`
   and `return_documents`; the query and all documents go through one worker
   submission and results come back sorted by `relevance_score`),
-  `GET /v1/models` (NPU flags + the `compiled` forward mode), `GET /health?deep=1` (probe),
+  `GET /v1/models` (NPU flags + the `compiled` forward mode), `GET /health`
+  (liveness), `GET /health?deep=1` (deep probe), `GET /readyz` (readiness),
   `GET /metrics` (JSON by default; Prometheus exposition text with
   `?format=prometheus` or `Accept: text/plain` — see below).
+- **Structured logging**: `--log-level debug|info|warning|error` and
+  `--log-format text|json`; JSON mode emits one object per line (`ts`, `level`,
+  `event`, plus fields). Deployment presets (systemd, compose profiles, reverse
+  proxy TLS/auth, OpenAPI 3.1, Prometheus/Grafana) live in
+  [`docs/deployment.md`](../docs/deployment.md) and
+  [`docs/openapi.yaml`](../docs/openapi.yaml).
 - **Validation**: input count/length limits → proper OpenAI error codes.
 - **Graceful shutdown**: SIGTERM/SIGINT drain workers + close the socket.
 - **Multi-model warmup** (`--models a,b,c`): each listed alias is loaded on the
@@ -292,13 +299,14 @@ scrape_configs:
 published serving image (`ghcr.io/tibrezus/xdna-embed:<version>`, device
 `/dev/accel/accel0`, `memlock=-1`, cache volume `xdna-npu-cache:/cache`,
 `--models minilm`) with a healthcheck against `/health?deep=1`. Prepare the
-model/kernel cache once, then start it:
+model/kernel cache once, then start the `embed` profile (profiles for
+`diagnostics`, `cpu` and `gpu` are also in the same file):
 
 ```bash
 docker volume create xdna-npu-cache
 docker run --rm -v xdna-npu-cache:/cache \
   ghcr.io/tibrezus/xdna-embed:0.1.0 xdna-embed prepare minilm
-docker compose -f containers/serve/docker-compose.yml up -d
+docker compose -f containers/serve/docker-compose.yml --profile embed up -d
 curl -s 'http://127.0.0.1:8080/health?deep=1'
 ```
 

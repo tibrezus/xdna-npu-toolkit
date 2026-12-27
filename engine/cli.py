@@ -30,6 +30,7 @@ from xdna_npu.validate import Status, memlock_check
 from . import bench
 from . import provision
 from .provision import ProvisionError
+from .server import LOG_FORMATS, LOG_LEVELS
 
 from xdna_npu.ansi import BOLD, CYAN, DIM, GREEN, RED, YELLOW
 from xdna_npu.ansi import c as _c  # the one colour vocabulary (#98)
@@ -153,7 +154,8 @@ def cmd_server(args):
     serve(args.host, args.port, args.model, args.backend,
           max_batch=args.max_batch, window_ms=args.batch_window_ms,
           max_items=args.max_input_items, max_chars=args.max_text_chars,
-          use_compile=args.use_compile, extra_models=extra)
+          use_compile=args.use_compile, extra_models=extra,
+          log_level=args.log_level, log_format=args.log_format)
 
 
 def _compile_mode(args) -> bool:
@@ -424,6 +426,10 @@ def build_parser():
                     help="coalesce window in ms (0 disables batching; calls still serialised)")
     ps.add_argument("--max-input-items", type=int, default=4096)
     ps.add_argument("--max-text-chars", type=int, default=32768)
+    ps.add_argument("--log-level", choices=list(LOG_LEVELS), default="info",
+                    help="minimum log level for structured server logs (default: info)")
+    ps.add_argument("--log-format", choices=list(LOG_FORMATS), default="text",
+                    help="server log format: text (default) or one JSON object per line")
     ps.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="see `embed --compile`; a server pays the ~8s cold compile once "
