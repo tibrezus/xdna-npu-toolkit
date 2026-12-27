@@ -195,7 +195,14 @@ def test_pkgbuild_matches_the_one_version_home_and_the_packaging_contract():
 
 def test_cli_container_installs_the_same_packages_and_smokes_diagnostics():
     df = (ROOT / "containers" / "cli" / "Dockerfile").read_text()
-    assert "FROM python:3.12-slim" in df
+    m = re.search(r"^FROM python:(\d+)\.(\d+)-slim AS base$", df, re.M)
+    assert m, "containers/cli/Dockerfile must use a slim Python base image"
+    floor = re.search(r">=(\d+)\.(\d+)",
+                      _pyproject()["project"]["requires-python"])
+    assert floor, "pyproject requires-python must declare a >=X.Y floor"
+    assert (int(m.group(1)), int(m.group(2))) >= (
+        int(floor.group(1)), int(floor.group(2))), (
+            "container Python must be at least the declared project floor")
     assert "ARG EXTRAS=" in df
     assert 'pip install --no-cache-dir ".${EXTRAS}"' in df
     assert "xdna-npu --help > /dev/null" in df
