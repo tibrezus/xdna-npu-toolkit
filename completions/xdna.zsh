@@ -15,6 +15,7 @@ _xdna() {
     'embed-status:embedding runner readiness'
     'embed-export:export a HF embedding model to ONNX'
     'embed-run:run an embedding model (NPU compiled or CPU)'
+    'diagnostics:redacted support bundle (JSON) for bug reports'
     'embed:embed text(s) and print/store vectors'
     'serve:OpenAI-compatible /v1/embeddings + /v1/rerank server'
     'bench:benchmark backends across batch sizes'

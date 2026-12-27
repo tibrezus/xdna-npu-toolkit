@@ -21,6 +21,7 @@ from . import __version__
 from .ansi import BLUE, BOLD, GREEN, RED, YELLOW
 from .ansi import c as _c  # the one colour vocabulary (#98)
 from .detect import detect
+from .diagnostics import cmd_diagnostics
 from .embed import AMD_INDEX, AMD_PKGS, INSTALL_TIMEOUT, probe_ep
 from .errors import XdnaToolkitError
 from .export_model import export_to_onnx
@@ -448,6 +449,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("status", help="one-line machine-readable status")
     sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("diagnostics",
+                        help="redacted support bundle (JSON) for bug reports")
+    add_common(sp)
+    sp.add_argument("--output", help="write the bundle to FILE instead of stdout")
+    sp.set_defaults(func=cmd_diagnostics)
 
     return p
 

@@ -20,8 +20,59 @@ open tool *can* — see [Why can't I run LLMs on my XDNA 1 NPU?](#why-cant-i-run
 below. This toolkit is the honest, working layer *underneath* that: it gets the NPU
 fully enabled and tells you exactly what is and isn't possible on your silicon.
 
-Deep-dive documentation (embeddings on XDNA 1, model compilation, the
-embed-runner, benchmarks) lives in the
+## Quick starts
+
+One copy-paste path per intent; deeper task pages are linked below each block.
+
+### Diagnostics
+
+```bash
+pipx install xdna-npu-toolkit
+xdna setup
+xdna doctor --json
+xdna diagnostics --output diagnostics.json
+```
+
+`xdna setup` plans/fixes memlock and power mode (asks before root; `--dry-run`,
+`--yes`, `--json`). `xdna diagnostics` writes the redacted support bundle for
+[bug reports](.github/ISSUE_TEMPLATE/bug_report.md). See
+[install.md](docs/install.md) and [troubleshooting.md](docs/troubleshooting.md).
+
+### Embeddings
+
+```bash
+pipx install 'xdna-npu-toolkit[serve]'
+xdna models
+xdna prepare minilm
+xdna embed -m minilm -b npu "a dog runs in the park"
+```
+
+Recommended alias per family: `bert384 -> minilm`, `qwen -> qwen3-0.6b`. See
+[quickstart.md](docs/quickstart.md), [cli.md](docs/cli.md) and
+[engine/README.md](engine/README.md).
+
+### Serving
+
+```bash
+docker volume create xdna-npu-cache
+docker run --rm -v xdna-npu-cache:/cache \
+  ghcr.io/tibrezus/xdna-embed:0.1.0 xdna-embed prepare minilm
+docker run --rm -p 127.0.0.1:8080:8080 \
+  --device /dev/accel/accel0 --ulimit memlock=-1:-1 \
+  -v xdna-npu-cache:/cache \
+  ghcr.io/tibrezus/xdna-embed:0.1.0
+curl -fsS 'http://127.0.0.1:8080/health?deep=1'
+```
+
+Local install: `xdna serve -m minilm -b npu --port 8080`. Systemd/compose
+profiles, reverse-proxy TLS/auth, readiness (`/readyz`) and monitoring are in
+[deployment.md](docs/deployment.md); the HTTP contract is
+[api-reference.md](docs/api-reference.md) / [openapi.yaml](docs/openapi.yaml).
+
+More: [docs/README.md](docs/README.md) (docs map),
+[compatibility.md](docs/compatibility.md) (supported distro/kernel/XRT/Python/
+mlir-aie/firmware/XDNA matrix), [background.md](docs/background.md) (LLM
+feasibility and measurement-history pointers), and the
 [wiki](https://github.com/tibrezus/xdna-npu-toolkit/wiki).
 
 ---
@@ -55,7 +106,7 @@ rows, AIE generation) and firmware version. This is a *metadata-only* query — 
 not allocate DMA buffers — so it works for any user with access to the device node,
 with no raised memlock limit and no root.
 
-## Quick start
+## Installation
 
 Install the released package from PyPI in an isolated environment:
 
@@ -187,42 +238,11 @@ npu=/dev/accel/accel0 gen=XDNA 1 cols=5 fw=1.5.5.391 llm_capable=no
 
 ## Why can't I run LLMs on my XDNA 1 NPU?
 
-The XDNA NPU is a **spatial dataflow accelerator**, not a programmable GPU. It cannot
-run arbitrary code — every op must be *offline compiled, place-and-routed onto the AIE
-tile array*, and shipped as an `.xclbin` overlay bitstream. Running a transformer
-therefore needs four proprietary layers stacked on top of the open kernel driver:
-
-1. an **operator compiler** (VAIP / Vitis AI),
-2. **precompiled overlays** (`.xclbin` binaries),
-3. an **ONNX-RT execution provider**, and
-4. a **tuned, quantized model zoo**.
-
-That entire stack is built Windows-first, and the open turnkey Linux runners
-(FastFlowLM, Lemonade 10) compile their overlays for **XDNA 2** (Strix Point:
-8 columns, AIE2P tiles, ~50 TOPS). Your XDNA 1 chip is 5 columns of AIE-ML (~10 TOPS);
-an 8-column AIE2P overlay simply cannot load on it. There is no open AIE overlay
-compiler and no redistributable Phoenix overlay, so it cannot be rebuilt from source.
-
-This is **not** fixable by removing the `cols < 8` guard in those tools — that just
-changes the error from a clean message to an XRT overlay-load failure. See the
-[full feasibility analysis](https://github.com/tibrezus/FastFlowLM/blob/docs/xdna1-feasibility/docs/XDNA1-FEASIBILITY.md)
-in the FastFlowLM fork.
-
-### The realistic local-LLM path on a 7840HS
-
-Use the **integrated GPU (Radeon 780M) via ROCm/HIP**, which shares system memory:
-
-```bash
-# llama.cpp with: -DLLAMA_HIPBLAS=ON -DLLAMA_HIP_UMA=ON
-```
-
-Set **no** `HSA_OVERRIDE_GFX_VERSION` / `PYTORCH_ROCM_ARCH` if `rocminfo` already
-lists your tile (on this machine it lists `gfx1103`). Those exports are for
-fooling a stack into building for a tile it does not know — aimed at the wrong
-tile (e.g. `gfx1100` on a `gfx1103` box) they break the build instead.
-
-The NPU stays enabled and ready for classic ONNX vision/NLP workloads once a
-redistributable Phoenix overlay exists.
+The XDNA NPU is a **spatial dataflow accelerator**, not a programmable GPU;
+LLM overlays from FastFlowLM/Lemonade target XDNA 2 (8 columns, AIE2P), while
+XDNA 1 Phoenix has 5 AIE-ML columns. The full feasibility analysis and the
+integrated-GPU (ROCm/HIP) fallback live in
+[background.md](docs/background.md); measurement history is linked there too.
 
 ## Run embeddings with `xdna`
 
@@ -399,6 +419,9 @@ xdna_npu/                  the `xdna-npu` diagnostic CLI (stdlib only)
   probe.py      live probes + recorded capability facts
   ansi.py       shared colour vocabulary for both CLIs
   cli.py        argparse front-end
+  diagnostics.py  redacted support bundle for bug reports
+  compatibility.py  evidence-checked compatibility matrix
+  unified.py    unified `xdna` CLI dispatcher + config precedence
 engine/                   the `xdna-embed` engine: backends, registry, CLI, HTTP server
 containers/               published NPU-stack/serving images + local build paths
 serve/                  serving experiments + benchmarks (see BENCHMARK.md caveat: #24)

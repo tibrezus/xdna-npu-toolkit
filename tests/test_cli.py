@@ -133,7 +133,7 @@ def test_probe_defaults_to_probe_report(capsys, monkeypatch):
 # --- parser surface -------------------------------------------------------------
 
 SUBCOMMANDS = ["doctor", "detect", "validate", "setup", "enable", "embed-check", "embed-setup",
-               "embed-status", "embed-export", "embed-run", "probe", "status"]
+               "embed-status", "embed-export", "embed-run", "probe", "status", "diagnostics"]
 
 
 def test_help_lists_every_subcommand(capsys):
