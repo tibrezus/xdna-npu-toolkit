@@ -106,6 +106,22 @@ def test_openapi_document_is_3_1_with_the_required_operations_and_refs():
         assert op["operationId"]
         assert code in op["responses"]
         assert "description" in op["responses"][code]
+    expected_refs = {
+        ("/v1/embeddings", "post", "200"): "EmbeddingResponse",
+        ("/v1/embeddings", "post", "400"): "ErrorResponse",
+        ("/v1/rerank", "post", "200"): "RerankResponse",
+        ("/v1/rerank", "post", "503"): "ErrorResponse",
+        ("/v1/models", "get", "200"): "ModelList",
+        ("/health", "get", "200"): "HealthResponse",
+        ("/health", "get", "503"): "DegradedResponse",
+        ("/readyz", "get", "200"): "ReadyResponse",
+        ("/readyz", "get", "503"): "DegradedResponse",
+    }
+    for (path, method, code), component in expected_refs.items():
+        schema = doc["paths"][path][method]["responses"][code]["content"]
+        schema = schema["application/json"]["schema"]
+        assert schema.get("$ref") == f"#/components/schemas/{component}", (
+            path, method, code, schema)
     schemas = doc["components"]["schemas"]
     for name, schema in schemas.items():
         jsonschema.Draft202012Validator.check_schema(schema)
