@@ -138,26 +138,71 @@ class _QKV:
 
 def _infer_n_layers(keys) -> int:
     """Count encoder layers from safetensors keys (same rule as the frozen builder)."""
-    idx = [int(k.split(".")[2]) for k in keys if k.startswith("encoder.layer.")]
+    idx = [int(k.split(".")[2]) for k in keys
+           if k.startswith("encoder.layer.")
+           or k.startswith("encoder.layers.")]  # plural: CLIP text (#225)
     return max(idx) + 1 if idx else 0
 
 
 def _strip_prefix(W: dict) -> dict:
-    """Drop a wrapper prefix (`bert.` / `model.`) when the checkpoint carries one."""
-    key = "embeddings.word_embeddings.weight"
-    if key in W:
-        return W
-    for k in W:
-        if k.endswith("." + key):
-            prefix = k[: -len(key)]
-            if not all(kk.startswith(prefix) for kk in W):
+    """Drop a wrapper prefix (`bert.` / `model.` / `text_model.`) when the
+    checkpoint carries one. The anchor is the first embedding tensor the
+    generic forward reads: word_embeddings (BERT) or token_embedding (CLIP
+    text, #225 — CLIP has no word piece embeddings)."""
+    for key in ("embeddings.word_embeddings.weight",
+                "embeddings.token_embedding.weight"):
+        if key in W:
+            if any(k.endswith("." + key) for k in W):
                 raise ValueError(
-                    f"checkpoint mixes '{prefix}'-prefixed and bare keys; expected "
-                    f"one BERT weight layout")
-            return {kk[len(prefix):]: v for kk, v in W.items()}
+                    "checkpoint carries both a bare and a wrapped "
+                    f"'{key}' -- two mixed layouts")
+            return W
+        for k in W:
+            if k.endswith("." + key):
+                prefix = k[: -len(key) - 1] + "."
+                # strip the wrapper from the keys that carry it; heads outside
+                # the wrapper (CLIP's text_projection.weight, #225) pass
+                # through. A collision (same logical key bare AND wrapped)
+                # means two mixed layouts -- refuse.
+                stripped = {kk[len(prefix):] if kk.startswith(prefix) else kk: v
+                            for kk, v in W.items()}
+                if len(stripped) != len(W):
+                    raise ValueError(
+                        f"checkpoint mixes '{prefix}'-prefixed and bare keys; expected "
+                        f"one BERT weight layout")
+                return stripped
     raise ValueError(
-        f"checkpoint has no '{key}' tensor -- not a BERT-class encoder "
-        f"(the compiled forward reads the BERT weight layout)")
+        "checkpoint has neither 'embeddings.word_embeddings.weight' nor "
+        "'embeddings.token_embedding.weight' -- not a BERT-class encoder "
+        "(the compiled forward reads the BERT weight layout)")
+
+
+_CLIP_KEY_MAP = [
+    ("encoder.layers.", "encoder.layer."),
+    ("self_attn.q_proj.", "attention.self.query."),
+    ("self_attn.k_proj.", "attention.self.key."),
+    ("self_attn.v_proj.", "attention.self.value."),
+    ("self_attn.out_proj.", "attention.output.dense."),
+    ("layer_norm1.", "attention.output.LayerNorm."),
+    ("layer_norm2.", "output.LayerNorm."),
+    ("mlp.fc1.", "intermediate.dense."),
+    ("mlp.fc2.", "output.dense."),
+    ("position_embedding.", "position_embeddings."),
+]
+
+
+def _normalize_clip_layout(W: dict) -> dict:
+    """Rename CLIP-text layer keys to the BERT layout the generic forward
+    reads (#225). Applied when the checkpoint speaks CLIP (`encoder.layers.`
+    + `self_attn.`); plain BERT checkpoints pass through untouched."""
+    if "encoder.layers.0.self_attn.q_proj.weight" not in W:
+        return W
+    out = {}
+    for k, v in W.items():
+        for new, old in _CLIP_KEY_MAP:
+            k = k.replace(new, old)
+        out[k] = v
+    return out
 
 
 def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
@@ -171,9 +216,12 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
             f"manifest n_heads={n_heads} does not divide hidden={hidden}")
     with safe_open(str(Path(weights_dir) / "model.safetensors"), framework="numpy") as f:
         W = {k: f.get_tensor(k) for k in f.keys()}
-    W = _strip_prefix(W)
+    W = _normalize_clip_layout(_strip_prefix(W))
     n_layers = _infer_n_layers(W.keys())
-    w_hidden = W["embeddings.word_embeddings.weight"].shape[1]
+    emb_key = ("embeddings.word_embeddings.weight"
+               if "embeddings.word_embeddings.weight" in W
+               else "embeddings.token_embedding.weight")
+    w_hidden = W[emb_key].shape[1]
     if w_hidden != hidden:
         raise ValueError(
             f"weights hidden={w_hidden} != manifest hidden={hidden} "
@@ -189,14 +237,27 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
     def L(prefix):
         return _Linear(W[f"{prefix}.weight"], W[f"{prefix}.bias"], gemms)
 
+    # CLIP text (#225): no token_type embeddings at all — the forward adds
+    # zeros, so an absent tensor becomes zeros. Optional, not a second layout.
+    tok_emb = W.get("embeddings.token_type_embeddings.weight")
+    tok_t = (torch.from_numpy(tok_emb.astype(np.float32)).bfloat16()
+             if tok_emb is not None
+             else torch.zeros(1, hidden).bfloat16())
+
     return {
         "_cfg": dict(n_layers=n_layers, hidden=hidden, n_heads=n_heads,
-                     head_dim=hidden // n_heads, pooling=entry["pooling"]),
-        "word_emb": arr("embeddings.word_embeddings.weight"),
+                     head_dim=hidden // n_heads, pooling=entry["pooling"],
+                     causal=bool(entry.get("causal", False)),
+                     activation=entry.get("activation", "gelu"),
+                     norm_order=entry.get("norm_order", "post")),
+        "word_emb": arr(emb_key),
         "pos_emb": arr("embeddings.position_embeddings.weight"),
-        "tok_emb": arr("embeddings.token_type_embeddings.weight"),
-        "emb_ln_w": arr("embeddings.LayerNorm.weight"),
-        "emb_ln_b": arr("embeddings.LayerNorm.bias"),
+        "tok_emb": tok_t,
+        # CLIP text (#225): no embedding LayerNorm at all — None means the
+        # forward skips it (not zeros, which would kill the signal).
+        **({"emb_ln_w": arr("embeddings.LayerNorm.weight"),
+            "emb_ln_b": arr("embeddings.LayerNorm.bias")}
+           if "embeddings.LayerNorm.weight" in W else {}),
         "layers": [{
             "qkv": _QKV(
                 W[f"encoder.layer.{i}.attention.self.query.weight"],
@@ -213,6 +274,14 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
             "oln_w": arr(f"encoder.layer.{i}.output.LayerNorm.weight"),
             "oln_b": arr(f"encoder.layer.{i}.output.LayerNorm.bias"),
         } for i in range(n_layers)],
+        # CLIP text head (#225): the shared-space projection applied after
+        # pooling; absent for plain BERT embedders.
+        **({"proj_w": arr("text_projection.weight")}
+           if "text_projection.weight" in W else {}),
+        # CLIP text (#225): a final LayerNorm before pooling; absent in BERT.
+        **({"final_ln_w": arr("final_layer_norm.weight"),
+            "final_ln_b": arr("final_layer_norm.bias")}
+           if "final_layer_norm.weight" in W else {}),
     }
 
 
@@ -230,22 +299,50 @@ def forward(model: dict, ids, mask) -> np.ndarray:
     mask_t = torch.from_numpy(mask)
     x = model["word_emb"][ids_t] + model["pos_emb"][torch.arange(S)[None]] \
         + model["tok_emb"][torch.zeros_like(ids_t)]
-    x = _ln(x, model["emb_ln_w"], model["emb_ln_b"])
+    if model.get("emb_ln_w") is not None:
+        x = _ln(x, model["emb_ln_w"], model["emb_ln_b"])
     ext = mask_t[:, None, None, :].to(torch.bfloat16)
+    causal = torch.triu(torch.full((S, S), -1e4, dtype=torch.bfloat16),
+                        diagonal=1) if cfg.get("causal") else None
+    def _act(t):
+        return (t * torch.sigmoid(1.702 * t) if cfg.get("activation") == "quickgelu"
+                else torch.nn.functional.gelu(t))
     sqrt_hd = float(np.sqrt(head_dim))
     assert len(model["layers"]) == n_layers, (len(model["layers"]), n_layers)
+    pre_norm = cfg.get("norm_order") == "pre"
+
+    def sp(t):
+        return t.reshape(B, S, n_heads, head_dim).permute(0, 2, 1, 3)
+
     for ly in model["layers"]:
+        if pre_norm:
+            # CLIP text (#225): norm BEFORE the block, residual around it
+            q, k, v = ly["qkv"](_ln(x, ly["aln_w"], ly["aln_b"]))
+            q, k, v = sp(q), sp(k), sp(v)
+            scores = (q @ k.transpose(-2, -1)) / sqrt_hd + (1.0 - ext) * -1e4
+            if causal is not None:
+                scores = scores + causal
+            attn = torch.softmax(scores.float(), -1).to(torch.bfloat16)
+            ctx = (attn @ v).permute(0, 2, 1, 3).reshape(B, S, hidden)
+            x = x + ly["o"](ctx)
+            h = ly["f2"](_act(ly["f1"](_ln(x, ly["oln_w"], ly["oln_b"]))))
+            x = x + h
+            continue
         q, k, v = ly["qkv"](x)
         def sp(t):
             return t.reshape(B, S, n_heads, head_dim).permute(0, 2, 1, 3)
         q, k, v = sp(q), sp(k), sp(v)
         scores = (q @ k.transpose(-2, -1)) / sqrt_hd + (1.0 - ext) * -1e4
+        if causal is not None:
+            scores = scores + causal
         attn = torch.softmax(scores.float(), -1).to(torch.bfloat16)
         ctx = (attn @ v).permute(0, 2, 1, 3).reshape(B, S, hidden)
         ctx = ly["o"](ctx)
         x = _ln(x + ctx, ly["aln_w"], ly["aln_b"])
-        h = ly["f2"](torch.nn.functional.gelu(ly["f1"](x)))
+        h = ly["f2"](_act(ly["f1"](x)))
         x = _ln(x + h, ly["oln_w"], ly["oln_b"])
+    if model.get("final_ln_w") is not None:
+        x = _ln(x, model["final_ln_w"], model["final_ln_b"])
     if pooling == "cls":
         pooled = x[:, 0]
     elif pooling == "last_token":
@@ -255,6 +352,8 @@ def forward(model: dict, ids, mask) -> np.ndarray:
     else:  # mean
         m = mask_t[:, :, None].to(torch.bfloat16)
         pooled = (x * m).sum(1) / m.sum(1).clamp(min=1e-9)
+    if model.get("proj_w") is not None:
+        pooled = pooled @ model["proj_w"].t()
     return F.normalize(pooled.float(), dim=1).numpy()
 
 
