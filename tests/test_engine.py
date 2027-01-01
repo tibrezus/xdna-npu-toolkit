@@ -1538,3 +1538,19 @@ def test_open_npu_kernel_delegates_to_fast_kernel(monkeypatch):
     monkeypatch.setitem(sys.modules, "fast_kernel", fk)
     backends.open_npu_kernel("x", "i", 4096, 384, 384, "in", "out")
     assert calls and calls[0][0][:5] == ("x", "i", 4096, 384, 384)
+
+
+def test_the_bert384_family_gains_the_three_zero_kernel_adds():
+    """#222: arctic-embed-s / multi-qa-minilm / paraphrase-minilm-l12 share the
+    same 384/1536 GEMM shapes -- registry entries only, no new xclbins. Each
+    joins the family the way #176 did; prepare validates their configs."""
+    for alias, hf, pooling in (
+        ("arctic-embed-s", "Snowflake/snowflake-arctic-embed-s", "cls"),
+        ("multi-qa-minilm", "sentence-transformers/multi-qa-MiniLM-L6-cos-v1",
+         "mean"),
+        ("paraphrase-minilm-l12",
+         "sentence-transformers/paraphrase-MiniLM-L12-v2", "mean"),
+    ):
+        s = models.REGISTRY[alias]
+        assert (s.hf_id, s.dim, s.max_seq, s.pooling, s.npu) == (
+            hf, 384, 64, pooling, "bert384"), alias

@@ -29,7 +29,7 @@ ruff check packaging
 # unit/integration suite + coverage ratchet
 python -m pytest -q tests
 python -m pytest -q --cov=engine --cov=xdna_npu --cov-report=term-missing \
-  --cov-report=json:cov.json --cov-fail-under=97.53 tests
+  --cov-report=json:cov.json --cov-fail-under=97.58 tests
 python scripts/check_coverage_slack.py --json cov.json
 
 # generated docs and citations

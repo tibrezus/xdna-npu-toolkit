@@ -303,7 +303,10 @@ the **accelerator > CPU > NPU** — MiniLM 0.96 ms/text on the iGPU vs 1.34 CPU 
 3.03 NPU at batch 64 (CPU vs NPU 2.3× at MiniLM scale, Qwen3-0.6B 1.88×; the
 separate bf16 benchmark in [serve/BENCHMARK.md](serve/BENCHMARK.md) reports
 2.72× from its 1.23 vs 3.34 ms/text pair).
-The NPU path is correct (cos 0.9995 vs CPU) and is useful for offload/power,
+The NPU path is correct (bf16 cosine ≥ 0.998 vs CPU on the fixed
+`engine.evalprobe` probe set — family floor 0.99816, measured; 0.9995-class on
+the easy bench texts, probe-set dependent — see the measured table in
+[engine/README.md](engine/README.md)) and is useful for offload/power,
 not for speed, on this silicon. Numbers and method:
 [wiki Benchmarks](https://github.com/tibrezus/xdna-npu-toolkit/wiki/Benchmarks).
 

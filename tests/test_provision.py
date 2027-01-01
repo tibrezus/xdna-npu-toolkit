@@ -67,9 +67,19 @@ class FakeStore:
         dest.write_bytes(self.files[(repo_id, source)])
 
 
+def _minilm_config() -> bytes:
+    """A real minimal bert384 config: prepare validates it since #222."""
+    return json.dumps({
+        "model_type": "bert", "hidden_size": 384, "intermediate_size": 1536,
+        "num_attention_heads": 12, "num_hidden_layers": 6,
+        "vocab_size": 30522, "max_position_embeddings": 512,
+    }).encode()
+
+
 def _weights_files(hf_id):
     return {
-        (hf_id, name): f"{hf_id}/{name}".encode()
+        (hf_id, name): (_minilm_config() if name == "config.json"
+                        else f"{hf_id}/{name}".encode())
         for name in provision.WEIGHT_FILES
     }
 
@@ -378,15 +388,21 @@ def test_prepare_cpu_only_model_needs_no_network(cache):
 
 
 def test_prepare_compiled_family_requires_compile_or_action():
-    # Isolated gemms root so a manifest from another test cannot leak in.
+    # Isolated gemms root AND isolated user cache (#222: a leftover junk
+    # config.json in the real ~/.cache/xdna-npu used to leak into this test).
+    import shutil
+    import tempfile
     monkeypatch = pytest.MonkeyPatch()
+    user_cache = tempfile.mkdtemp()
+    monkeypatch.setenv("XDG_CACHE_HOME", user_cache)
     try:
         monkeypatch.setenv("XDNA_GEMM_ROOT", "/tmp/nonexistent-xdna-gemms-207")
         from engine.compile import geometry_from_config, write_manifest
-        geom = geometry_from_config({
+        cfg768 = {
             "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
             "num_attention_heads": 12, "num_hidden_layers": 12, "vocab_size": 30522,
-            "max_position_embeddings": 512})
+            "max_position_embeddings": 512}
+        geom = geometry_from_config(cfg768)
         # register a compiled alias without kernel files
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -402,7 +418,11 @@ def test_prepare_compiled_family_requires_compile_or_action():
                             "xclbin_sha256": "0" * 64} for s in geom.shapes],
                 "models": [geom.model_entry("org/compiled", "org/compiled")],
             }, td / geom.family / "manifest.json")
-            store = FakeStore(_weights_files("org/compiled"))
+            weights = _weights_files("org/compiled")
+            # a compiled 768-family model ships ITS geometry, not minilm's
+            # (#222: prepare validates config vs family)
+            weights[("org/compiled", "config.json")] = json.dumps(cfg768).encode()
+            store = FakeStore(weights)
             res = provision.prepare_model("org/compiled", store=store,
                                           xdna_gen="XDNA 1")
             assert not res["ok"] and res["status"] == "action_required"
@@ -421,6 +441,7 @@ def test_prepare_compiled_family_requires_compile_or_action():
             assert res["ok"] and res["kernels"]["status"] == "compiled"
     finally:
         monkeypatch.undo()
+        shutil.rmtree(user_cache, ignore_errors=True)
 
 
 def test_prepare_compile_failure_is_reported(cache, monkeypatch):
@@ -784,3 +805,69 @@ def test_has_pyxrt_real_and_selftest_default_factory(monkeypatch):
                         lambda name, spec: _Eng([[1.0, 0.0], [0.0, 1.0]]))
     rep = provision.selftest_report("minilm")
     assert rep["ok"] and rep["status"] == "ok"
+
+
+# ─── registry-vs-config validation (#222) ──────────────────────────────────
+
+def test_prepare_validates_downloaded_config_and_reports_checked(cache, monkeypatch):
+    kernel_files = _fake_artifacts(monkeypatch)
+    spec = models.resolve("minilm")
+    store = _store_for(spec, kernel_files)
+    res = provision.prepare_model("minilm", store=store, xdna_gen="XDNA 1")
+    assert res["ok"] and res["config_checked"] is True
+
+
+def test_prepare_config_mismatch_is_an_error_with_remediation(cache, monkeypatch):
+    kernel_files = _fake_artifacts(monkeypatch)
+    spec = models.resolve("minilm")
+    weights = _weights_files(spec.hf_id)
+    weights[(spec.hf_id, "config.json")] = json.dumps({
+        "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
+        "num_attention_heads": 12, "num_hidden_layers": 12,
+        "vocab_size": 30522, "max_position_embeddings": 512,
+    }).encode()
+    store = _store_for(spec, kernel_files, weights=weights)
+    res = provision.prepare_model("minilm", store=store, xdna_gen="XDNA 1")
+    assert res["ok"] is False and res["status"] == "error"
+    assert "bert-768-3072" in res["error"] and "bert-384-1536" in res["error"]
+    assert res["config_checked"] is False
+    assert "xdna-embed prepare -m minilm" in res["next_command"]
+    assert "rm -rf" in res["next_command"]
+
+
+def test_prepare_unparseable_config_is_an_error(cache, monkeypatch):
+    kernel_files = _fake_artifacts(monkeypatch)
+    spec = models.resolve("minilm")
+    weights = _weights_files(spec.hf_id)
+    weights[(spec.hf_id, "config.json")] = b"not json at all"
+    store = _store_for(spec, kernel_files, weights=weights)
+    res = provision.prepare_model("minilm", store=store, xdna_gen="XDNA 1")
+    assert res["ok"] is False and res["status"] == "error"
+    assert "config.json" in res["error"]
+
+
+def test_prepare_found_weights_without_config_skip_check_visibly(cache, monkeypatch):
+    """Legacy found-weights layouts may lack config.json: the skip must be
+    reported (`config_checked: false`), never silent."""
+    kernel_files = _fake_artifacts(monkeypatch)
+    spec = models.resolve("minilm")
+    _write_weights(cache, "minilm", spec)
+    store = _store_for(spec, kernel_files)
+    res = provision.prepare_model("minilm", store=store, xdna_gen="XDNA 1")
+    assert res["ok"] and res["config_checked"] is False
+
+
+def test_prepare_qwen_decoder_config_parses_but_skips_geometry(cache, monkeypatch):
+    kernel_files = {
+        (provision.KERNEL_REPO, f"kernels/fake/{d}"): content
+        for d, content in {"a.xclbin": b"qwen-x", "a.insts.txt": b"qwen-i"}.items()
+    }
+    items = []
+    for dest, content in {"a.xclbin": b"qwen-x", "a.insts.txt": b"qwen-i"}.items():
+        items.append((dest, f"kernels/fake/{dest}", len(content),
+                      hashlib.sha256(content).hexdigest()))
+    monkeypatch.setitem(provision.KERNEL_ARTIFACTS, "qwen", tuple(items))
+    spec = models.resolve("qwen3-0.6b")
+    store = _store_for(spec, kernel_files)
+    res = provision.prepare_model("qwen3-0.6b", store=store, xdna_gen="XDNA 1")
+    assert res["ok"] and res["config_checked"] is True

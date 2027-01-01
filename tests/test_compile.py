@@ -27,12 +27,14 @@ from engine.compile import (
     GemmShape,
     IronToolchain,
     build_kernels,
+    ADAPTER_FAMILIES,
     compile_model,
     compiled_specs,
     find_toolchain,
     geometry_from_config,
     read_config,
     read_manifest,
+    validate_registered_geometry,
     write_manifest,
 )
 from xdna_npu.errors import StackNotReadyError
@@ -873,3 +875,59 @@ def test_compile_model_records_target_and_rebuilds_on_a_target_change(
                        target="aie2")
     assert r3.reused is False, "a different target must rebuild the kernels"
     assert read_manifest(r3.manifest_path)["target"] == "aie2"
+
+
+# ─── validate_registered_geometry: the registry is checked, not trusted (#222) ─
+
+def _spec(alias="minilm", hf="sentence-transformers/all-MiniLM-L6-v2",
+          dim=384, pooling="mean", npu="bert384", max_seq=64):
+    return models.ModelSpec(alias=alias, hf_id=hf, dim=dim, max_seq=max_seq,
+                            pooling=pooling, normalize=True, npu=npu)
+
+
+def test_validator_accepts_a_matching_bert384_config():
+    geom = validate_registered_geometry(_spec(), CONFIG_384)
+    assert geom.family == "bert-384-1536"
+    assert geom.n_heads == 12 and geom.hidden == 384
+
+
+def test_validator_refuses_a_foreign_geometry_by_name():
+    with pytest.raises(ValueError, match=r"bert-768-3072.*bert-384-1536"):
+        validate_registered_geometry(_spec(), CONFIG_768)
+
+
+def test_validator_refuses_registry_dim_lying_about_the_config():
+    spec = _spec(dim=512)
+    with pytest.raises(ValueError, match=r"dim=512 != config hidden_size=384"):
+        validate_registered_geometry(spec, CONFIG_384)
+
+
+def test_validator_enforces_the_frozen_forward_head_pin():
+    cfg = dict(CONFIG_384, num_attention_heads=6)
+    with pytest.raises(ValueError, match=r"runs 12 heads at hidden 384"):
+        validate_registered_geometry(_spec(), cfg)
+
+
+def test_validator_refuses_seq_beyond_the_compiled_geometry():
+    with pytest.raises(ValueError, match=r"max_seq=128 exceeds"):
+        validate_registered_geometry(_spec(max_seq=128), CONFIG_384)
+
+
+def test_validator_inherits_the_architecture_and_pooling_gates():
+    with pytest.raises(ValueError, match="not a BERT-class encoder"):
+        validate_registered_geometry(_spec(), dict(CONFIG_384, model_type="gemma3"))
+    with pytest.raises(ValueError, match="unknown pooling"):
+        validate_registered_geometry(_spec(pooling="max"), CONFIG_384)
+    with pytest.raises(ValueError, match="max_position_embeddings=32"):
+        validate_registered_geometry(_spec(), dict(CONFIG_384, max_position_embeddings=32))
+
+
+def test_validator_maps_adapters_to_published_families():
+    assert ADAPTER_FAMILIES == {"bert384": "bert-384-1536", "qwen": None}
+    # a compiled family: the adapter name IS the family id (#175)
+    geom = validate_registered_geometry(_spec(npu="bert-384-1536"), CONFIG_384)
+    assert geom.family == "bert-384-1536"
+
+
+def test_validator_defers_decoder_families_to_weight_load_time():
+    assert validate_registered_geometry(_spec(npu="qwen"), CONFIG_384) is None
