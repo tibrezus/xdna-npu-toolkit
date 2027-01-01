@@ -168,6 +168,13 @@ class TorchBackend:
     device = "cpu"                      # per-subclass; __init__ arg overrides
 
     def __init__(self, spec: ModelSpec, device: str | None = None, use_compile: bool = False):
+        from .reranker import is_cross_encoder
+        if is_cross_encoder(spec):
+            # Same refusal as the NPU side: a reranker has no embedding
+            # forward. CPU reranking goes through `cpu_scorer` (#223).
+            raise RuntimeError(
+                f"model '{spec.alias}' is a cross-encoder reranker, not an "
+                f"embedder: use POST /v1/rerank or `xdna-embed rerank`.")
         from transformers import AutoTokenizer
         self.spec = spec
         self.device = device or self.device
@@ -254,6 +261,13 @@ class NpuBackend:
     name = "npu"
 
     def __init__(self, spec: ModelSpec):
+        from .reranker import is_cross_encoder
+        if is_cross_encoder(spec):
+            # Plain RuntimeError (#101 category: registry fact). A reranker is
+            # not an embedder -- its output is a relevance score, not a vector.
+            raise RuntimeError(
+                f"model '{spec.alias}' is a cross-encoder reranker, not an "
+                f"embedder: use POST /v1/rerank or `xdna-embed rerank`.")
         if not npu_available():
             # StackNotReady: the machine lacks a usable node -- doctor/enable
             # is the remedy, which is the "environment" category (#101).
@@ -416,6 +430,76 @@ def _bert384_family(spec: ModelSpec):
     return tok, forward
 
 
+class QwenShared:
+    """Everything the two qwen families (embedding #176, reranker #223) share.
+
+    One tokenizer/model/weights/backend set per process: the decoder weights
+    differ per alias, so a shared object is keyed by the resolved weights path
+    — the reranker and the embedder are DIFFERENT models and must not share a
+    loaded model dict.
+    """
+    def __init__(self, tok, model, weights, meta, npu, forward):
+        self.tok = tok
+        self.model = model
+        self.weights = weights
+        self.meta = meta
+        self.npu = npu
+        self.forward = forward
+
+
+_QWEN_SHARED: dict[str, "QwenShared"] = {}
+
+
+def _shared_qwen(spec: ModelSpec) -> "QwenShared":
+    """Lazy, weights-keyed qwen engine (the ONE frozen-import site).
+
+    `meta` carries the frozen module's architecture constants so
+    engine/reranker.py#hidden_last can run the same algebra without importing
+    a frozen module itself (ADR-0002: every serve/ import stays in this file).
+    """
+    key = str(_resolve_qwen_weights(spec))
+    shared = _QWEN_SHARED.get(key)
+    if shared is not None:
+        return shared
+    import qwen_backend
+    import qwen_forward
+    from qwen_backend import QwenBf16Backend
+    from transformers import AutoTokenizer
+    qwen_backend.ROOT = os.environ.get(
+        "XDNA_QWEN_ROOT") or str(
+            Path(models.XDNA_HOME) / "iron" / "gemms" / "qwen-gemms-bf16")
+    sp = _resolve_qwen_weights(spec)
+    tok = AutoTokenizer.from_pretrained(spec.hf_id)
+    npu = QwenBf16Backend()
+    raw = qwen_forward.load_weights(sp)
+    # The frozen build_model reads bare `layers.0...` keys (the embedding
+    # export's layout). Standard HF checkpoints (the reranker's) carry the
+    # `model.` wrapper — strip it here, the one layout seam (#223).
+    if "layers.0.self_attn.q_proj.weight" not in raw:
+        if "model.layers.0.self_attn.q_proj.weight" not in raw:
+            raise RuntimeError(
+                f"{sp}: neither bare nor model.-prefixed qwen3 keys found")
+        raw = {k[len("model."):] if k.startswith("model.") else k: v
+               for k, v in raw.items()}
+    model = qwen_forward.build_model(raw, npu.run)
+    weights = raw
+    meta = {"H": qwen_forward.H, "NL": qwen_forward.NL, "NQ": qwen_forward.NQ,
+            "NKV": qwen_forward.NKV, "HD": qwen_forward.HD,
+            "EPS": qwen_forward.EPS, "THETA": qwen_forward.THETA}
+    shared = QwenShared(tok, model, weights, meta, npu, qwen_forward.forward)
+    _QWEN_SHARED[key] = shared
+    return shared
+
+
+def qwen_rerank_engine(spec: ModelSpec):
+    """`(tokenizer, model, meta, run)` for a cross-encoder reranker (#223).
+
+    Shares `_shared_qwen` with the embedding family — same GEMM kernels, same
+    serialization, different head (engine/reranker.py#yes_no_scores)."""
+    s = _shared_qwen(spec)
+    return s.tok, s.model, s.meta, s.npu.run
+
+
 def _qwen_family(spec: ModelSpec):
     """Qwen3-Embedding-0.6B: decoder forward (RMSNorm/GQA/SwiGLU, last-token pool).
 
@@ -423,21 +507,11 @@ def _qwen_family(spec: ModelSpec):
     XDNA_HOME/weights/qwen3-0.6b -> HF cache), deliberately NOT re-implemented:
     the published Qwen numbers were computed over whatever that resolver picks
     (ADR-0002)."""
-    import qwen_backend
-    from qwen_backend import QwenBf16Backend
-    from qwen_forward import forward, load_model, load_weights
-    from transformers import AutoTokenizer
-    qwen_backend.ROOT = os.environ.get(
-        "XDNA_QWEN_ROOT") or str(
-            Path(models.XDNA_HOME) / "iron" / "gemms" / "qwen-gemms-bf16")
-    sp = _resolve_qwen_weights(spec)
-    tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-Embedding-0.6B")
-    npu = QwenBf16Backend()
-    model = load_model(sp, npu.run)
-    weights = load_weights(sp)
+    s = _shared_qwen(spec)
+    tok, npu, model, weights = s.tok, s.npu, s.model, s.weights
 
     def run_forward(ids, mask):
-        return forward(model, ids, mask, npu.run, weights)
+        return s.forward(model, ids, mask, npu.run, weights)
     return tok, run_forward
 
 

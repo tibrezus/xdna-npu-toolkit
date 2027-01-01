@@ -73,6 +73,7 @@ ENGINE_COMMANDS = {
     "prepare": "prepare",
     "model-doctor": "doctor",
     "selftest": "selftest",
+    "rerank": "rerank",
 }
 UNIFIED_COMMANDS = {
     "doctor": ("diagnostics", "full diagnostic + feasibility verdict"),
@@ -98,6 +99,7 @@ UNIFIED_COMMANDS = {
     "prepare": ("engine", "download/verify model weights and kernels"),
     "model-doctor": ("engine", "diagnose device stack vs model artifacts"),
     "selftest": ("engine", "tiny CPU-vs-NPU correctness/latency check"),
+    "rerank": ("engine", "cross-encoder reranking (Qwen3-Reranker-0.6B)"),
 }
 JSON_COMMANDS = frozenset({
     "doctor", "detect", "validate", "setup", "probe", "diagnostics",
@@ -110,7 +112,7 @@ LEGACY_COMMANDS = {
                  "embed-check", "embed-setup", "embed-status",
                  "embed-export", "embed-run", "probe", "status", "diagnostics"),
     "xdna-embed": ("embed", "server", "bench", "compile", "list", "info",
-                   "models", "prepare", "doctor", "selftest"),
+                   "models", "prepare", "doctor", "selftest", "rerank"),
 }
 GLOBAL_OPTIONS = (
     ("-V, --version", "print the xdna version"),

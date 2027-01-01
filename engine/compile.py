@@ -204,6 +204,9 @@ def _check_tiles(geom: BertGeometry) -> None:
 ADAPTER_FAMILIES: dict[str, str | None] = {
     "bert384": "bert-384-1536",
     "qwen": None,
+    # #223: the cross-encoder shares the qwen decoder kernels; its geometry is
+    # checked at weight-load time like the embedding model's.
+    "qwen-rerank": None,
 }
 
 # The frozen `serve/forward_bf16.py#build_bf16_model` pins n_heads=12 at

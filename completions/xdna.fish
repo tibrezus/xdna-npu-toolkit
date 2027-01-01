@@ -22,6 +22,7 @@ complete -c xdna -f -n '__fish_use_subcommand' -a models -d 'show model weights/
 complete -c xdna -f -n '__fish_use_subcommand' -a prepare -d 'download/verify model weights and kernels'
 complete -c xdna -f -n '__fish_use_subcommand' -a model-doctor -d 'diagnose device stack vs model artifacts'
 complete -c xdna -f -n '__fish_use_subcommand' -a selftest -d 'tiny CPU-vs-NPU correctness/latency check'
+complete -c xdna -f -n '__fish_use_subcommand' -a rerank -d 'cross-encoder reranking (Qwen3-Reranker-0.6B)'
 complete -c xdna -f -s V -l version -d 'print the xdna version'
 complete -c xdna -f -l json -d 'machine-readable output (where supported) and JSON errors'
 complete -c xdna -f -l verbose -d 'print resolved config sources to stderr'

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import __version__
+from . import __version__, reranker
 from .models import all_specs, resolve
 from .auto import AutoBackend
 from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu_name,
@@ -26,7 +26,7 @@ from .backends import (BACKENDS, make_backend, npu_available, gpu_available, gpu
 from .npu_geometry import (HOST_KERNEL_TARGET, KERNEL_TARGETS, NPU_BATCH,
                            kernel_target_for_generation, kernel_target_status,
                            machine_generation)
-from xdna_npu.errors import XdnaToolkitError
+from xdna_npu.errors import StackNotReadyError, XdnaToolkitError
 from xdna_npu.validate import Status, memlock_check
 from . import bench
 from . import provision
@@ -141,6 +141,55 @@ def _emit(args, texts, vecs):
     # "compact": one vector per line, space-separated floats (like llama-embedding)
     for v in vecs:
         print(" ".join(f"{x:.6f}" for x in v))
+
+
+def cmd_rerank(args):
+    """`xdna-embed rerank`: score query/documents with a cross-encoder (#223)."""
+    spec = resolve(args.model)
+    if not reranker.is_cross_encoder(spec):
+        sys.stderr.write(
+            f"error: '{spec.alias}' is an embedder — reranking falls back to "
+            f"cosine only on the server; the CLI rerank command needs a "
+            f"cross-encoder (try -m qwen3-reranker)\n")
+        return 2
+    t0 = time.perf_counter()
+    try:
+        if args.backend == "cpu":
+            scores = reranker.cpu_scorer(spec)(args.query, args.documents,
+                                               instruction=args.instruction)
+            chosen = "cpu"
+        else:
+            scores = reranker.npu_scorer(spec)(args.query, args.documents,
+                                               instruction=args.instruction)
+            chosen = "npu"
+    except (StackNotReadyError, ImportError, OSError) as exc:
+        sys.stderr.write(f"error: cross-encoder backend unavailable: {exc}\n")
+        return 1
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+    except RuntimeError as exc:
+        sys.stderr.write(f"error: cross-encoder inference failed: {exc}\n")
+        return 1
+    wall_ms = (time.perf_counter() - t0) * 1000
+    order = sorted(range(len(args.documents)),
+                   key=lambda i: (-float(scores[i]), i))
+    if args.top_n is not None:
+        order = order[:args.top_n]
+    rows = [{"index": i, "relevance_score": round(float(scores[i]), 6),
+             "document": args.documents[i]} for i in order]
+    if args.json:
+        print(json.dumps({"model": spec.alias, "backend": chosen,
+                          "query": args.query,
+                          "wall_ms": round(wall_ms, 2), "results": rows},
+                         indent=2))
+    else:
+        sys.stderr.write(f"  backend  : {chosen}  ({wall_ms:.1f} ms, "
+                         f"{len(args.documents)} docs)\n\n")
+        for r in rows:
+            print(f"{r['relevance_score']:.6f}  [{r['index']}]  "
+                  f"{r['document'][:80]}")
+    return 0
 
 
 def cmd_server(args):
@@ -533,6 +582,17 @@ def build_parser():
     pst.add_argument("-m", "--model", default=provision.DEFAULT_MODEL)
     pst.add_argument("--json", action="store_true", help="machine-readable report")
     pst.set_defaults(func=cmd_selftest)
+
+    pr = sub.add_parser(
+        "rerank", help="cross-encoder reranking (Qwen3-Reranker-0.6B, #223)")
+    pr.add_argument("--query", required=True, help="the search query")
+    pr.add_argument("documents", nargs="+", help="candidate documents")
+    pr.add_argument("-m", "--model", default="qwen3-reranker")
+    pr.add_argument("-b", "--backend", default="npu", choices=("npu", "cpu"))
+    pr.add_argument("--instruction", default=reranker.DEFAULT_INSTRUCTION)
+    pr.add_argument("--top-n", type=int, default=None)
+    pr.add_argument("--json", action="store_true", help="machine-readable output")
+    pr.set_defaults(func=cmd_rerank)
 
     return p
 

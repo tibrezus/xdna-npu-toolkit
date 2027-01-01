@@ -86,6 +86,16 @@ REGISTRY: dict[str, ModelSpec] = {
         dim=1024, max_seq=64, pooling="last_token", normalize=True,
         npu="qwen", weights_dir=_weights("qwen3-0.6b"),
     ),
+    # #223: the cross-encoder — SAME base model, SAME compiled kernels, but a
+    # relevance-score head (dim 1) instead of an embedding. max_seq 512 x batch
+    # 8 fills the compiled M=4096; `pooling="rerank"` is the marker every
+    # embed path refuses (use POST /v1/rerank or `xdna-embed rerank`).
+    "qwen3-reranker": ModelSpec(
+        alias="qwen3-reranker",
+        hf_id="Qwen/Qwen3-Reranker-0.6B",
+        dim=1, max_seq=512, pooling="rerank", normalize=False,
+        npu="qwen-rerank", weights_dir=_weights("qwen3-reranker"),
+    ),
     # BERT-384 family: share MiniLM's compiled bf16 GEMM kernels (same shapes).
     "bge-small": ModelSpec(
         alias="bge-small", hf_id="BAAI/bge-small-en-v1.5",

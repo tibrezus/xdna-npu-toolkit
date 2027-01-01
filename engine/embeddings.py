@@ -12,21 +12,29 @@ This module is that contract: `handle_embeddings(body, pool, limits) ->
 tests drive it with a fake pool — no socket, no port.
 
 `POST /v1/rerank` (#176) is the second endpoint of the same contract module:
-`handle_rerank(body, pool, limits)`. It is a BI-ENCODER rerank — the query and
-every document go through the configured embedding backend in ONE submission
-(`[query, *documents]`), and each document's `relevance_score` is the cosine of
-its embedding with the query (no cross-encoder forward exists in the engine,
-and none is faked). Both endpoints share `_execute` so the two blind catches
-below have exactly one home each (tests/test_errors.py pins the inventory).
+`handle_rerank(body, pool, limits)`. It is a BI-ENCODER rerank when the
+model is an embedder — the query and every document go through the configured
+embedding backend in ONE submission (`[query, *documents]`), and each
+document's `relevance_score` is the cosine of its embedding with the query.
+Since #223 a registered CROSS-ENCODER (`qwen3-reranker`, `pooling="rerank"`)
+scores true relevance instead: `engine/reranker.py` runs the decoder on the
+qwen GEMM family and returns P("yes") per pair; the bounded catches below map
+the taxonomy (env → 503, model/inference → 500, over-budget prompt → 400)
+without adding a blind site. Both endpoints share `_execute` so the two blind
+catches below have exactly one home each (tests/test_errors.py pins the
+inventory).
 """
 from __future__ import annotations
 
 import base64
+import time
 from dataclasses import dataclass
 
 import numpy as np
 
+from . import models, reranker
 from .backends import BACKENDS
+from xdna_npu.errors import StackNotReadyError
 
 DEFAULT_MAX_INPUT_ITEMS = 4096
 DEFAULT_MAX_TEXT_CHARS = 32768
@@ -266,17 +274,81 @@ def _cosine_scores(vecs, n_docs: int):
     return np.where(denom > 0, (d @ q) / safe, 0.0)
 
 
+def _handle_cross_encoder(req, spec) -> tuple[int, dict]:
+    """POST /v1/rerank against a registered cross-encoder (#223).
+
+    Bounded catches, not blind ones: the failure modes are exactly the
+    taxonomy — a missing device/stack or weights file is 503 (`env`), a
+    model/inference defect is 500, an over-budget prompt is a 400 client
+    error. Anything else escapes to the HTTP adapter's last resort.
+    """
+    t0 = time.perf_counter()
+    try:
+        if req.backend == "cpu":
+            scores = reranker.cpu_scorer(spec)(
+                req.query, req.documents)
+            scoring = "cross-encoder-cpu"
+        else:
+            scores = reranker.npu_scorer(spec)(
+                req.query, req.documents)
+            scoring = "cross-encoder"
+    except StackNotReadyError as e:
+        return ApiProblem(
+            503, f"cross-encoder backend unavailable: {e}",
+            "service_unavailable").response()
+    except (ImportError, OSError) as e:
+        return ApiProblem(
+            503, f"cross-encoder backend unavailable: {e}",
+            "service_unavailable").response()
+    except ValueError as e:
+        return ApiProblem(400, str(e), "invalid_request_error").response()
+    except RuntimeError as e:
+        return ApiProblem(
+            500, f"cross-encoder inference failed: {e}",
+            "inference_error").response()
+    wall_ms = (time.perf_counter() - t0) * 1000
+    order = sorted(range(len(req.documents)),
+                   key=lambda i: (-float(scores[i]), i))
+    if req.top_n is not None:
+        order = order[:req.top_n]
+    results = []
+    for i in order:
+        item = {"index": i, "relevance_score": round(float(scores[i]), 6)}
+        if req.return_documents:
+            item["document"] = {"text": req.documents[i]}
+        results.append(item)
+    approx_tokens = _approx_tokens([req.query, *req.documents])
+    return 200, {
+        "object": "list", "model": req.alias, "results": results,
+        "usage": {"prompt_tokens": approx_tokens,
+                  "total_tokens": approx_tokens},
+        "xdna_meta": {
+            "backend": req.backend, "scoring": scoring,
+            "batch_size": len(req.documents),
+            "wall_ms": round(wall_ms, 2),
+            "dim": 1,
+        },
+    }
+
+
 def handle_rerank(body, pool, limits: Limits) -> tuple[int, dict]:
     """POST /v1/rerank: validate → embed `[query, *documents]` in ONE
     submission → cosine scores → stable sort by score descending → `top_n`.
 
+    A registered cross-encoder (`pooling == "rerank"`, #223) takes the
+    `_handle_cross_encoder` path instead — true relevance, no cosine.
+
     Response: `{"object": "list", "model": alias, "results": [{"index",
     "relevance_score", "document"?: {"text"}}], "usage": {...}, "xdna_meta":
-    {"backend", "batch_size", "wall_ms", "dim"}}`. Ties keep document order."""
+    {"backend", "scoring", "batch_size", "wall_ms", "dim"}}`. Ties keep
+    document order."""
     req = parse_rerank_request(body, limits, pool.default_alias,
                                pool.default_backend)
     if isinstance(req, ApiProblem):
         return req.response()
+    spec = models.resolve(req.alias)
+    if reranker.is_cross_encoder(spec):
+        return _handle_cross_encoder(req, spec)
     res = _execute(pool, req.alias, req.backend, [req.query, *req.documents])
     if isinstance(res, ApiProblem):
         return res.response()
@@ -306,7 +378,8 @@ def handle_rerank(body, pool, limits: Limits) -> tuple[int, dict]:
         "usage": {"prompt_tokens": approx_tokens,
                   "total_tokens": approx_tokens},
         "xdna_meta": {
-            "backend": backend_name, "batch_size": outcome.batch_size,
+            "backend": backend_name, "scoring": "bi-encoder",
+            "batch_size": outcome.batch_size,
             "wall_ms": round(outcome.wall_ms, 2),
             "dim": int(spec.dim or vecs.shape[1]),
         },

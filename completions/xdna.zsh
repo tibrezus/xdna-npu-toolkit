@@ -26,6 +26,7 @@ _xdna() {
     'prepare:download/verify model weights and kernels'
     'model-doctor:diagnose device stack vs model artifacts'
     'selftest:tiny CPU-vs-NPU correctness/latency check'
+    'rerank:cross-encoder reranking (Qwen3-Reranker-0.6B)'
   )
   _arguments \
     '-V[print the xdna version]' \
