@@ -147,6 +147,18 @@ REGISTRY: dict[str, ModelSpec] = {
         dim=384, max_seq=64, pooling="mean", normalize=True,
         npu="bert384", weights_dir=_weights("paraphrase-minilm-l12"),
     ),
+    # #224: granite-embedding is CPU-only BY MEASURED DESIGN: it is a roberta
+    # (position embeddings offset by padding_idx=2, BPE tokenizer), which the
+    # generic BERT forward does not model -- registering it for the NPU would
+    # compute wrong embeddings silently. Compile-path members of the
+    # bert-768-3072 family (arctic-embed-m, bge-base) live in the family
+    # manifest, not here; `xdna-embed compile` recreates them.
+    "granite-embedding-125m": ModelSpec(
+        alias="granite-embedding-125m",
+        hf_id="ibm-granite/granite-embedding-125m-english",
+        dim=768, max_seq=64, pooling="cls", normalize=True,
+        npu=None,
+    ),
 }
 
 

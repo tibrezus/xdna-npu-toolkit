@@ -73,6 +73,32 @@ Registered models with NPU support (compiled bf16 GEMM kernels):
 | `qwen3-0.6b` | Qwen3-Embedding-0.6B | 1024 | last_token | qwen |
 | `qwen3-reranker` | Qwen3-Reranker-0.6B | 1 (score) | rerank | qwen-rerank |
 
+**The bert-768-3072 family (#224).** `arctic-embed-m` and `bge-base` are
+members of a compiled 768/3072 family — they live in the family manifest
+(`$XDNA_GEMM_ROOT/bert-768-3072/manifest.json`), not in the static registry;
+`xdna models`/`resolve` pick them up from the gemms root (#175). Recreate the
+family from any bert-base-shaped model (fresh device compile, ~4 xclbins):
+
+```
+docker run --device /dev/accel/accel0 --ulimit memlock=-1:-1 \
+  -e MLIR_AIE=... -e PEANO_INSTALL_DIR=... -e MLIR_AIE_DIR=... \
+  IMAGE xdna-embed compile Snowflake/snowflake-arctic-embed-m \
+        --alias arctic-embed-m --pooling cls
+```
+
+Measured on the XDNA 1 device with the freshly compiled family (same probe
+set and protocol as the table above): **arctic-embed-m min 0.998945 / mean
+0.999229; bge-base min 0.997622 / mean 0.998585** — this family's measured
+floor is 0.9976, so run `python -m engine.evalprobe -m arctic-embed-m,bge-base
+--min-cos 0.997` for it (the default 0.998 bar is the bert384 family's
+floor; families measure their own).
+
+**granite-embedding-125m is CPU-only by measured design (#224).** It is a
+roberta: position embeddings are offset by `padding_idx=2` and the tokenizer
+is BPE — neither is modeled by the generic BERT forward, so registering it
+for the NPU would compute wrong embeddings silently. It is registered with
+`npu=None` (exact CPU path) until the forward grows a position-offset rule.
+
 **Reranking (#223).** `qwen3-reranker` is a CROSS-ENCODER: the same base
 model and compiled kernels as the embedding model, but it scores each
 (query, document) pair directly — P("yes") at the final position of the

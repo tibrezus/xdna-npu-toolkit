@@ -932,3 +932,36 @@ def test_validator_maps_adapters_to_published_families():
 
 def test_validator_defers_decoder_families_to_weight_load_time():
     assert validate_registered_geometry(_spec(npu="qwen"), CONFIG_384) is None
+
+
+def test_bert_base_geometry_passes_the_tile_checks():
+    """#224: the compiled bert-768-3072 family — a fresh device compile of
+    arctic-embed-m ran these exact shapes (see engine/README.md)."""
+    geom = geometry_from_config(CONFIG_768, pooling="cls")
+    assert geom.family == "bert-768-3072"
+    assert [(s.name, s.K, s.N) for s in geom.shapes] == [
+        ("qkvfused", 768, 2304), ("o", 768, 768),
+        ("ffn1", 768, 3072), ("ffn2", 3072, 768)]
+    compile_mod._check_tiles(geom)  # must not raise
+
+
+def test_compiled_specs_carry_pooling_dim_and_family(monkeypatch, tmp_path):
+    """A family manifest is a registry: dim from the family geometry,
+    pooling/n_layers per model entry (#175, exercised by #224's 768 family)."""
+    monkeypatch.setenv("XDNA_GEMM_ROOT", str(tmp_path))
+    manifest = {
+        "schema": MANIFEST_SCHEMA, "family": "bert-768-3072",
+        "M": 4096, "batch": 64, "max_seq": 64, "hidden": 768,
+        "intermediate": 3072, "target": "aie2",
+        "shapes": [{"name": "o", "K": 768, "N": 768,
+                    "xclbin": "o.xclbin", "insts": "o.insts.txt",
+                    "xclbin_bytes": 10, "insts_bytes": 4,
+                    "xclbin_sha256": "0" * 64}],
+        "models": [{"alias": "arctic-embed-m", "hf_id": "h", "pooling": "cls",
+                    "n_heads": 12, "n_layers": 12}],
+    }
+    write_manifest(manifest, tmp_path / "bert-768-3072" / "manifest.json")
+    specs = compiled_specs()
+    s = specs["arctic-embed-m"]
+    assert (s.dim, s.max_seq, s.pooling, s.normalize, s.npu) == (
+        768, 64, "cls", True, "bert-768-3072")

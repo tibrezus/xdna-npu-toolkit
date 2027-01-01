@@ -1572,3 +1572,14 @@ def test_the_bert384_family_gains_the_three_zero_kernel_adds():
         s = models.REGISTRY[alias]
         assert (s.hf_id, s.dim, s.max_seq, s.pooling, s.npu) == (
             hf, 384, 64, pooling, "bert384"), alias
+
+
+def test_granite_embedding_is_cpu_only_by_design():
+    """#224: granite is a roberta — the padding_idx=2 position offset and the
+    BPE tokenizer are not modeled by the generic BERT forward, so a NPU
+    registration would compute wrong embeddings silently. It ships CPU-only."""
+    s = models.REGISTRY["granite-embedding-125m"]
+    assert (s.hf_id, s.dim, s.pooling, s.npu) == (
+        "ibm-granite/granite-embedding-125m-english", 768, "cls", None)
+    spec = models.resolve("granite-embedding-125m")
+    assert spec.npu is None  # prepare reports cpu_only; embed uses the CPU path
