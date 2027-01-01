@@ -923,7 +923,8 @@ def test_validator_inherits_the_architecture_and_pooling_gates():
 
 
 def test_validator_maps_adapters_to_published_families():
-    assert ADAPTER_FAMILIES == {"bert384": "bert-384-1536", "qwen": None}
+    assert ADAPTER_FAMILIES == {"bert384": "bert-384-1536", "qwen": None,
+                                "qwen-rerank": None}
     # a compiled family: the adapter name IS the family id (#175)
     geom = validate_registered_geometry(_spec(npu="bert-384-1536"), CONFIG_384)
     assert geom.family == "bert-384-1536"

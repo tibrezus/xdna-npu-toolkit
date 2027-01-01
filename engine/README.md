@@ -71,6 +71,43 @@ Registered models with NPU support (compiled bf16 GEMM kernels):
 | `multi-qa-minilm` | multi-qa-MiniLM-L6-cos-v1 | 384 | mean | bert384 |
 | `paraphrase-minilm-l12` | paraphrase-MiniLM-L12-v2 | 384 | mean | bert384 |
 | `qwen3-0.6b` | Qwen3-Embedding-0.6B | 1024 | last_token | qwen |
+| `qwen3-reranker` | Qwen3-Reranker-0.6B | 1 (score) | rerank | qwen-rerank |
+
+**Reranking (#223).** `qwen3-reranker` is a CROSS-ENCODER: the same base
+model and compiled kernels as the embedding model, but it scores each
+(query, document) pair directly — P("yes") at the final position of the
+pinned chat prompt (8 pairs x 512 tokens fill the compiled M=4096; the tail
+chunk is padded with masked discard rows). It is not an embedder: every
+embed path refuses it (`POST /v1/rerank` and `xdna-embed rerank` are the
+interfaces), and the server picks cross-encoder scoring automatically when
+the requested model is one (`xdna_meta.scoring` reports
+`cross-encoder` / `cross-encoder-cpu` vs the embedder fallback
+`bi-encoder`). CPU reranking runs the transformers fp32 reference and is
+exact.
+
+**Measured NPU-vs-CPU reranker agreement — kernel-bound, recorded
+honestly.** On the dev box (Ryzen 7 7840HS, fw 1.5.5.391, the qwen artifact
+set at `~/source/NPU/iron/gemms/qwen-gemms-bf16`), over 12 graded
+(query, document) pairs, NPU vs transformers-fp32: Spearman **0.965**,
+binary agreement **9/12**, max pair diff **0.554**. The pairs that flip sit
+in the sigmoid's steep region, and the cause is NOT the reranker head:
+
+- a raw kernel A/B (one [4096,1024]×[1024,4096] bf16 GEMM vs numpy fp32)
+  measures **3.1e-2 mean relative error** — ~8× bf16 rounding — on the
+  on-disk qwen artifacts (the unproven set of #28);
+- the same error bounds the EXISTING embedding path on this box (engine NPU
+  vs engine CPU embeddings: cos 0.780–0.808 per text today);
+- the engine decoder loop is bit-identical to the frozen
+  `serve/qwen_forward.py` decoder (layer-by-layer max|A−B| = 0.0, measured
+  in-container), and transformers bf16-vs-fp32 is 0.99996 on the same
+  input.
+
+So the numeric bar "Spearman ≥ 0.99" from #223's acceptance criteria is
+kernel-bound until the qwen artifacts are rebuilt and A/B-gated (#28,
+[evidence comment](https://github.com/tibrezus/xdna-npu-toolkit/issues/28#issuecomment-8292616052)).
+Until then the NPU reranker path ships as *structurally complete, numerically
+bounded by the artifact set*, and the CPU path ships exact. `xdna-embed
+rerank -b cpu` is the reference-quality path today.
 
 **The nine bert384 models share ONE set of compiled GEMM kernels** (identical
 shapes: qkv 384→1152, o 384→384, ffn1 384→1536, ffn2 1536→384) and a

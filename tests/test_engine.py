@@ -74,11 +74,16 @@ def make_backend_fake(sleep=0.0, fail=False, log=None, seen=None):
 
 def test_registry_invariants():
     for s in models.REGISTRY.values():
-        assert s.pooling in ("mean", "cls", "last_token"), s.alias
-        assert s.normalize is True, s.alias
+        if s.pooling == "rerank":
+            # cross-encoder (#223): scores, not vectors
+            assert s.dim == 1 and s.normalize is False, s.alias
+        else:
+            assert s.pooling in ("mean", "cls", "last_token"), s.alias
+            assert s.normalize is True, s.alias
         assert s.dim > 0 and s.max_seq > 0, s.alias
         if s.npu:
-            assert s.npu in backends._NPU_FAMILIES, (s.alias, s.npu)
+            assert s.npu in backends._NPU_FAMILIES or s.npu == "qwen-rerank", \
+                (s.alias, s.npu)
 
 
 def test_bert384_family_declares_shared_kernels():
@@ -940,6 +945,11 @@ def test_every_registered_npu_model_passes_geometry():
     by an AssertionError inside frozen device code."""
     for s in models.REGISTRY.values():
         if s.npu:
+            if s.pooling == "rerank":
+                # cross-encoder geometry (#223): its own fill contract —
+                # max_seq x 8 pairs must fill the compiled M exactly
+                assert s.max_seq * 8 == npu_geometry.NPU_COMPILED_M, s.alias
+                continue
             npu_geometry.check_npu_geometry(s)   # must not raise
 
 
@@ -1512,7 +1522,11 @@ def test_qwen_family_builds_with_xdg_root_and_resolved_weights(monkeypatch, tmp_
     qb.ROOT = "old"
     qf.forward = lambda model, ids, mask, run, weights: ("qwen", model, ids, mask)
     qf.load_model = lambda sp, run: ("model", sp)
-    qf.load_weights = lambda sp: "weights"
+    qf.load_weights = lambda sp: {"layers.0.self_attn.q_proj.weight": 1}
+    qf.build_model = lambda raw, run: ("model", raw)
+    # _shared_qwen reads the frozen architecture constants for reranker meta
+    qf.H, qf.NL, qf.NQ, qf.NKV, qf.HD = 1024, 28, 16, 8, 128
+    qf.EPS, qf.THETA = 1e-6, 1e6
     monkeypatch.setitem(sys.modules, "qwen_backend", qb)
     monkeypatch.setitem(sys.modules, "qwen_forward", qf)
     import transformers
@@ -1520,10 +1534,14 @@ def test_qwen_family_builds_with_xdg_root_and_resolved_weights(monkeypatch, tmp_
     monkeypatch.setattr(backends, "_resolve_qwen_weights", lambda spec: "/qw/model.safetensors")
     monkeypatch.setattr(models, "XDNA_HOME", str(tmp_path / "xdg"))
     monkeypatch.delenv("XDNA_QWEN_ROOT", raising=False)
+    s = backends._shared_qwen(models.resolve("qwen3-0.6b"))
     tok, fwd = backends._qwen_family(models.resolve("qwen3-0.6b"))
     assert tok == "tok"
     assert qb.ROOT == str(tmp_path / "xdg" / "iron" / "gemms" / "qwen-gemms-bf16")
-    assert fwd(1, 2) == ("qwen", ("model", "/qw/model.safetensors"), 1, 2)
+    out = fwd(1, 2)
+    assert out[0] == "qwen" and out[2:] == (1, 2)
+    assert out[1] == ("model", {"layers.0.self_attn.q_proj.weight": 1})
+    assert s.weights == {"layers.0.self_attn.q_proj.weight": 1}
 
 
 def test_open_npu_kernel_delegates_to_fast_kernel(monkeypatch):

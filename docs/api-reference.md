@@ -10,7 +10,7 @@ Start the server with `xdna serve` (or `xdna-embed server`); it binds
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/v1/embeddings` | OpenAI-compatible embeddings (`model`, `input`, optional `encoding_format`, `dimensions`) |
-| `POST` | `/v1/rerank` | Bi-encoder cosine reranking (`query`, `documents`, optional `top_n`, `return_documents`) |
+| `POST` | `/v1/rerank` | Rerank (`query`, `documents`, optional `top_n`, `return_documents`). A registered cross-encoder (`qwen3-reranker`, #223) scores true relevance; embedder models fall back to bi-encoder cosine. `xdna_meta.scoring` says which ran |
 | `GET` | `/v1/models` | Registered models with `npu`/`gpu`/`compiled` capability flags |
 | `GET` | `/health` | Liveness: `{"status":"ok"}` |
 | `GET` | `/health?deep=1` | Deep readiness probe (loads/warms default model, runs a probe embed) |

@@ -249,6 +249,8 @@ def test_handle_rerank_scores_sort_and_one_submission():
     assert abs(scores[1] - 0.707107) < 1e-6
     assert all("document" not in r for r in out["results"]), "opt-in echo"
     assert out["usage"]["prompt_tokens"] == out["usage"]["total_tokens"] > 0
+    assert out["xdna_meta"]["scoring"] == "bi-encoder"
+    out["xdna_meta"].pop("scoring")
     assert out["xdna_meta"] == {"backend": "fake", "batch_size": 4,
                                 "wall_ms": 2.5, "dim": 3}
     assert w.calls == [["q", "same", "orthogonal", "diagonal"]], "ONE batch"

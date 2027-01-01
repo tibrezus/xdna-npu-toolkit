@@ -58,6 +58,12 @@ WEIGHT_FILES = (
     "tokenizer_config.json", "vocab.txt",
 )
 
+# Decoder (Qwen3) repos: no vocab.txt; vocab.json + merges.txt instead (#223).
+QWEN_WEIGHT_FILES = (
+    "config.json", "model.safetensors", "tokenizer.json",
+    "tokenizer_config.json", "vocab.json", "merges.txt",
+)
+
 # Pinned from the reachable HuggingFace kernel repo layout (mrtib/...,
 # kernels/minilm-gemms-bf16/M4096 and kernels/qwen-gemms-bf16). Dest names
 # match what the frozen runtime reads under XDNA_GEMM_ROOT / XDNA_QWEN_ROOT.
@@ -97,7 +103,10 @@ _KERNEL_QWEN = (
     ("down.insts.txt", "kernels/qwen-gemms-bf16/down.insts.txt",
      20624, "7d8498cac62199e0ebda4455377f9443bc93e9ccc1a835a4d83ad66263cf433d"),
 )
-KERNEL_ARTIFACTS = {"bert384": _KERNEL_BERT384, "qwen": _KERNEL_QWEN}
+KERNEL_ARTIFACTS = {"bert384": _KERNEL_BERT384, "qwen": _KERNEL_QWEN,
+                    # #223: the cross-encoder runs the SAME compiled kernels —
+                    # one artifact set, same dest names, shared cache.
+                    "qwen-rerank": _KERNEL_QWEN}
 
 
 # A design/data error (bad store/hash/config) stays outside the machine/device
@@ -222,7 +231,7 @@ def _hf_cache_dir(spec: ModelSpec) -> Path | None:
 
 def find_weights_path(spec: ModelSpec) -> Path | None:
     """Resolve weights already on disk (no network), matching the runtime precedence."""
-    if spec.npu == "qwen":
+    if spec.npu in ("qwen", "qwen-rerank"):
         env = os.environ.get("QWEN_WEIGHTS")
         if env and Path(env).expanduser().is_file():
             return Path(env).expanduser().parent
@@ -239,7 +248,7 @@ def find_weights_path(spec: ModelSpec) -> Path | None:
 def _kernel_root(spec: ModelSpec) -> Path:
     if spec.npu == "bert384":
         return Path(models.gemms_root()) / "minilm-gemms-bf16-M4096"
-    if spec.npu == "qwen":
+    if spec.npu in ("qwen", "qwen-rerank"):
         override = os.environ.get("XDNA_QWEN_ROOT")
         if override:
             return Path(override)
@@ -356,9 +365,23 @@ def _ensure_artifact(store, repo_id: str, artifact: ArtifactSpec, dest_dir: Path
     return ("repaired" if existed else "downloaded"), dest
 
 
+def _weight_files_for(spec: ModelSpec) -> tuple[str, ...]:
+    """Per-family weight file set (#223).
+
+    The decoder (Qwen) repos carry `vocab.json` + `merges.txt` and NO
+    `vocab.txt` — downloading the BERT set against them 404s on the live Hub
+    (a fake store in tests never surfaced this). Decoder adapters are the ones
+    `ADAPTER_FAMILIES` maps to None; every other adapter is BERT-layout.
+    """
+    from .compile import ADAPTER_FAMILIES
+    if ADAPTER_FAMILIES.get(spec.npu, spec.npu) is None:
+        return QWEN_WEIGHT_FILES
+    return WEIGHT_FILES
+
+
 def _download_weights(spec: ModelSpec, store, target_dir: Path) -> tuple[list[str], list[str]]:
     downloaded, present = [], []
-    for filename in WEIGHT_FILES:
+    for filename in _weight_files_for(spec):
         art = ArtifactSpec(filename, filename, ExpectedFile())
         state, _ = _ensure_artifact(store, spec.hf_id, art, target_dir, ExpectedFile())
         (present if state == "present" else downloaded).append(filename)

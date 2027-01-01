@@ -76,17 +76,19 @@ def _minilm_config() -> bytes:
     }).encode()
 
 
-def _weights_files(hf_id):
+def _weights_files(spec):
+    """Per-family weight fixtures: whatever `_weight_files_for` demands (#223)."""
+    hf_id = spec.hf_id
     return {
         (hf_id, name): (_minilm_config() if name == "config.json"
                         else f"{hf_id}/{name}".encode())
-        for name in provision.WEIGHT_FILES
+        for name in provision._weight_files_for(spec)
     }
 
 
 def _store_for(spec, kernel_files=None, weights=None):
     files = {}
-    files.update(weights if weights is not None else _weights_files(spec.hf_id))
+    files.update(weights if weights is not None else _weights_files(spec))
     files.update(kernel_files or {})
     return FakeStore(files)
 
@@ -111,7 +113,10 @@ def _write_fake_kernels(monkeypatch, cache, files=None):
 # ─── built-in artifact manifest shape ──────────────────────────────────────
 
 def test_builtin_kernel_manifest_pins_sha256_and_dest_names():
-    assert set(provision.KERNEL_ARTIFACTS) == {"bert384", "qwen"}
+    assert set(provision.KERNEL_ARTIFACTS) == {"bert384", "qwen",
+                                               "qwen-rerank"}
+    assert provision.KERNEL_ARTIFACTS["qwen-rerank"] is \
+        provision.KERNEL_ARTIFACTS["qwen"]
     for family, rows in provision.KERNEL_ARTIFACTS.items():
         assert len(rows) == 8, family
         dests = [r[0] for r in rows]
@@ -361,7 +366,7 @@ def test_prepare_configures_qwen_kernel_root_and_downloads(cache, monkeypatch, t
 
 def test_prepare_bad_checksum_raises_and_leaves_no_partial(cache, monkeypatch):
     spec = models.resolve("minilm")
-    files = _weights_files(spec.hf_id)
+    files = _weights_files(spec)
     items = [("a.xclbin", "kernels/fake/a.xclbin", 10, "0" * 64)]
     monkeypatch.setitem(provision.KERNEL_ARTIFACTS, "bert384", tuple(items))
     files[(provision.KERNEL_REPO, "kernels/fake/a.xclbin")] = b"wrong"
@@ -418,7 +423,8 @@ def test_prepare_compiled_family_requires_compile_or_action():
                             "xclbin_sha256": "0" * 64} for s in geom.shapes],
                 "models": [geom.model_entry("org/compiled", "org/compiled")],
             }, td / geom.family / "manifest.json")
-            weights = _weights_files("org/compiled")
+            compiled_spec = models.resolve("org/compiled")
+            weights = _weights_files(compiled_spec)
             # a compiled 768-family model ships ITS geometry, not minilm's
             # (#222: prepare validates config vs family)
             weights[("org/compiled", "config.json")] = json.dumps(cfg768).encode()
@@ -820,7 +826,7 @@ def test_prepare_validates_downloaded_config_and_reports_checked(cache, monkeypa
 def test_prepare_config_mismatch_is_an_error_with_remediation(cache, monkeypatch):
     kernel_files = _fake_artifacts(monkeypatch)
     spec = models.resolve("minilm")
-    weights = _weights_files(spec.hf_id)
+    weights = _weights_files(spec)
     weights[(spec.hf_id, "config.json")] = json.dumps({
         "model_type": "bert", "hidden_size": 768, "intermediate_size": 3072,
         "num_attention_heads": 12, "num_hidden_layers": 12,
@@ -838,7 +844,7 @@ def test_prepare_config_mismatch_is_an_error_with_remediation(cache, monkeypatch
 def test_prepare_unparseable_config_is_an_error(cache, monkeypatch):
     kernel_files = _fake_artifacts(monkeypatch)
     spec = models.resolve("minilm")
-    weights = _weights_files(spec.hf_id)
+    weights = _weights_files(spec)
     weights[(spec.hf_id, "config.json")] = b"not json at all"
     store = _store_for(spec, kernel_files, weights=weights)
     res = provision.prepare_model("minilm", store=store, xdna_gen="XDNA 1")

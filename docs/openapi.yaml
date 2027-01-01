@@ -93,7 +93,9 @@ paths:
   /v1/rerank:
     post:
       operationId: createRerank
-      summary: Bi-encoder cosine reranking (Cohere/Jina-shaped)
+      summary: Rerank a query against documents (Cohere/Jina-shaped);
+                a registered cross-encoder (qwen3-reranker) scores true
+                relevance, any embedder model falls back to bi-encoder cosine
       requestBody:
         required: true
         content:
@@ -309,7 +311,7 @@ components:
           minimum: 0
         pooling:
           type: string
-          enum: [mean, cls, last_token]
+          enum: [mean, cls, last_token, rerank]
     Usage:
       type: object
       required: [prompt_tokens, total_tokens]
