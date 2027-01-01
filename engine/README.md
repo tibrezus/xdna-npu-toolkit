@@ -99,6 +99,17 @@ is BPE — neither is modeled by the generic BERT forward, so registering it
 for the NPU would compute wrong embeddings silently. It is registered with
 `npu=None` (exact CPU path) until the forward grows a position-offset rule.
 
+**CLIP text embeddings (#225).** `clip-text` is a compiled member of the
+`bert-512-2048` family (8 heads, causal attention, quickgelu, pre-LN blocks,
+`text_projection` head after EOS pooling) — the generic compiled-family
+forward carries these per-model flags from the family manifest, and the
+checkpoint normalizer maps CLIP's key names onto the BERT layout. Measured on
+the XDNA 1 device (same probe set; reference = transformers fp32
+`get_text_features`): **min 0.991623 / mean 0.996806** — this family's floor
+is 0.991 (`--min-cos 0.991`). The vision tower is a separate tracked issue
+(pre-LN ViT with a conv patch-embed that must be unfolded into M=4096 GEMM
+rows on the host).
+
 **Reranking (#223).** `qwen3-reranker` is a CROSS-ENCODER: the same base
 model and compiled kernels as the embedding model, but it scores each
 (query, document) pair directly — P("yes") at the final position of the

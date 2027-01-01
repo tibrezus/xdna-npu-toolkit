@@ -53,7 +53,12 @@ POOLINGS = ("mean", "cls", "last_token")
 # forward reads (`embeddings.*`, `encoder.layer.N.attention.self.{query,key,value}`,
 # `encoder.layer.N.output.dense`). Anything else is refused by
 # `geometry_from_config` with the supported list in the message.
-BERT_MODEL_TYPES = ("bert", "electra", "roberta", "xlm-roberta", "camembert")
+BERT_MODEL_TYPES = ("bert", "electra", "roberta", "xlm-roberta", "camembert",
+                    "clip_text_model")  # CLIP text: BERT layout, causal (##225)
+
+# Per-model head/activation/attention extras a config may carry into the
+# family manifest's model entries (#225). Validated, not trusted.
+ACTIVATIONS = ("gelu", "quickgelu")  # quickgelu = x*sigmoid(1.702x), CLIP's op
 
 # The whole_array bf16 GEMM geometry the compiler emits -- the published
 # minilm/qwen recipe (tile dims 64x64x32 over 4 AIE columns, M=4096 rows =
@@ -104,11 +109,13 @@ class BertGeometry:
             GemmShape("ffn2", f, h),
         )
 
-    def model_entry(self, alias: str, hf_id: str) -> dict:
+    def model_entry(self, alias: str, hf_id: str, *, causal: bool = False,
+                    activation: str = "gelu", norm_order: str = "post") -> dict:
         """The per-model manifest record (everything family-level state lacks)."""
         return {"alias": alias, "hf_id": hf_id, "pooling": self.pooling,
                 "n_heads": self.n_heads, "n_layers": self.n_layers,
-                "vocab": self.vocab}
+                "vocab": self.vocab, "causal": causal, "activation": activation,
+                "norm_order": norm_order}
 
 
 @dataclass(frozen=True)
@@ -529,6 +536,15 @@ def compile_model(model: str, *, alias: str | None = None,
     if config is None:
         config = read_config(hf_id)
     geom = geometry_from_config(config, pooling=pooling)
+    activation = config.get("activation", "gelu")
+    if activation not in ACTIVATIONS:
+        raise ValueError(
+            f"unknown activation '{activation}' (choose from "
+            f"{', '.join(ACTIVATIONS)})")
+    norm_order = config.get("norm_order", "post")
+    if norm_order not in ("pre", "post"):
+        raise ValueError(
+            f"unknown norm_order '{norm_order}' (choose from 'pre', 'post')")
     mp = manifest_path_for(geom.family)
     existing = read_manifest(mp) if mp.exists() else None
     if (existing is not None and _kernels_present(existing)
@@ -542,7 +558,9 @@ def compile_model(model: str, *, alias: str | None = None,
                                target=target)
         models = []
         reused = False
-    entry = geom.model_entry(alias, hf_id)
+    causal = bool(config.get("causal_attention", False))
+    entry = geom.model_entry(alias, hf_id, causal=causal,
+                             activation=activation, norm_order=norm_order)
     models = [m for m in models if m["alias"] != alias] + [entry]
     manifest = {
         "family": geom.family, "target": target, "M": NPU_COMPILED_M,

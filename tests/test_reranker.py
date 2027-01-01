@@ -627,3 +627,16 @@ def test_handle_rerank_maps_import_and_os_errors_to_503(monkeypatch):
                                                    embeddings.Limits())
         assert status == 503, exc
         assert payload["error"]["type"] == "service_unavailable"
+
+
+def test_handle_rerank_npu_scorer_import_error_maps_503(monkeypatch):
+    """The npu factory raising ImportError (no pyxrt) is the env 503 too."""
+    body = {"model": "qwen3-reranker", "query": "q",
+            "documents": ["a"], "backend": "npu"}
+
+    def factory(spec):
+        raise ImportError("no pyxrt")
+    monkeypatch.setattr(reranker, "npu_scorer", factory)
+    status, payload = embeddings.handle_rerank(body, _FakePool(),
+                                               embeddings.Limits())
+    assert status == 503

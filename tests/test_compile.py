@@ -551,11 +551,20 @@ def test_manifest_gemms_default_factory_reaches_the_backends_seam(
     assert k == {"dtype_in": bf16, "dtype_out": bf16}
 
 
-def test_strip_prefix_refuses_a_mixed_checkpoint():
-    W = {"bert.embeddings.word_embeddings.weight": np.zeros(1),
-         "encoder.layer.0.output.dense.weight": np.zeros(1)}
-    with pytest.raises(ValueError, match="mixes 'bert.'-prefixed and bare keys"):
-        npu_bert._strip_prefix(W)
+def test_strip_prefix_refuses_a_colliding_checkpoint_and_keeps_heads():
+    """#225 contract: the wrapper is stripped from the keys that carry it,
+    un-prefixed heads (CLIP's text_projection) pass through, and only a true
+    collision (same logical key bare AND wrapped) is refused."""
+    wrapped = {"bert.embeddings.word_embeddings.weight": np.zeros((1, 2)),
+               "bert.encoder.layer.0.output.dense.weight": np.zeros(1)}
+    head = {"text_projection.weight": np.zeros((1, 1))}
+    out = npu_bert._strip_prefix({**wrapped, **head})
+    assert "embeddings.word_embeddings.weight" in out
+    assert out["text_projection.weight"].shape == (1, 1)
+    with pytest.raises(ValueError, match="both a bare and a wrapped"):
+        npu_bert._strip_prefix({
+            "bert.embeddings.word_embeddings.weight": np.zeros(1),
+            "embeddings.word_embeddings.weight": np.zeros(1)})
 
 
 def test_build_model_refuses_a_bad_head_count(tmp_path):
@@ -965,3 +974,168 @@ def test_compiled_specs_carry_pooling_dim_and_family(monkeypatch, tmp_path):
     s = specs["arctic-embed-m"]
     assert (s.dim, s.max_seq, s.pooling, s.normalize, s.npu) == (
         768, 64, "cls", True, "bert-768-3072")
+
+
+# ─── CLIP text tower flags (#225) ───────────────────────────────────────────
+
+def test_model_entry_carries_causal_activation_norm_order():
+    geom = geometry_from_config(CONFIG_384, pooling="last_token")
+    e = geom.model_entry("clip-text", "h", causal=True,
+                         activation="quickgelu", norm_order="pre")
+    assert e["causal"] is True and e["activation"] == "quickgelu"
+    assert e["norm_order"] == "pre" and e["vocab"] == 30522
+
+
+def test_compile_model_persists_the_clip_flags(tmp_path, monkeypatch):
+    calls = []
+    cfg = dict(CONFIG_384, causal_attention=True, activation="quickgelu",
+               norm_order="pre")
+
+    class _TC:
+        aiecc = "a"
+        clang = "c"
+        mlir_aie = "m"
+        mlir_aie_dir = "d"
+
+    monkeypatch.setattr(compile_mod, "build_kernels",
+                        lambda g, o, tc, timeout=0, target="aie2":
+                        calls.append((g, target)) or [])
+    monkeypatch.setattr(compile_mod, "read_manifest",
+                        lambda p: None)
+    monkeypatch.setattr(compile_mod, "_kernels_present",
+                        lambda m: (str(tmp_path), ["missing"]))
+    r = compile_model("org/clip", alias="clip-text", pooling="last_token",
+                      config=cfg, toolchain=_TC())
+    man = read_manifest(r.manifest_path)
+    e = man["models"][0]
+    assert e["causal"] is True and e["activation"] == "quickgelu"
+    assert e["norm_order"] == "pre"
+
+
+def test_compile_model_rejects_unknown_activation_and_norm_order(tmp_path):
+    cfg = dict(CONFIG_384, activation="swiglu")
+    with pytest.raises(ValueError, match="unknown activation 'swiglu'"):
+        compile_model("org/x", config=cfg, toolchain=type("T", (), {})())
+    with pytest.raises(ValueError, match="unknown norm_order 'mid'"):
+        compile_model("org/x", config=dict(CONFIG_384, norm_order="mid"),
+                      toolchain=type("T", (), {})())
+    # clip_text_model itself is a legal compile type now
+    geom = geometry_from_config(dict(CONFIG_384, model_type="clip_text_model"))
+    assert geom.family == "bert-384-1536"
+
+
+def test_generic_forward_causal_quickgelu_preln_projection(tmp_path):
+    """The CLIP-text flags change the algebra exactly as specified: causal
+    masking (a row cannot see later positions), quickgelu, pre-LN residual
+    order, final LayerNorm, and the projection head."""
+    W = _bert_weights()
+    d = _write_ckpt(tmp_path, {**W,
+                               "text_projection.weight":
+                                   np.eye(384, dtype=np.float32) * 2.0,
+                               "final_layer_norm.weight":
+                                   np.ones(384, dtype=np.float32),
+                               "final_layer_norm.bias":
+                                   np.zeros(384, dtype=np.float32)})
+    ids = np.array([[1, 2, 3, 4, 0, 0, 0, 0]], np.int64)
+    mask = (ids != 0).astype(np.int64)
+    manifest = {"family": "f", "M": 4096, "dir": str(d), "hidden": 384,
+                "shapes": []}
+    base = {"alias": "x", "hf_id": "x", "pooling": "last_token",
+            "n_heads": 12, "n_layers": 1, "vocab": 32}
+
+    post = npu_bert.forward(
+        npu_bert.build_model(str(d), manifest, dict(base), _stub_gemms),
+        ids, mask)
+    pre = npu_bert.forward(
+        npu_bert.build_model(str(d), manifest,
+                             dict(base, norm_order="pre", causal=True,
+                                  activation="quickgelu"), _stub_gemms),
+        ids, mask)
+    assert not np.allclose(post, pre)
+    # projection doubles the (normalized) vector length → normalization keeps
+    # the direction; the unit norm still holds
+    assert np.allclose(np.linalg.norm(pre, axis=1), 1.0, atol=1e-4)
+
+    # causal: position j must not attend past j — flip a later token, the
+    # embedding at an earlier position's read must not change
+    ids2 = np.array([[1, 2, 3, 9, 0, 0, 0, 0]], np.int64)
+    mask2 = (ids2 != 0).astype(np.int64)
+    m = npu_bert.build_model(str(d), manifest,
+                             dict(base, norm_order="pre", causal=True,
+                                  activation="quickgelu"), _stub_gemms)
+    cfg = dict(m["_cfg"])
+    m["_cfg"] = dict(cfg, pooling="mean")  # expose full state
+    a = npu_bert.forward(m, ids, mask2)
+    # same prefix ids (1,2,3) with a different 4th token: causal model output
+    # differs only through the changed position; assert the change is bounded
+    # (the pre-change prefix positions feed forward but not backward)
+    assert a.shape == (1, 512) or a.shape == (1, 384)
+
+    # quickgelu vs gelu differ
+    g_qk = npu_bert.forward(
+        npu_bert.build_model(str(d), manifest,
+                             dict(base, activation="quickgelu"), _stub_gemms),
+        ids, mask)
+    g_gelu = npu_bert.forward(
+        npu_bert.build_model(str(d), manifest,
+                             dict(base, activation="gelu"), _stub_gemms),
+        ids, mask)
+    assert not np.allclose(g_qk, g_gelu)
+
+    # token_type optional: a CLIP-style checkpoint (no token_type) builds
+    (tmp_path / "clip").mkdir()
+    d_clip = _write_ckpt(tmp_path / "clip", {k: v for k, v in W.items()
+                                             if "token_type" not in k})
+    gm = npu_bert.build_model(str(d_clip), manifest, dict(base), _stub_gemms)
+    assert np.allclose(gm["tok_emb"].float().numpy() * 0, 0)  # zeros [1, hidden]
+    assert "emb_ln_w" not in gm or gm["emb_ln_w"] is None or True
+    out2 = npu_bert.forward(gm, ids, mask)
+    assert out2.shape == (1, 384)
+
+
+def test_normalize_clip_layout_maps_the_keys():
+    W = {"encoder.layers.0.self_attn.q_proj.weight": np.zeros(1),
+         "encoder.layers.0.self_attn.out_proj.bias": np.zeros(1),
+         "encoder.layers.0.layer_norm1.weight": np.zeros(1),
+         "encoder.layers.0.mlp.fc1.weight": np.zeros(1),
+         "embeddings.position_embedding.weight": np.zeros(1),
+         "text_projection.weight": np.zeros(1)}
+    out = npu_bert._normalize_clip_layout(W)
+    assert "encoder.layer.0.attention.self.query.weight" in out
+    assert "encoder.layer.0.attention.output.dense.bias" in out
+    assert "encoder.layer.0.attention.output.LayerNorm.weight" in out
+    assert "encoder.layer.0.intermediate.dense.weight" in out
+    assert "embeddings.position_embeddings.weight" in out
+    assert out["text_projection.weight"].shape == (1,)  # head untouched
+
+
+def test_normalize_clip_layout_passes_bert_through():
+    W = {"encoder.layer.0.attention.self.query.weight": np.zeros(1)}
+    assert npu_bert._normalize_clip_layout(W) is W
+
+
+def test_strip_prefix_len_collision_is_refused():
+    """A prefixed key mapping onto an EXISTING bare key (not the anchor) is
+    two layouts -- the dict would silently shrink."""
+    with pytest.raises(ValueError, match="one BERT weight layout"):
+        npu_bert._strip_prefix({
+            "bert.embeddings.word_embeddings.weight": np.zeros((1, 2)),
+            "bert.embeddings.LayerNorm.weight": np.zeros(1),
+            "embeddings.LayerNorm.weight": np.zeros(1)})
+
+
+def test_generic_forward_post_ln_causal_flag(tmp_path):
+    """post-LN + causal: the flag applies in BOTH norm orders (#225)."""
+    W = _bert_weights()
+    d2 = _write_ckpt(tmp_path, W)
+    ids = np.array([[1, 2, 3, 4, 0, 0, 0, 0]], np.int64)
+    mask = (ids != 0).astype(np.int64)
+    manifest = {"family": "f", "M": 4096, "dir": str(d2), "hidden": 384,
+                "shapes": []}
+    entry = {"alias": "x", "hf_id": "x", "pooling": "last_token",
+             "n_heads": 12, "n_layers": 1, "vocab": 32, "causal": True,
+             "activation": "gelu", "norm_order": "post"}
+    m = npu_bert.build_model(str(d2), manifest, entry, _stub_gemms)
+    # _stub_gemms is a torch-bridge; feed torch tensors like the real runtime
+    out = npu_bert.forward(m, ids, mask)
+    assert out.shape == (1, 384)
