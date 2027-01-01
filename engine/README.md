@@ -67,14 +67,50 @@ Registered models with NPU support (compiled bf16 GEMM kernels):
 | `minilm-l12` | all-MiniLM-L12-v2 | 384 | mean | bert384 |
 | `multilingual-e5-small` | intfloat/multilingual-e5-small | 384 | mean | bert384 |
 | `gte-small` | thenlper/gte-small | 384 | mean | bert384 |
+| `arctic-embed-s` | snowflake-arctic-embed-s | 384 | cls | bert384 |
+| `multi-qa-minilm` | multi-qa-MiniLM-L6-cos-v1 | 384 | mean | bert384 |
+| `paraphrase-minilm-l12` | paraphrase-MiniLM-L12-v2 | 384 | mean | bert384 |
 | `qwen3-0.6b` | Qwen3-Embedding-0.6B | 1024 | last_token | qwen |
 
-**The six bert384 models share ONE set of compiled GEMM kernels** (identical
+**The nine bert384 models share ONE set of compiled GEMM kernels** (identical
 shapes: qkv 384→1152, o 384→384, ffn1 384→1536, ffn2 1536→384) and a
 process-wide singleton backend — so minilm + bge + e5 + the three #176 models
-all run on the NPU on **one** context set. Layer count is inferred from each
-model's weights; pooling comes from the `ModelSpec` (or compiled-family
-manifest), not the checkpoint. Arbitrary HuggingFace ids also work on CPU.
++ the three #222 adds all run on the NPU on **one** context set. Layer count is
+inferred from each model's weights; pooling comes from the `ModelSpec` (or
+compiled-family manifest), not the checkpoint. Arbitrary HuggingFace ids also
+work on CPU.
+
+**Registry entries are checked against their own weights (#222).** Since #222,
+`prepare` validates each NPU-registered model's downloaded `config.json`
+against what its adapter can actually run
+(`engine/compile.py#validate_registered_geometry`: architecture, hidden size,
+FFN width, the frozen 12-head pin at hidden 384, compiled seq) — a registry
+entry that claims a shape its config contradicts is a prepare error with a
+remediation command, never a silent embed of garbage. `config_checked` in the
+prepare report says whether the check ran.
+
+**Measured NPU-vs-CPU correctness (fixed probe set, #222).**
+`python -m engine.evalprobe -m <aliases>` embeds ten deterministic probes
+through both backends and compares. Measured on the XDNA 1 device (Ryzen 7
+7840HS, firmware 1.5.5.391, runtime image built from this tree, bf16 GEMM
+family bert-384-1536, M=4096), CPU reference = torch bf16 (the same reference
+`bench --verify` uses; an fp32 reference lands within 2.1e-4 of every number
+below, so the deviation is the NPU bf16 path, not reference noise):
+
+| alias | min cos | mean cos |
+|---|---|---|
+| `minilm` (control) | 0.998195 | 0.999281 |
+| `arctic-embed-s` | 0.999391 | 0.999604 |
+| `multi-qa-minilm` | 0.998338 | 0.999206 |
+| `paraphrase-minilm-l12` | 0.998163 | 0.998740 |
+
+The family floor on this probe set is **0.99816**, which is where the default
+`--min-cos` bar (0.998, floor truncated down) comes from. The incumbent minilm
+sits at 0.9982 on the same probes — the bar is the family's measured floor,
+not an aspiration (the historical “cos 0.9995 vs CPU” was measured on the
+easier `VERIFY_TEXTS`; that set scores 0.9987–0.9995 here, probe-set
+dependence stated, both recorded). New registry models must clear the bar
+through `python -m engine.evalprobe` inside the NPU container.
 
 ## Backends (`-b`)
 

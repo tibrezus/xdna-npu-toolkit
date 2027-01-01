@@ -114,6 +114,29 @@ REGISTRY: dict[str, ModelSpec] = {
         dim=384, max_seq=64, pooling="mean", normalize=True,
         npu="bert384", weights_dir=_weights("gte-small"),
     ),
+    # #222: zero-kernel registry adds -- the same 384/1536 shapes, so they join
+    # the compiled family with no new xclbins. Each entry is checked against the
+    # downloaded config.json at prepare time (engine/compile.py#
+    # validate_registered_geometry): the registry is a claim, the config is the
+    # evidence. Pooling follows each model card (arctic: CLS; the MiniLM
+    # sentence-transformers: mean).
+    "arctic-embed-s": ModelSpec(
+        alias="arctic-embed-s", hf_id="Snowflake/snowflake-arctic-embed-s",
+        dim=384, max_seq=64, pooling="cls", normalize=True,
+        npu="bert384", weights_dir=_weights("arctic-embed-s"),
+    ),
+    "multi-qa-minilm": ModelSpec(
+        alias="multi-qa-minilm",
+        hf_id="sentence-transformers/multi-qa-MiniLM-L6-cos-v1",
+        dim=384, max_seq=64, pooling="mean", normalize=True,
+        npu="bert384", weights_dir=_weights("multi-qa-minilm"),
+    ),
+    "paraphrase-minilm-l12": ModelSpec(
+        alias="paraphrase-minilm-l12",
+        hf_id="sentence-transformers/paraphrase-MiniLM-L12-v2",
+        dim=384, max_seq=64, pooling="mean", normalize=True,
+        npu="bert384", weights_dir=_weights("paraphrase-minilm-l12"),
+    ),
 }
 
 

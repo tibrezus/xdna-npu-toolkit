@@ -378,7 +378,15 @@ def _download_kernels(spec: ModelSpec, store) -> tuple[str, list[str], list[str]
 def prepare_model(alias: str, *, store=None, compile_if_missing: bool = False,
                   target: str = HOST_KERNEL_TARGET, xdna_gen: str | None = None,
                   compile_fn=None) -> dict:
-    """Ensure a model's weights and compiled kernels exist, verifying hashes."""
+    """Ensure a model's weights and compiled kernels exist, verifying hashes.
+
+    Weights are additionally checked against the registry claim (#222): when
+    the weights dir carries a `config.json`, `validate_registered_geometry`
+    must accept it -- a registry entry whose config says another geometry
+    (hidden size, head count, FFN width) is an error result, not a silent
+    embed of garbage. `config_checked` reports whether that check RAN, so a
+    skip (found-weights layouts without a config) is visible, never implicit.
+    """
     spec = resolve(alias)
     if spec.npu is None:
         return {
@@ -387,6 +395,7 @@ def prepare_model(alias: str, *, store=None, compile_if_missing: bool = False,
             "weights": {"status": "not-managed", "path": None},
             "kernels": {"status": "not-required", "path": None},
             "downloaded": [], "already_present": [],
+            "config_checked": False,
             "next_command": f"xdna-embed embed -m {spec.alias} -b cpu \"hello\"",
         }
     store = store or HuggingFaceStore()
@@ -405,8 +414,36 @@ def prepare_model(alias: str, *, store=None, compile_if_missing: bool = False,
         weights_status = "downloaded" if d else "ready"
     else:
         weights_status = "ready"
-
     kernel_root = _kernel_root(spec)
+
+    def _config_error(msg: str) -> dict:
+        return {
+            "schema": SCHEMA_PREPARE, "alias": spec.alias, "hf_id": spec.hf_id,
+            "ok": False, "status": "error", "changed": changed,
+            "weights": {"status": weights_status, "path": str(weights_path)},
+            "kernels": {"status": "not-checked", "path": str(kernel_root)},
+            "downloaded": downloaded, "already_present": present,
+            "config_checked": False, "error": msg,
+            "next_command": (
+                f"rm -rf '{weights_path}' && xdna-embed prepare -m {spec.alias}"),
+        }
+
+    config_checked = False
+    cfg_file = Path(weights_path) / "config.json"
+    if cfg_file.is_file():
+        from .compile import validate_registered_geometry
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return _config_error(
+                f"{cfg_file}: not valid JSON ({exc}) -- cannot validate the "
+                f"registry claim against the downloaded config")
+        try:
+            validate_registered_geometry(spec, cfg)
+        except ValueError as exc:
+            return _config_error(str(exc))
+        config_checked = True
+
     kernel_status = "ready"
     if spec.npu in KERNEL_ARTIFACTS:
         root, missing = _kernels_present(spec)
@@ -468,6 +505,7 @@ def prepare_model(alias: str, *, store=None, compile_if_missing: bool = False,
         "weights": {"status": weights_status, "path": str(weights_path)},
         "kernels": {"status": kernel_status, "path": str(kernel_root)},
         "downloaded": downloaded, "already_present": present,
+        "config_checked": config_checked,
         "target": target, "target_compatible": problem is None,
         "next_command": f"xdna-embed embed -m {spec.alias} -b npu \"hello\"",
     }

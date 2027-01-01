@@ -195,6 +195,64 @@ def _check_tiles(geom: BertGeometry) -> None:
                 f"columns x tile n={TILE_N} ({TILE_N * N_AIE_COLS})")
 
 
+# Hand-written adapter name -> the published family id it serves
+# (`BertGeometry.family`). One home for the mapping the registry's `npu`
+# field implies (#222): a registered model is validated against the FAMILY
+# its adapter runs, not just against "some BERT". `qwen` is a decoder
+# (RMSNorm/GQA/SwiGLU) -- it has no BERT geometry, records None here to stay
+# explicit, and is checked at weight-load time by the frozen `qwen_backend`.
+ADAPTER_FAMILIES: dict[str, str | None] = {
+    "bert384": "bert-384-1536",
+    "qwen": None,
+}
+
+# The frozen `serve/forward_bf16.py#build_bf16_model` pins n_heads=12 at
+# hidden 384 (its published record): a registered bert384 model whose config
+# says otherwise would load fine and compute garbage, so the pin is enforced
+# by data here, not by an assert far from the cause.
+ADAPTER_HEAD_PINS: dict[str, int] = {"bert384": 12}
+
+
+def validate_registered_geometry(spec, config: Mapping):
+    """A registered NPU model vs its own HF `config.json` (#222).
+
+    The registry entry is a claim; the downloaded config is the evidence.
+    Raises `ValueError` naming the violated fact when the model cannot run on
+    the adapter its registry entry names. Adapter-to-family resolution:
+    hand-written adapters via `ADAPTER_FAMILIES`, any other adapter name IS a
+    compiled family id (engine/backends.py#_family_for resolves it from the
+    gemms-root manifest). BERT-layout families go through
+    `geometry_from_config` (architecture, shape divisibility, compiled seq);
+    the qwen decoder family validates at weight-load time, so this returns
+    None for it. Pooling is a sentence-transformers choice no encoder config
+    records -- its NAME is validated, its value is accepted as claimed.
+    """
+    family = ADAPTER_FAMILIES.get(spec.npu, spec.npu)
+    if family is None:  # decoder family: weight-load-time checks own it
+        return None
+    geom = geometry_from_config(config, pooling=spec.pooling)
+    if geom.family != family:
+        raise ValueError(
+            f"{spec.hf_id}: config compiles to family '{geom.family}' "
+            f"(hidden {geom.hidden}, FFN {geom.intermediate}) but the NPU "
+            f"adapter '{spec.npu}' serves family '{family}'")
+    if spec.dim != geom.hidden:
+        raise ValueError(
+            f"{spec.hf_id}: registry dim={spec.dim} != config "
+            f"hidden_size={geom.hidden}")
+    pin = ADAPTER_HEAD_PINS.get(spec.npu)
+    if pin is not None and geom.n_heads != pin:
+        raise ValueError(
+            f"{spec.hf_id}: config num_attention_heads={geom.n_heads}, but "
+            f"the '{spec.npu}' forward runs {pin} heads at hidden "
+            f"{geom.hidden} (frozen serve/forward_bf16.py)")
+    if spec.max_seq > geom.max_seq:
+        raise ValueError(
+            f"{spec.hf_id}: registry max_seq={spec.max_seq} exceeds the "
+            f"compiled geometry seq={geom.max_seq}")
+    return geom
+
+
 def read_config(model: str) -> dict:
     """The model's HF `config.json` as a dict: local directory or the HF hub."""
     path = Path(model)
