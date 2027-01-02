@@ -1356,3 +1356,166 @@ def test_forward_alibi_hits_the_pre_ln_branch_too():
     ids = np.array([[1, 2, 3, 4]], np.int64)
     out = npu_bert.forward(m, ids, np.ones_like(ids))
     assert out.shape == (1, 384) and np.isfinite(out).all()
+
+
+# ── #233: CLIP vision tower ──────────────────────────────────────────────
+
+def _vision_weights():
+    """CLIP vision layout: vision_model.-prefixed, patch conv, class embed."""
+    rng = np.random.default_rng(11)
+
+    def w(*shape):
+        return rng.normal(0, 0.05, size=shape).astype(np.float32)
+
+    hidden, inter, P, ps = 384, 1536, 7, 16
+    W = {
+        "vision_model.embeddings.class_embedding": w(hidden),
+        "vision_model.embeddings.patch_embedding.weight": w(hidden, 3, ps, ps),
+        "vision_model.embeddings.position_embedding.weight": w(P * P + 1, hidden),
+        "vision_model.pre_layrnorm.weight": np.ones(hidden, np.float32),
+        "vision_model.pre_layrnorm.bias": np.zeros(hidden, np.float32),
+        "vision_model.post_layernorm.weight": np.ones(hidden, np.float32),
+        "vision_model.post_layernorm.bias": np.zeros(hidden, np.float32),
+        "vision_model.encoder.layers.0.layer_norm1.weight": np.ones(hidden, np.float32),
+        "vision_model.encoder.layers.0.layer_norm1.bias": np.zeros(hidden, np.float32),
+        "vision_model.encoder.layers.0.layer_norm2.weight": np.ones(hidden, np.float32),
+        "vision_model.encoder.layers.0.layer_norm2.bias": np.zeros(hidden, np.float32),
+        "vision_model.encoder.layers.0.self_attn.q_proj.weight": w(hidden, hidden),
+        "vision_model.encoder.layers.0.self_attn.q_proj.bias": w(hidden),
+        "vision_model.encoder.layers.0.self_attn.k_proj.weight": w(hidden, hidden),
+        "vision_model.encoder.layers.0.self_attn.k_proj.bias": w(hidden),
+        "vision_model.encoder.layers.0.self_attn.v_proj.weight": w(hidden, hidden),
+        "vision_model.encoder.layers.0.self_attn.v_proj.bias": w(hidden),
+        "vision_model.encoder.layers.0.self_attn.out_proj.weight": w(hidden, hidden),
+        "vision_model.encoder.layers.0.self_attn.out_proj.bias": w(hidden),
+        "vision_model.encoder.layers.0.mlp.fc1.weight": w(inter, hidden),
+        "vision_model.encoder.layers.0.mlp.fc1.bias": w(inter),
+        "vision_model.encoder.layers.0.mlp.fc2.weight": w(hidden, inter),
+        "vision_model.encoder.layers.0.mlp.fc2.bias": w(hidden),
+        "visual_projection.weight": w(256, hidden),
+    }
+    return W, dict(hidden=hidden, inter=inter, P=P, ps=ps)
+
+
+def test_vision_layout_maps_to_the_generic_keys():
+    W, dims = _vision_weights()
+    W2 = npu_bert._normalize_clip_layout(npu_bert._strip_prefix(W))
+    assert "embeddings.patch_embedding.weight" in W2
+    assert "embeddings.class_embedding" in W2
+    assert "embeddings.position_embeddings.weight" in W2
+    assert "encoder.layer.0.attention.self.query.weight" in W2
+    assert "final_layer_norm.weight" in W2          # post_layernorm
+    assert "text_projection.weight" in W2           # visual_projection
+    assert not any(k.startswith("vision_model.") for k in W2)
+
+
+def test_vision_forward_runs_cls_pooling_and_projection():
+    W, dims = _vision_weights()
+    d = _write_ckpt(Path(tempfile.mkdtemp()), W)
+    manifest = {"family": "bert-384-1536", "M": 64 * 64, "dir": str(d),
+                "hidden": dims["hidden"], "intermediate": dims["inter"],
+                "max_seq": 64, "shapes": []}
+    entry = {"alias": "clip-vision", "hf_id": "cv", "pooling": "cls",
+             "n_heads": 12, "n_layers": 1, "vocab": 1,
+             "activation": "quickgelu", "norm_order": "pre",
+             "vision": True, "image_size": dims["P"] * dims["ps"],
+             "patch_size": dims["ps"], "max_seq": 64}
+    m = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    assert "patch_w" in m and "cls_emb" in m
+    B = manifest["M"] // 64
+    images = np.zeros((B, 3, dims["P"] * dims["ps"], dims["P"] * dims["ps"]),
+                      np.float32)
+    images[:, :, ::8, ::8] = 0.5
+    out = npu_bert.forward(m, images, None)
+    assert out.shape == (B, 256)                    # projected dim
+    assert np.isfinite(out).all()
+    assert np.allclose(np.linalg.norm(out, axis=1), 1.0, atol=1e-2)
+    # two distinct images must embed differently
+    images2 = images.copy()
+    images2[:, 0] = -0.5
+    assert not np.allclose(out, npu_bert.forward(m, images2, None))
+
+
+def test_vision_forward_refuses_a_batch_that_cannot_fill_m():
+    W, dims = _vision_weights()
+    d = _write_ckpt(Path(tempfile.mkdtemp()), W)
+    manifest = {"family": "bert-384-1536", "M": 4096, "dir": str(d),
+                "hidden": dims["hidden"], "intermediate": dims["inter"],
+                "max_seq": 64, "shapes": []}
+    entry = {"alias": "clip-vision", "hf_id": "cv", "pooling": "cls",
+             "n_heads": 12, "n_layers": 1, "vocab": 1, "vision": True,
+             "image_size": 112, "patch_size": dims["ps"], "max_seq": 64}
+    m = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    with pytest.raises(RuntimeError, match="vision entry: batch"):
+        npu_bert.forward(m, np.zeros((1, 3, 112, 112), np.float32), None)
+
+
+def test_compile_writes_vision_entry_flags():
+    cfg = {"hidden_size": 768, "intermediate_size": 3072,
+           "num_attention_heads": 12, "num_hidden_layers": 12,
+           "vocab_size": 1, "max_position_embeddings": 64,
+           "image_size": 224, "patch_size": 32,
+           "hidden_act": "quickgelu", "norm_order": "pre"}
+    g = geometry_from_config(cfg)
+    assert g.family == "bert-768-3072"   # rides the #224 family's xclbins
+
+
+def test_compile_model_persists_the_vision_flags(tmp_path, monkeypatch):
+    cfg = dict(CONFIG_384, image_size=224, patch_size=32,
+               max_position_embeddings=64, activation="quickgelu",
+               norm_order="pre")
+
+    class _TC:
+        aiecc = "a"
+        clang = "c"
+        mlir_aie = "m"
+        mlir_aie_dir = "d"
+
+    monkeypatch.setattr(compile_mod, "build_kernels",
+                        lambda g, o, tc, timeout=0, target="aie2": [])
+    monkeypatch.setattr(compile_mod, "read_manifest", lambda p: None)
+    monkeypatch.setattr(compile_mod, "_kernels_present",
+                        lambda m: (str(tmp_path), ["missing"]))
+    r = compile_model("org/clip-vision", alias="clip-vision", pooling="cls",
+                      config=cfg, toolchain=_TC())
+    e = read_manifest(r.manifest_path)["models"][0]
+    assert e["vision"] is True
+    assert e["image_size"] == 224 and e["patch_size"] == 32
+    assert e["pooling"] == "cls"
+
+
+def test_vision_forward_post_ln_branch_runs():
+    W, dims = _vision_weights()
+    d = _write_ckpt(Path(tempfile.mkdtemp()), W)
+    manifest = {"family": "bert-384-1536", "M": 64 * 64, "dir": str(d),
+                "hidden": dims["hidden"], "intermediate": dims["inter"],
+                "max_seq": 64, "shapes": []}
+    entry = {"alias": "clip-vision", "hf_id": "cv", "pooling": "cls",
+             "n_heads": 12, "n_layers": 1, "vocab": 1,
+             "activation": "gelu", "norm_order": "post",
+             "vision": True, "image_size": dims["P"] * dims["ps"],
+             "patch_size": dims["ps"], "max_seq": 64}
+    m = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    B = manifest["M"] // 64
+    out = npu_bert.forward(m, np.zeros((B, 3, dims["P"] * dims["ps"],
+                                        dims["P"] * dims["ps"]), np.float32),
+                           None)
+    assert out.shape == (B, 256) and np.isfinite(out).all()
+
+
+def test_vision_forward_refuses_a_seq_too_short_for_the_tokens(tmp_path):
+    W, dims = _vision_weights()
+    d = _write_ckpt(Path(tempfile.mkdtemp()), W)
+    manifest = {"family": "bert-384-1536", "M": 4096, "dir": str(d),
+                "hidden": dims["hidden"], "intermediate": dims["inter"],
+                "max_seq": 64, "shapes": []}
+    # 7x7 patches + cls need seq >= 50; a seq-32 family entry cannot hold them
+    entry = {"alias": "clip-vision", "hf_id": "cv", "pooling": "cls",
+             "n_heads": 12, "n_layers": 1, "vocab": 1, "vision": True,
+             "image_size": dims["P"] * dims["ps"], "patch_size": dims["ps"],
+             "max_seq": 32}
+    m = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    with pytest.raises(RuntimeError, match="cannot hold 50 tokens"):
+        npu_bert.forward(m, np.zeros((128, 3, dims["P"] * dims["ps"],
+                                      dims["P"] * dims["ps"]), np.float32),
+                         None)

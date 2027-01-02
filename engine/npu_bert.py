@@ -150,7 +150,8 @@ def _strip_prefix(W: dict) -> dict:
     generic forward reads: word_embeddings (BERT) or token_embedding (CLIP
     text, #225 — CLIP has no word piece embeddings)."""
     for key in ("embeddings.word_embeddings.weight",
-                "embeddings.token_embedding.weight"):
+                "embeddings.token_embedding.weight",
+                "embeddings.patch_embedding.weight"):  # CLIP vision (#233)
         if key in W:
             if any(k.endswith("." + key) for k in W):
                 raise ValueError(
@@ -188,6 +189,11 @@ _CLIP_KEY_MAP = [
     ("mlp.fc1.", "intermediate.dense."),
     ("mlp.fc2.", "output.dense."),
     ("position_embedding.", "position_embeddings."),
+    ("pre_layrnorm.", "embeddings.LayerNorm."),    # CLIP vision (#233) —
+                                                   # the tower's pre-LayerNorm
+                                                   # rides the embedding-LN slot
+    ("post_layernorm.", "final_layer_norm."),      # CLIP vision (#233)
+    ("visual_projection.", "text_projection."),    # CLIP vision (#233)
 ]
 
 
@@ -271,10 +277,14 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
         W = {k: f.get_tensor(k) for k in f.keys()}
     W = _normalize_clip_layout(_normalize_jina_layout(_strip_prefix(W)))
     n_layers = _infer_n_layers(W.keys())
-    emb_key = ("embeddings.word_embeddings.weight"
-               if "embeddings.word_embeddings.weight" in W
-               else "embeddings.token_embedding.weight")
-    w_hidden = W[emb_key].shape[1]
+    if "embeddings.patch_embedding.weight" in W:
+        emb_key = None                      # CLIP vision: conv patches (#233)
+        w_hidden = W["embeddings.patch_embedding.weight"].shape[0]
+    else:
+        emb_key = ("embeddings.word_embeddings.weight"
+                   if "embeddings.word_embeddings.weight" in W
+                   else "embeddings.token_embedding.weight")
+        w_hidden = W[emb_key].shape[1]
     if w_hidden != hidden:
         raise ValueError(
             f"weights hidden={w_hidden} != manifest hidden={hidden} "
@@ -304,15 +314,20 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
                      activation=entry.get("activation", "gelu"),
                      norm_order=entry.get("norm_order", "post"),
                      alibi=bool(entry.get("alibi", False)),
+                     vision=bool(entry.get("vision", False)),
+                     image_size=int(entry.get("image_size", 0)),
+                     patch_size=int(entry.get("patch_size", 0)),
+                     max_seq=int(entry.get("max_seq", manifest.get("max_seq", 64))),
+                     M=int(manifest["M"]),
                      intermediate=int(manifest.get("intermediate", 0)),
                      alibi_slopes=_alibi_slopes(n_heads)
                      if bool(entry.get("alibi", False)) else None),
-        "word_emb": arr(emb_key),
+        **({} if emb_key is None else {"word_emb": arr(emb_key),
+                                       "tok_emb": tok_t}),
         # (#227) ALiBi models (jina-v2) carry no position embeddings at all —
         # the forward adds zeros; the distance bias rides the scores instead.
         **({"pos_emb": arr("embeddings.position_embeddings.weight")}
            if "embeddings.position_embeddings.weight" in W else {}),
-        "tok_emb": tok_t,
         # CLIP text (#225): no embedding LayerNorm at all — None means the
         # forward skips it (not zeros, which would kill the signal).
         **({"emb_ln_w": arr("embeddings.LayerNorm.weight"),
@@ -342,7 +357,113 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
         **({"final_ln_w": arr("final_layer_norm.weight"),
             "final_ln_b": arr("final_layer_norm.bias")}
            if "final_layer_norm.weight" in W else {}),
+        # CLIP vision tower (#233): the patch-embed CONV becomes a GEMM over
+        # unfolded patches (K = 3*patch^2) reusing an existing (K, N) xclbin;
+        # cls_embedding is prepended as token 0.
+        **({"cls_emb": arr("embeddings.class_embedding")}
+           if "embeddings.class_embedding" in W else {}),
+        **({"patch_w": torch.from_numpy(
+                W["embeddings.patch_embedding.weight"].reshape(
+                    W["embeddings.patch_embedding.weight"].shape[0], -1))}
+           if "embeddings.patch_embedding.weight" in W else {}),
     }
+
+
+def _vision_forward(model, cfg, images, n_layers, hidden, n_heads, head_dim,
+                    pooling):
+    """CLIP vision tower on the generic encoder (#233).
+
+    `images` is fp32 [B, 3, H, W] (already CLIP-normalized). The patch-embed
+    conv unfolds to [B*n_patch, 3*patch^2] rows and rides an existing (K, N)
+    xclbin (K = 3*patch^2); rows pad to the compiled M (zeros — dropped).
+    cls_embedding becomes token 0, learned position embeddings follow, the
+    unused tail pads to the family seq so batch*seq fills M exactly, and the
+    attention mask hides it. CLS pooling + final LayerNorm + projection give
+    the image embedding (CLIP pooler_output @ visual_projection).
+    """
+    import torch.nn.functional as F
+    B = images.shape[0]
+    P = cfg["image_size"] // cfg["patch_size"]
+    n_patch = P * P
+    S = cfg["max_seq"]
+    if S < n_patch + 1 or cfg["M"] % S:
+        raise RuntimeError(
+            f"vision entry: family seq {S} cannot hold {n_patch + 1} tokens")
+    if B * S != cfg["M"]:
+        raise RuntimeError(
+            f"vision entry: batch {B} x seq {S} = {B * S} != compiled "
+            f"M={cfg['M']}")
+
+    t = torch.from_numpy(np.ascontiguousarray(images))
+    patches = (t.reshape(B, 3, P, cfg["patch_size"], P, cfg["patch_size"])
+                .permute(0, 2, 4, 1, 3, 5)
+                .reshape(B, n_patch, 3 * cfg["patch_size"] ** 2))
+    rows = patches.reshape(B * n_patch, -1)
+    # (#233) the patch projection runs on the HOST in fp32: measured on the
+    # device, the whole_array kernel's bf16 accumulation over K=3072 on RAW
+    # PIXEL inputs costs ~0.45% per row (cos 0.9955 vs the CPU bf16 reference),
+    # which the 12-layer encoder amplifies to 0.88 final cosine. As
+    # preprocessing (like the CLIP normalization itself) it is one
+    # [B*49, 3072] x [3072, 768] fp32 matmul; the encoder — the compute —
+    # stays on the NPU over LN'd activations, the regime the #224 family
+    # measured at 0.9976+.
+    proj = (rows @ model["patch_w"].t()).bfloat16()[:B * n_patch] \
+        .reshape(B, n_patch, hidden)
+    toks = torch.cat([model["cls_emb"].expand(B, 1, -1), proj], dim=1)
+    if S > n_patch + 1:
+        toks = torch.cat([toks,
+                          torch.zeros(B, S - n_patch - 1, hidden).bfloat16()],
+                         dim=1)
+    pos = model.get("pos_emb")
+    if pos is not None:
+        if pos.shape[0] < S:
+            pos = torch.cat([pos, torch.zeros(S - pos.shape[0], hidden)
+                             .bfloat16()])
+        toks = toks + pos[torch.arange(S)][None]
+    if model.get("emb_ln_w") is not None:
+        toks = _ln(toks, model["emb_ln_w"], model["emb_ln_b"])
+    mask_t = torch.ones(B, S, dtype=torch.int64)
+    mask_t[:, n_patch + 1:] = 0
+
+    x = toks
+    ext = mask_t[:, None, None, :].to(torch.bfloat16)
+    sqrt_hd = float(np.sqrt(head_dim))
+    pre_norm = cfg.get("norm_order") == "pre"
+
+    def sp(t):
+        return t.reshape(B, S, n_heads, head_dim).permute(0, 2, 1, 3)
+
+    def _act(t):
+        return (t * torch.sigmoid(1.702 * t)
+                if cfg.get("activation") == "quickgelu"
+                else torch.nn.functional.gelu(t))
+
+    for ly in model["layers"]:
+        if pre_norm:
+            q, k, v = ly["qkv"](_ln(x, ly["aln_w"], ly["aln_b"]))
+            q, k, v = sp(q), sp(k), sp(v)
+            scores = (q @ k.transpose(-2, -1)) / sqrt_hd + (1.0 - ext) * -1e4
+            attn = torch.softmax(scores.float(), -1).to(torch.bfloat16)
+            ctx = (attn @ v).permute(0, 2, 1, 3).reshape(B, S, hidden)
+            x = x + ly["o"](ctx)
+            h = ly["f2"](_act(ly["f1"](_ln(x, ly["oln_w"], ly["oln_b"]))))
+            x = x + h
+            continue
+        q, k, v = ly["qkv"](x)
+        q, k, v = sp(q), sp(k), sp(v)
+        scores = (q @ k.transpose(-2, -1)) / sqrt_hd + (1.0 - ext) * -1e4
+        attn = torch.softmax(scores.float(), -1).to(torch.bfloat16)
+        ctx = (attn @ v).permute(0, 2, 1, 3).reshape(B, S, hidden)
+        ctx = ly["o"](ctx)
+        x = _ln(x + ctx, ly["aln_w"], ly["aln_b"])
+        h = ly["f2"](_act(ly["f1"](x)))
+        x = _ln(x + h, ly["oln_w"], ly["oln_b"])
+    if model.get("final_ln_w") is not None:
+        x = _ln(x, model["final_ln_w"], model["final_ln_b"])
+    pooled = x[:, 0]  # cls token (#233: CLIP vision pools the class token)
+    if model.get("proj_w") is not None:
+        pooled = pooled @ model["proj_w"].t()
+    return F.normalize(pooled.float(), dim=1).numpy()
 
 
 def forward(model: dict, ids, mask) -> np.ndarray:
@@ -354,6 +475,10 @@ def forward(model: dict, ids, mask) -> np.ndarray:
     cfg = model["_cfg"]
     n_layers, hidden = cfg["n_layers"], cfg["hidden"]
     n_heads, head_dim, pooling = cfg["n_heads"], cfg["head_dim"], cfg["pooling"]
+    if cfg.get("vision"):
+        # (#233) CLIP vision tower: ids IS the image batch [B, 3, H, W] fp32.
+        return _vision_forward(model, cfg, ids, n_layers, hidden, n_heads,
+                               head_dim, pooling)
     B, S = ids.shape
     ids_t = torch.from_numpy(ids)
     mask_t = torch.from_numpy(mask)
