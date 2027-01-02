@@ -39,22 +39,23 @@ def check_npu_geometry(spec: ModelSpec) -> None:
     so it runs in CI with no /dev/accel and no XRT stack -- which is exactly where
     the mismatch would otherwise go unnoticed until a device call asserted inside
     frozen backend code with no pointer back to the cause.
+
+    (#227) The kernels are strict in M only; the (batch, seq) split is a host-side
+    padding decision, so a spec may declare any seq that divides the compiled M
+    (`batch = M // seq`). NPU_MAX_SEQ remains the default geometry every compile
+    gets when no explicit seq is requested.
     """
-    if spec.max_seq != NPU_MAX_SEQ:
+    if spec.max_seq < 1 or NPU_COMPILED_M % spec.max_seq:
         # Plain RuntimeError, deliberately NOT in the taxonomy (#101): a spec
         # that cannot run on the compiled kernels is a design/registry error
         # to fix (asserted device-free in CI), not a machine diagnosis -- a
         # degrade path must never classify it as "environment".
         raise RuntimeError(
-            f"model '{spec.alias}' has max_seq={spec.max_seq} but the published "
-            f"NPU kernels are compiled at M={NPU_COMPILED_M} with seq={NPU_MAX_SEQ} "
-            f"(batch {NPU_BATCH}); a different seq length needs its own compiled "
-            f"design. See iron/designs/ for the geometry, or `xdna-embed compile "
-            f"{spec.alias}` for an ONNX export path.")
-    if NPU_COMPILED_M % spec.max_seq:
-        raise RuntimeError(
-            f"compiled M={NPU_COMPILED_M} is not a multiple of {spec.alias} "
-            f"max_seq={spec.max_seq}; a batch could not be padded to M.")
+            f"model '{spec.alias}' has max_seq={spec.max_seq}, which does not "
+            f"divide the published NPU geometry M={NPU_COMPILED_M}; a forward "
+            f"pads batch x seq to M and M={NPU_COMPILED_M} % {spec.max_seq} != 0. "
+            f"A seq that divides M (e.g. {NPU_MAX_SEQ}, the compile default) is "
+            f"host-side only -- no new kernels are needed.")
 
 
 # ─── kernel target vs NPU generation (#179) ─────────────────────────────────

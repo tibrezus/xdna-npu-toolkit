@@ -93,6 +93,30 @@ floor is 0.9976, so run `python -m engine.evalprobe -m arctic-embed-m,bge-base
 --min-cos 0.997` for it (the default 0.998 bar is the bert384 family's
 floor; families measure their own).
 
+**jina-embeddings-v2-base via ALiBi + GeGLU (#227).** `jina-v2-base` is a
+compiled member of its own `bert-768-6144` family: the config's
+`feed_forward_type=geglu` doubles the ffn1 output width (gated half + non-gated
+half), and `position_embedding_type=alibi` replaces position embeddings with
+the bidirectional distance bias `-slope_h * |i - j|` on the attention scores
+(the exact jina slope formula, cached per seq). `max_seq` is per-entry
+manifest state — jina compiles with `--max-seq 2048` (batch = 4096 // 2048 =
+2 texts per forward); the kernels stay the strict M=4096 whole_array
+artifacts. The checkpoint normalizer maps jina's `mlp.gated_layers` / `mlp.wo`
+/ `mlp.layernorm` keys onto the BERT layout and synthesizes the zero bias the
+gated head does not ship. Compile: `xdna-embed compile
+jinaai/jina-embeddings-v2-base-en --alias jina-v2-base --max-seq 2048`.
+`engine/npu_geometry.check_npu_geometry` now accepts any seq that divides the
+compiled M (the == 64 equality was the #227 blocker); a non-dividing seq
+still refuses with the same diagnostic style.
+
+Measured on the XDNA 1 device against the OFFICIAL jina modeling code
+(trust_remote_code, fp32, CPU) on a 10-probe set spanning 12-1625 tokens
+(batch 2 at the compiled seq 2048): **min 0.995712 / mean 0.997025** — the
+cosine degrades gently with length (0.9979 short, 0.9957 at 1625 tokens) as
+the ALiBi distance bias amplifies bf16 score rounding at long range. This
+family's floor is **0.995** (`--min-cos 0.995`; the default 0.998 bar is the
+bert384 family's).
+
 **granite-embedding-125m is CPU-only by measured design (#224).** It is a
 roberta: position embeddings are offset by `padding_idx=2` and the tokenizer
 is BPE — neither is modeled by the generic BERT forward, so registering it

@@ -346,3 +346,10 @@ def test_handle_rerank_503_500_and_vector_count_mismatch():
     status, payload = handle_rerank(
         {"query": "q", "documents": ["a", "b"]}, pool, LIM)
     assert status == 500 and "expected 3 vectors" in payload["error"]["message"]
+
+
+def test_handle_embeddings_rejects_a_non_string_non_list_input():
+    pool = FakePool()
+    status, payload = handle_embeddings({"input": 42}, pool, LIM)
+    assert status == 400 and "string or array" in payload["error"]["message"]
+    assert pool.gets == []

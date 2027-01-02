@@ -584,7 +584,7 @@ def test_compile_prints_the_family_shapes_and_next_step(capsys, monkeypatch):
     rc, out, _ = run_main(capsys, ["compile", "org/model-a", "--alias", "alias-a",
                                    "--pooling", "cls"])
     assert rc == 0
-    assert seen == [("org/model-a", {"alias": "alias-a", "pooling": "cls",
+    assert seen == [("org/model-a", {"alias": "alias-a", "pooling": "cls", "max_seq": None,
                                      "target": "aie2"})]
     assert "bert-384-1536" in out and "built kernels" in out
     assert "target aie2" in out
