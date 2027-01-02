@@ -88,6 +88,11 @@ for one thing, that is recorded, not smoothed over.
   `serve/bf16_backend.py#ROOTS`), pinned by a test because it describes artifacts,
   not preference. This duplication class produced the retracted "rebuilt qkv is 3.5×
   slower" claim — see `iron/results/qwen-kernel-rebuild-attempt.md`.
+  The 4B-class GEMM-stack question is closed NO-GO by measurement in
+  `iron/results/qwen3-4b-class-feasibility.md` (#229): the whole_array emitter's
+  column-tile ceiling refuses a 4B FFN width outright, and the shapes that do
+  compile bind at 0.53-1.20 TFLOP/s kernel throughput (208 rows/s full-pass
+  bound), not at the DMA band.
 - **compiled family** — the unit of NPU kernel sharing (#175): a
   `bert-<hidden>-<intermediate>` shape family whose four bf16 GEMM xclbins live
   under the gemms root (`engine/models.py#gemms_root`) together with one
