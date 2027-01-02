@@ -897,7 +897,9 @@ def test_compiled_m_has_one_home():
     1. textual: no consumer file may contain its own `= 64` assignment;
     2. structural: neither adapter carries a BATCH attribute any more -- the
        driver owns the loop, so a re-added attribute means a second loop;
-    3. identity: the driver's default batch IS the single source.
+    3. identity: the driver's batch DERIVES from the single source at call
+       time (`NPU_COMPILED_M // spec.max_seq`, #227) -- the signature default
+       is None, and None must mean the source-driven split, not a literal.
 
     `is` alone would NOT catch a restated literal: CPython caches small ints,
     so `x = 64` passes `x is b` against a computed 64. That is why guard 1 is
@@ -926,7 +928,7 @@ def test_compiled_m_has_one_home():
         assert not hasattr(fam, "BATCH"), f"{fam.__name__} re-gains a batch constant"
 
     drv = inspect.signature(backends.embed_in_batches).parameters["batch"].default
-    assert drv is b, "driver must default to the single source"
+    assert drv is None, "driver default must be None = derive from the source"
     assert server.DEFAULT_MAX_BATCH is b, "server default must read the source"
 
 def test_npu_geometry_matches_measured_kernel_provenance():
@@ -954,19 +956,24 @@ def test_every_registered_npu_model_passes_geometry():
 
 
 def test_geometry_check_rejects_wrong_seq():
-    s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=128,
+    # (#227) seq must DIVIDE the compiled M; 100 does not, 128 and 2048 do
+    s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=100,
                   pooling="mean", normalize=True, npu="bert384")
-    with pytest.raises(RuntimeError, match="max_seq=128"):
+    with pytest.raises(RuntimeError, match="max_seq=100"):
         npu_geometry.check_npu_geometry(s)
+    for seq in (128, 2048):
+        npu_geometry.check_npu_geometry(
+            ModelSpec(alias="split", hf_id="x", dim=384, max_seq=seq,
+                      pooling="mean", normalize=True, npu="bert384"))
 
 
 def test_npu_backend_checks_geometry_before_touching_a_kernel(monkeypatch):
     """Ordering matters: the cheap device-free check must fire before any NPU
     work, so a bad spec fails with the cause instead of a device error."""
     monkeypatch.setattr(backends, "npu_available", lambda: True)
-    s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=32,
+    s = ModelSpec(alias="weird", hf_id="x", dim=384, max_seq=100,
                   pooling="mean", normalize=True, npu="bert384")
-    with pytest.raises(RuntimeError, match="compiled at M=4096"):
+    with pytest.raises(RuntimeError, match="does not.*divide"):
         backends.NpuBackend(s)
 
 

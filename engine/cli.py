@@ -281,7 +281,7 @@ def cmd_compile(args):
         target = kernel_target_for_generation(machine_generation()) or HOST_KERNEL_TARGET
     try:
         res = compile_model(args.model, alias=args.alias, pooling=args.pooling,
-                            target=target)
+                            max_seq=args.max_seq, target=target)
     except (XdnaToolkitError, ValueError) as e:
         # Taxonomy errors (machine/toolchain) and invalid input (unsupported
         # config, taken alias) are one-line diagnoses at the CLI boundary.
@@ -542,6 +542,10 @@ def build_parser():
                                     "(default: the model id as given)")
     pc.add_argument("--pooling", choices=["mean", "cls", "last_token"],
                     help="pooling for the compiled model (default: mean)")
+    pc.add_argument("--max-seq", type=int, default=None,
+                    help="host-side seq split to pad to; must divide the "
+                         "compiled M=4096 (default 64 -> batch 64; e.g. 2048 "
+                         "-> batch 2 for long-context models like jina-v2, #227)")
     pc.add_argument("--target", choices=[*KERNEL_TARGETS, "auto"], default="auto",
                     help="kernel target: aie2 (XDNA 1/Phoenix, default on XDNA 1), "
                          "aie2p (XDNA 2/Strix), or auto = this device's generation "

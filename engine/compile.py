@@ -58,7 +58,7 @@ BERT_MODEL_TYPES = ("bert", "electra", "roberta", "xlm-roberta", "camembert",
 
 # Per-model head/activation/attention extras a config may carry into the
 # family manifest's model entries (#225). Validated, not trusted.
-ACTIVATIONS = ("gelu", "quickgelu")  # quickgelu = x*sigmoid(1.702x), CLIP's op
+ACTIVATIONS = ("gelu", "quickgelu", "geglu")  # quickgelu = x*sigmoid(1.702x), CLIP's op; geglu = gelu(gated)*non_gated (jina-v2, #227)
 
 # The whole_array bf16 GEMM geometry the compiler emits -- the published
 # minilm/qwen recipe (tile dims 64x64x32 over 4 AIE columns, M=4096 rows =
@@ -88,11 +88,18 @@ class BertGeometry:
     vocab: int
     max_seq: int
     pooling: str
+    geglu: bool = False   # feed_forward_type=geglu (#227): ffn1 emits 2*inter
 
     @property
     def family(self) -> str:
-        """Shape family id; also the ModelSpec.npu adapter name."""
-        return f"bert-{self.hidden}-{self.intermediate}"
+        """Shape family id; also the ModelSpec.npu adapter name.
+
+        The second number is the ffn1 OUTPUT width (2*intermediate for a
+        geglu model, #227) so a gated FFN never shares a family id — or
+        xclbins — with the same-width plain-GELU encoder (#224).
+        """
+        f = self.intermediate * (2 if self.geglu else 1)
+        return f"bert-{self.hidden}-{f}"
 
     @property
     def shapes(self) -> tuple[GemmShape, ...]:
@@ -102,20 +109,23 @@ class BertGeometry:
         attention output (hidden -> hidden), `ffn1`/`ffn2` the feed-forward pair.
         """
         h, f = self.hidden, self.intermediate
+        n = 2 * f if self.geglu else f
         return (
             GemmShape("qkvfused", h, 3 * h),
             GemmShape("o", h, h),
-            GemmShape("ffn1", h, f),
+            GemmShape("ffn1", h, n),
             GemmShape("ffn2", f, h),
         )
 
     def model_entry(self, alias: str, hf_id: str, *, causal: bool = False,
-                    activation: str = "gelu", norm_order: str = "post") -> dict:
+                    activation: str = "gelu", norm_order: str = "post",
+                    alibi: bool = False, max_seq: int | None = None) -> dict:
         """The per-model manifest record (everything family-level state lacks)."""
         return {"alias": alias, "hf_id": hf_id, "pooling": self.pooling,
                 "n_heads": self.n_heads, "n_layers": self.n_layers,
                 "vocab": self.vocab, "causal": causal, "activation": activation,
-                "norm_order": norm_order}
+                "norm_order": norm_order, "alibi": alibi,
+                "max_seq": max_seq if max_seq is not None else self.max_seq}
 
 
 @dataclass(frozen=True)
@@ -136,13 +146,19 @@ class CompileResult:
     reused: bool
 
 
-def geometry_from_config(config: Mapping, *, pooling: str | None = None) -> BertGeometry:
+def geometry_from_config(config: Mapping, *, pooling: str | None = None,
+                         max_seq: int | None = None) -> BertGeometry:
     """Extract the compiled-NPU geometry from a HF `config.json` dict.
 
     Pure data in, data out -- no network, no filesystem, no device. Raises
     `ValueError` naming the violated fact when the model cannot be compiled
     (wrong architecture, a geometry the whole_array tiles cannot cover, a
-    sequence length under the compiled `NPU_MAX_SEQ`).
+    sequence length the compiled M cannot split).
+
+    (#227) `max_seq` is the host-side padding split this compile is for
+    (default NPU_MAX_SEQ); the kernels are strict in M only, so any seq that
+    divides M is valid and needs no new kernels. `feed_forward_type=geglu`
+    doubles the ffn1 output width (gated half + non-gated half, jina-v2).
     """
     if not isinstance(config, Mapping):
         raise ValueError("config must be a mapping (the parsed config.json)")
@@ -170,14 +186,22 @@ def geometry_from_config(config: Mapping, *, pooling: str | None = None) -> Bert
         raise ValueError(
             f"hidden_size={hidden} is not divisible by num_attention_heads={n_heads}")
     max_pos = vals["max_position_embeddings"]
-    if max_pos < NPU_MAX_SEQ:
+    seq = NPU_MAX_SEQ if max_seq is None else int(max_seq)
+    if seq < 1 or NPU_COMPILED_M % seq:
         raise ValueError(
-            f"max_position_embeddings={max_pos} < {NPU_MAX_SEQ}: the compiled NPU "
-            f"geometry is M={NPU_COMPILED_M} rows = batch {NPU_BATCH} x seq {NPU_MAX_SEQ}")
+            f"max_seq={seq} does not divide the compiled M={NPU_COMPILED_M}: "
+            f"a forward pads batch x seq to M, so seq must divide it (default "
+            f"{NPU_MAX_SEQ})")
+    if max_pos < seq:
+        raise ValueError(
+            f"max_position_embeddings={max_pos} < max_seq={seq}: the compiled "
+            f"NPU geometry is M={NPU_COMPILED_M} rows = batch {NPU_COMPILED_M // seq} "
+            f"x seq {seq}")
+    geglu = config.get("feed_forward_type") == "geglu"
     geom = BertGeometry(
         hidden=hidden, intermediate=vals["intermediate_size"], n_heads=n_heads,
         n_layers=vals["num_hidden_layers"], vocab=vals["vocab_size"],
-        max_seq=NPU_MAX_SEQ, pooling=pooling)
+        max_seq=seq, pooling=pooling, geglu=geglu)
     _check_tiles(geom)
     return geom
 
@@ -240,7 +264,8 @@ def validate_registered_geometry(spec, config: Mapping):
     family = ADAPTER_FAMILIES.get(spec.npu, spec.npu)
     if family is None:  # decoder family: weight-load-time checks own it
         return None
-    geom = geometry_from_config(config, pooling=spec.pooling)
+    geom = geometry_from_config(config, pooling=spec.pooling,
+                                max_seq=spec.max_seq)
     if geom.family != family:
         raise ValueError(
             f"{spec.hf_id}: config compiles to family '{geom.family}' "
@@ -256,11 +281,30 @@ def validate_registered_geometry(spec, config: Mapping):
             f"{spec.hf_id}: config num_attention_heads={geom.n_heads}, but "
             f"the '{spec.npu}' forward runs {pin} heads at hidden "
             f"{geom.hidden} (frozen serve/forward_bf16.py)")
-    if spec.max_seq > geom.max_seq:
+    # (#227) seq is validated inside geometry_from_config: it must divide the
+    # compiled M and fit the model's own max_position_embeddings. The alibi
+    # flag must agree between config and the compiled manifest entry, or the
+    # scores bias is wrong.
+    cfg_alibi = config.get("position_embedding_type") == "alibi"
+    if cfg_alibi != _manifest_alibi(family, spec.alias):
         raise ValueError(
-            f"{spec.hf_id}: registry max_seq={spec.max_seq} exceeds the "
-            f"compiled geometry seq={geom.max_seq}")
+            f"{spec.hf_id}: config position_embedding_type="
+            f"{config.get('position_embedding_type')!r} disagrees with the "
+            f"compiled manifest entry for '{spec.alias}' (alibi={not cfg_alibi}); "
+            "the scores bias would be wrong -- recompile with `xdna-embed compile`")
     return geom
+
+
+def _manifest_alibi(family: str, alias: str) -> bool:
+    """The alibi flag a compiled family manifest carries for `alias` (False when
+    the family/entry is absent -- static-registry adapters own their bias)."""
+    mp = manifest_path_for(family)
+    if not mp.exists():
+        return False
+    for m in read_manifest(mp).get("models", []):
+        if m.get("alias") == alias:
+            return bool(m.get("alibi", False))
+    return False
 
 
 def read_config(model: str) -> dict:
@@ -458,13 +502,21 @@ def read_manifest(path: str | Path) -> dict:
             f"manifest {p}: unknown kernel target {target!r} "
             f"(expected one of {KERNEL_TARGETS})")
     data["target"] = target
-    if (data["M"], data["batch"], data["max_seq"]) != (
-            NPU_COMPILED_M, NPU_BATCH, NPU_MAX_SEQ):
+    if data["M"] != NPU_COMPILED_M:
         raise RuntimeError(
-            f"manifest {p} was compiled at M={data['M']} batch={data['batch']} "
-            f"seq={data['max_seq']}, but this engine's compiled geometry is "
-            f"M={NPU_COMPILED_M} batch={NPU_BATCH} seq={NPU_MAX_SEQ} "
-            f"(engine/npu_geometry.py)")
+            f"manifest {p} was compiled at M={data['M']}, but this engine's "
+            f"compiled geometry is M={NPU_COMPILED_M} (engine/npu_geometry.py)")
+    # (#227) the kernels are strict in M only; (batch, seq) is a host-side
+    # split, so any seq that divides M is admissible, and batch must be
+    # exactly M // seq (the embed driver pads batch*seq rows to M)
+    if data["max_seq"] < 1 or data["M"] % data["max_seq"]:
+        raise RuntimeError(
+            f"manifest {p}: max_seq={data['max_seq']} does not divide "
+            f"M={data['M']}")
+    if data["batch"] != data["M"] // data["max_seq"]:
+        raise RuntimeError(
+            f"manifest {p}: batch={data['batch']} != M // max_seq "
+            f"({data['M'] // data['max_seq']})")
     for s in data["shapes"]:
         missing = [k for k in ("name", "K", "N", "xclbin", "insts") if k not in s]
         if missing:
@@ -503,7 +555,8 @@ def compiled_specs() -> dict[str, ModelSpec]:
         for entry in data["models"]:
             out[entry["alias"]] = ModelSpec(
                 alias=entry["alias"], hf_id=entry["hf_id"],
-                dim=int(data["hidden"]), max_seq=int(data["max_seq"]),
+                dim=int(data["hidden"]),
+                max_seq=int(entry.get("max_seq", data["max_seq"])),
                 pooling=entry["pooling"], normalize=True, npu=data["family"])
     return out
 
@@ -517,6 +570,7 @@ def _kernels_present(manifest: Mapping) -> bool:
 def compile_model(model: str, *, alias: str | None = None,
                   pooling: str | None = None,
                   config: Mapping | None = None,
+                  max_seq: int | None = None,
                   toolchain: IronToolchain | None = None,
                   target: str = HOST_KERNEL_TARGET) -> CompileResult:
     """Compile `model` (HF id, local dir, or registry alias) for the NPU.
@@ -525,6 +579,10 @@ def compile_model(model: str, *, alias: str | None = None,
     `$XDNA_GEMM_ROOT/<family>` (default `$XDNA_HOME/iron/gemms/<family>`), reusing
     an existing family's kernels when they are all on disk, and records the
     model in `manifest.json` under `alias` (default: the model id as given).
+
+    (#227) `max_seq` records the host-side (batch, seq) split this model pads
+    to (default NPU_MAX_SEQ); it is per-entry manifest state, the kernels are
+    strict in M only.
     """
     hf_id = REGISTRY[model].hf_id if model in REGISTRY else model
     alias = alias or model
@@ -535,8 +593,9 @@ def compile_model(model: str, *, alias: str | None = None,
             f"family under another name")
     if config is None:
         config = read_config(hf_id)
-    geom = geometry_from_config(config, pooling=pooling)
-    activation = config.get("activation", "gelu")
+    geom = geometry_from_config(config, pooling=pooling, max_seq=max_seq)
+    geglu = config.get("feed_forward_type") == "geglu"
+    activation = "geglu" if geglu else config.get("activation", "gelu")
     if activation not in ACTIVATIONS:
         raise ValueError(
             f"unknown activation '{activation}' (choose from "
@@ -559,12 +618,20 @@ def compile_model(model: str, *, alias: str | None = None,
         models = []
         reused = False
     causal = bool(config.get("causal_attention", False))
+    alibi = config.get("position_embedding_type") == "alibi"
     entry = geom.model_entry(alias, hf_id, causal=causal,
-                             activation=activation, norm_order=norm_order)
+                             activation=activation, norm_order=norm_order,
+                             alibi=alibi, max_seq=geom.max_seq)
+    # entries compiled before per-entry seq existed (#227) carry no max_seq;
+    # backfill them with the family default the manifest declares
+    for m in models:
+        m.setdefault("max_seq", existing["max_seq"] if existing
+                     else geom.max_seq)
     models = [m for m in models if m["alias"] != alias] + [entry]
     manifest = {
         "family": geom.family, "target": target, "M": NPU_COMPILED_M,
-        "batch": NPU_BATCH, "max_seq": geom.max_seq, "hidden": geom.hidden,
+        "batch": NPU_COMPILED_M // geom.max_seq, "max_seq": geom.max_seq,
+        "hidden": geom.hidden,
         "intermediate": geom.intermediate, "shapes": shapes, "models": models,
     }
     write_manifest(manifest, mp)

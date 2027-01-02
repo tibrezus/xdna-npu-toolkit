@@ -191,6 +191,28 @@ _CLIP_KEY_MAP = [
 ]
 
 
+def _normalize_jina_layout(W: dict) -> dict:
+    """Rename jina-v2 geglu FFN keys to the BERT layout (#227). Their GLU
+    module is `mlp` (gated_layers / wo / layernorm) and `gated_layers` has
+    NO bias — a zero bias is synthesized so the generic forward's `_Linear`
+    contract holds. Plain BERT and CLIP checkpoints pass through untouched."""
+    if "encoder.layer.0.mlp.gated_layers.weight" not in W:
+        return W
+    out = {}
+    inter = W["encoder.layer.0.mlp.gated_layers.weight"].shape[0] // 2
+    for k, v in W.items():
+        k = (k.replace(".mlp.gated_layers.weight", ".intermediate.dense.weight")
+              .replace(".mlp.gated_layers.bias", ".intermediate.dense.bias")
+              .replace(".mlp.wo.weight", ".output.dense.weight")
+              .replace(".mlp.wo.bias", ".output.dense.bias")
+              .replace(".mlp.layernorm.weight", ".output.LayerNorm.weight")
+              .replace(".mlp.layernorm.bias", ".output.LayerNorm.bias"))
+        out[k] = v
+        if k.endswith(".intermediate.dense.weight"):
+            out[k[:-6] + "bias"] = np.zeros(2 * inter, v.dtype)
+    return out
+
+
 def _normalize_clip_layout(W: dict) -> dict:
     """Rename CLIP-text layer keys to the BERT layout the generic forward
     reads (#225). Applied when the checkpoint speaks CLIP (`encoder.layers.`
@@ -205,6 +227,37 @@ def _normalize_clip_layout(W: dict) -> dict:
     return out
 
 
+def _alibi_slopes(n_heads: int) -> "torch.Tensor":
+    """ALiBi head slopes, the exact formula jina-v2's modeling ships (#227):
+    powers of two geometric from 2^(-2^-(log2(n)-3)); non-power-of-2 head
+    counts interpolate from the closest power of two."""
+    import math
+
+    def power2(n: int) -> list[float]:
+        start = 2 ** (-(2 ** -(math.log2(n) - 3)))
+        return [start * start ** i for i in range(n)]
+
+    if math.log2(n_heads).is_integer():
+        slopes = power2(n_heads)
+    else:
+        closest = 2 ** math.floor(math.log2(n_heads))
+        slopes = (power2(closest)
+                  + power2(2 * closest)[0::2][: n_heads - closest])
+    return torch.tensor(slopes, dtype=torch.float32).bfloat16()
+
+
+def _alibi_bias(cfg: dict, S: int, cache: dict) -> "torch.Tensor":
+    """[1, n_heads, S, S] bf16 bias: -slope * |i - j| (bidirectional, #227)."""
+    b = cache.get(S)
+    if b is None:
+        pos = torch.arange(S)
+        dist = (pos[None, :] - pos[:, None]).abs().to(torch.bfloat16)
+        # jina's modeling negates the slopes then multiplies the distance
+        b = (-cfg["alibi_slopes"][:, None, None] * dist[None]).unsqueeze(0)
+        cache[S] = b
+    return b
+
+
 def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
     """Load a BERT-layout safetensors checkpoint into the generic model dict."""
     from safetensors import safe_open
@@ -216,7 +269,7 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
             f"manifest n_heads={n_heads} does not divide hidden={hidden}")
     with safe_open(str(Path(weights_dir) / "model.safetensors"), framework="numpy") as f:
         W = {k: f.get_tensor(k) for k in f.keys()}
-    W = _normalize_clip_layout(_strip_prefix(W))
+    W = _normalize_clip_layout(_normalize_jina_layout(_strip_prefix(W)))
     n_layers = _infer_n_layers(W.keys())
     emb_key = ("embeddings.word_embeddings.weight"
                if "embeddings.word_embeddings.weight" in W
@@ -249,9 +302,16 @@ def build_model(weights_dir, manifest: dict, entry: dict, gemms) -> dict:
                      head_dim=hidden // n_heads, pooling=entry["pooling"],
                      causal=bool(entry.get("causal", False)),
                      activation=entry.get("activation", "gelu"),
-                     norm_order=entry.get("norm_order", "post")),
+                     norm_order=entry.get("norm_order", "post"),
+                     alibi=bool(entry.get("alibi", False)),
+                     intermediate=int(manifest.get("intermediate", 0)),
+                     alibi_slopes=_alibi_slopes(n_heads)
+                     if bool(entry.get("alibi", False)) else None),
         "word_emb": arr(emb_key),
-        "pos_emb": arr("embeddings.position_embeddings.weight"),
+        # (#227) ALiBi models (jina-v2) carry no position embeddings at all —
+        # the forward adds zeros; the distance bias rides the scores instead.
+        **({"pos_emb": arr("embeddings.position_embeddings.weight")}
+           if "embeddings.position_embeddings.weight" in W else {}),
         "tok_emb": tok_t,
         # CLIP text (#225): no embedding LayerNorm at all — None means the
         # forward skips it (not zeros, which would kill the signal).
@@ -297,13 +357,25 @@ def forward(model: dict, ids, mask) -> np.ndarray:
     B, S = ids.shape
     ids_t = torch.from_numpy(ids)
     mask_t = torch.from_numpy(mask)
-    x = model["word_emb"][ids_t] + model["pos_emb"][torch.arange(S)[None]] \
+    x = model["word_emb"][ids_t] \
+        + (model["pos_emb"][torch.arange(S)[None]]
+           if model.get("pos_emb") is not None else 0) \
         + model["tok_emb"][torch.zeros_like(ids_t)]
     if model.get("emb_ln_w") is not None:
         x = _ln(x, model["emb_ln_w"], model["emb_ln_b"])
     ext = mask_t[:, None, None, :].to(torch.bfloat16)
     causal = torch.triu(torch.full((S, S), -1e4, dtype=torch.bfloat16),
                         diagonal=1) if cfg.get("causal") else None
+    alibi = (_alibi_bias(cfg, S, model.setdefault("_alibi", {}))
+             if cfg.get("alibi") else None)
+    geglu = cfg.get("activation") == "geglu" and cfg.get("intermediate")
+
+    def _ffn_mid(t):
+        """f1 output -> f2 input: geglu splits gated/non-gated halves (#227)."""
+        if geglu:
+            a, b = t.split(cfg["intermediate"], dim=-1)
+            return torch.nn.functional.gelu(a) * b
+        return _act(t)
     def _act(t):
         return (t * torch.sigmoid(1.702 * t) if cfg.get("activation") == "quickgelu"
                 else torch.nn.functional.gelu(t))
@@ -320,12 +392,14 @@ def forward(model: dict, ids, mask) -> np.ndarray:
             q, k, v = ly["qkv"](_ln(x, ly["aln_w"], ly["aln_b"]))
             q, k, v = sp(q), sp(k), sp(v)
             scores = (q @ k.transpose(-2, -1)) / sqrt_hd + (1.0 - ext) * -1e4
+            if alibi is not None:
+                scores = scores + alibi
             if causal is not None:
                 scores = scores + causal
             attn = torch.softmax(scores.float(), -1).to(torch.bfloat16)
             ctx = (attn @ v).permute(0, 2, 1, 3).reshape(B, S, hidden)
             x = x + ly["o"](ctx)
-            h = ly["f2"](_act(ly["f1"](_ln(x, ly["oln_w"], ly["oln_b"]))))
+            h = ly["f2"](_ffn_mid(ly["f1"](_ln(x, ly["oln_w"], ly["oln_b"]))))
             x = x + h
             continue
         q, k, v = ly["qkv"](x)
@@ -333,13 +407,15 @@ def forward(model: dict, ids, mask) -> np.ndarray:
             return t.reshape(B, S, n_heads, head_dim).permute(0, 2, 1, 3)
         q, k, v = sp(q), sp(k), sp(v)
         scores = (q @ k.transpose(-2, -1)) / sqrt_hd + (1.0 - ext) * -1e4
+        if alibi is not None:
+            scores = scores + alibi
         if causal is not None:
             scores = scores + causal
         attn = torch.softmax(scores.float(), -1).to(torch.bfloat16)
         ctx = (attn @ v).permute(0, 2, 1, 3).reshape(B, S, hidden)
         ctx = ly["o"](ctx)
         x = _ln(x + ctx, ly["aln_w"], ly["aln_b"])
-        h = ly["f2"](_act(ly["f1"](x)))
+        h = ly["f2"](_ffn_mid(ly["f1"](x)))
         x = _ln(x + h, ly["oln_w"], ly["oln_b"])
     if model.get("final_ln_w") is not None:
         x = _ln(x, model["final_ln_w"], model["final_ln_b"])

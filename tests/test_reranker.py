@@ -640,3 +640,17 @@ def test_handle_rerank_npu_scorer_import_error_maps_503(monkeypatch):
     status, payload = embeddings.handle_rerank(body, _FakePool(),
                                                embeddings.Limits())
     assert status == 503
+
+
+def test_handle_rerank_cross_encoder_npu_branch(monkeypatch):
+    """(#227 coverage) the non-cpu backend takes the npu scorer + label."""
+    def factory(spec):
+        def score(query, documents, instruction=reranker.DEFAULT_INSTRUCTION):
+            return np.asarray([0.1, 0.8, 0.4][:len(documents)], dtype=np.float32)
+        return score
+    monkeypatch.setattr(reranker, "npu_scorer", factory)
+    body = {"model": "qwen3-reranker", "query": "q",
+            "documents": ["a", "b", "c"], "backend": "npu"}
+    status, payload = embeddings.handle_rerank(body, _FakePool(), embeddings.Limits())
+    assert status == 200
+    assert payload["xdna_meta"]["scoring"] == "cross-encoder"

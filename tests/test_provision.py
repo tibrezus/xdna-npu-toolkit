@@ -877,3 +877,21 @@ def test_prepare_qwen_decoder_config_parses_but_skips_geometry(cache, monkeypatc
     store = _store_for(spec, kernel_files)
     res = provision.prepare_model("qwen3-0.6b", store=store, xdna_gen="XDNA 1")
     assert res["ok"] and res["config_checked"] is True
+
+
+def test_cmd_prepare_prints_downloaded_and_present(capsys, monkeypatch):
+    """(#227 coverage) the human output renders both download lists."""
+    from engine import cli
+    res = {"status": "ok", "changed": True, "ok": True, "alias": "minilm", "hf_id": "x", "family": "bert-384-1536",
+           "weights": {"status": "present", "path": "/w"},
+           "kernels": {"status": "present", "path": "/k"},
+           "downloaded": ["config.json", "model.safetensors"],
+           "already_present": ["tokenizer.json"],
+           "next_command": "xdna-embed embed -m minilm"}
+    monkeypatch.setattr(provision, "prepare_model", lambda *a, **k: res)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["prepare", "minilm"])
+    out = capsys.readouterr().out
+    assert exc.value.code == 0
+    assert "downloaded : config.json, model.safetensors" in out
+    assert "present    : tokenizer.json" in out

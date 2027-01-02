@@ -30,7 +30,8 @@ from torch.nn import functional as F
 from . import models
 from .models import ModelSpec
 from . import npu_geometry
-from .npu_geometry import NPU_BATCH, check_npu_geometry, HOST_KERNEL_TARGET
+from .npu_geometry import (NPU_BATCH, NPU_COMPILED_M, check_npu_geometry,
+                           HOST_KERNEL_TARGET)
 
 # The frozen `serve/` measurement tree is reachable from engine ONLY through this
 # module: importing it puts serve/ on sys.path (its docstring + ADR-0002 record
@@ -312,8 +313,13 @@ class NpuBackend:
 # ─── NPU adapters (one per compiled model family) ────────────────────────────
 
 def embed_in_batches(tokenizer, forward, spec: ModelSpec,
-                     texts: list[str], batch: int = NPU_BATCH) -> np.ndarray:
+                     texts: list[str], batch: int | None = None) -> np.ndarray:
     """Run a compiled-NPU forward over `texts` in batch-sized chunks.
+
+    (#227) `batch` defaults to the (batch, seq) split THIS spec pads to:
+    `NPU_COMPILED_M // spec.max_seq` — a seq-2048 model runs 2 texts per
+    forward on the same M=4096 xclbins; the compile default seq (64) keeps
+    the historical batch of 64. An explicit `batch` overrides.
 
     The whole loop lives here, once:
 
@@ -337,6 +343,9 @@ def embed_in_batches(tokenizer, forward, spec: ModelSpec,
     tested at all.
     """
     out = np.zeros((len(texts), spec.dim), np.float32)
+    if batch is None:
+        check_npu_geometry(spec)
+        batch = NPU_COMPILED_M // spec.max_seq
     i = 0
     while i < len(texts):
         chunk = list(texts[i:i + batch])

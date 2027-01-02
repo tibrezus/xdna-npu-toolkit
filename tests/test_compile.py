@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,7 @@ from engine.compile import (
     validate_registered_geometry,
     write_manifest,
 )
+from engine.models import ModelSpec
 from xdna_npu.errors import StackNotReadyError
 
 CONFIG_384 = {
@@ -97,8 +99,10 @@ def test_geometry_requires_a_mapping():
 
 
 def test_tile_geometry_constant_is_guarded(monkeypatch):
+    # (#227) the seq-split guard claims the M-not-a-64-multiple error first;
+    # _check_tiles keeps the same fact as defense in depth inside the emitter.
     monkeypatch.setattr(compile_mod, "NPU_COMPILED_M", 4097)
-    with pytest.raises(RuntimeError, match="not a multiple of the 64-row tile"):
+    with pytest.raises(ValueError, match="does not divide the compiled M=4097"):
         geometry_from_config(CONFIG_384)
 
 
@@ -918,8 +922,17 @@ def test_validator_enforces_the_frozen_forward_head_pin():
 
 
 def test_validator_refuses_seq_beyond_the_compiled_geometry():
-    with pytest.raises(ValueError, match=r"max_seq=128 exceeds"):
-        validate_registered_geometry(_spec(max_seq=128), CONFIG_384)
+    # (#227) seq is host-side: it must divide M AND fit the model's own
+    # max_position_embeddings (512 for the CONFIG_384 fixture)
+    validate_registered_geometry(_spec(max_seq=128), CONFIG_384)  # 4096 % 128 == 0
+    validate_registered_geometry(_spec(max_seq=2048), dict(CONFIG_384, max_position_embeddings=8192))
+    # the seq guard claims a non-dividing seq first (4096 % 8192 != 0)
+    with pytest.raises(ValueError, match=r"max_seq=8192 does not divide"):
+        validate_registered_geometry(_spec(max_seq=8192), CONFIG_384)
+    with pytest.raises(ValueError, match=r"max_position_embeddings=512 < max_seq=1024"):
+        validate_registered_geometry(_spec(max_seq=1024), dict(CONFIG_384))
+    with pytest.raises(ValueError, match=r"max_seq=100 does not divide"):
+        validate_registered_geometry(_spec(max_seq=100), CONFIG_384)
 
 
 def test_validator_inherits_the_architecture_and_pooling_gates():
@@ -1139,3 +1152,206 @@ def test_generic_forward_post_ln_causal_flag(tmp_path):
     # _stub_gemms is a torch-bridge; feed torch tensors like the real runtime
     out = npu_bert.forward(m, ids, mask)
     assert out.shape == (1, 384)
+
+
+# ── #227: ALiBi / GeGLU / per-entry seq splits ────────────────────────────
+
+def test_geometry_accepts_long_seq_splits():
+    g = geometry_from_config(dict(CONFIG_384, max_position_embeddings=8192),
+                             max_seq=2048)
+    assert g.max_seq == 2048
+    assert g.family == "bert-384-1536"          # seq is NOT family state
+    with pytest.raises(ValueError, match="max_seq=100 does not divide"):
+        geometry_from_config(CONFIG_384, max_seq=100)
+    with pytest.raises(ValueError,
+                       match="max_position_embeddings=512 < max_seq=2048"):
+        geometry_from_config(CONFIG_384, max_seq=2048)
+
+
+def test_geglu_config_doubles_ffn1_and_names_a_distinct_family():
+    g = geometry_from_config(dict(CONFIG_384, feed_forward_type="geglu"))
+    assert g.geglu is True
+    assert g.family == "bert-384-3072"          # gated FFN never shares xclbins
+    by = {s.name: (s.K, s.N) for s in g.shapes}
+    assert by["ffn1"] == (384, 3072)            # 2 * intermediate
+    assert by["ffn2"] == (1536, 384)            # K stays the intermediate width
+    assert geometry_from_config(CONFIG_384).family == "bert-384-1536"
+
+
+def test_model_entry_carries_seq_and_alibi():
+    g = geometry_from_config(dict(CONFIG_384, max_position_embeddings=8192),
+                             max_seq=2048)
+    e = g.model_entry("a", "h", alibi=True)
+    assert e["max_seq"] == 2048 and e["alibi"] is True
+    assert geometry_from_config(CONFIG_384).model_entry("a", "h")["alibi"] is False
+
+
+def _family_manifest(tmp_path, max_seq, batch, entries):
+    d = tmp_path / "fam"; d.mkdir(parents=True, exist_ok=True)
+    man = {"schema": 1, "family": "f", "M": 4096, "batch": batch,
+           "max_seq": max_seq,
+           "hidden": 384, "intermediate": 1536, "shapes": [{"name": "qkvfused",
+            "K": 384, "N": 1152, "xclbin": "q.xclbin", "insts": "q.bin"}],
+           "models": entries}
+    (d / "manifest.json").write_text(json.dumps(man))
+    return d / "manifest.json"
+
+
+def test_read_manifest_accepts_long_seq_split(tmp_path):
+    p2 = _family_manifest(tmp_path, 2048, 2, [
+        {"alias": "j", "hf_id": "j", "pooling": "mean", "n_heads": 12,
+         "n_layers": 12, "max_seq": 2048, "alibi": True}])
+    man = read_manifest(p2)
+    assert (man["batch"], man["max_seq"]) == (2, 2048)
+    bad = _family_manifest(tmp_path, 2048, 64, [])   # overwrites: wrong batch
+    with pytest.raises(RuntimeError, match="batch=64 != M // max_seq"):
+        read_manifest(bad)
+    bad2 = _family_manifest(tmp_path, 100, 40, [])
+    with pytest.raises(RuntimeError, match="max_seq=100 does not divide"):
+        read_manifest(bad2)
+
+
+def test_compiled_specs_uses_the_entry_seq_over_the_family_default(tmp_path, monkeypatch):
+    p = _family_manifest(tmp_path, 64, 64, [
+        {"alias": "plain", "hf_id": "p", "pooling": "mean", "n_heads": 12,
+         "n_layers": 12},
+        {"alias": "jina", "hf_id": "j", "pooling": "mean", "n_heads": 12,
+         "n_layers": 12, "max_seq": 2048, "alibi": True}])
+    monkeypatch.setattr(compile_mod, "gemms_root", lambda: str(tmp_path))
+    specs = compile_mod.compiled_specs()
+    assert specs["plain"].max_seq == 64
+    assert specs["jina"].max_seq == 2048
+
+
+def test_alibi_slopes_match_the_jina_formula():
+    import math
+    sl = npu_bert._alibi_slopes(12)
+    def power2(n):
+        start = 2 ** (-(2 ** -(math.log2(n) - 3)))
+        return [start * start ** i for i in range(n)]
+    want = power2(8) + power2(16)[0::2][:4]
+    got = sl.float().tolist()
+    assert all(abs(a - b) < 1e-3 for a, b in zip(got, want)), (got, want)
+    assert abs(got[0] - 0.5) < 1e-6 and abs(got[8] - 2 ** -0.5) < 1e-3
+
+
+def test_alibi_bias_is_symmetric_distance_times_slope():
+    cfg = {"alibi_slopes": npu_bert._alibi_slopes(2)}
+    b = npu_bert._alibi_bias(cfg, 4, {})
+    assert b.shape == (1, 2, 4, 4)
+    assert float(b[0, 0, 0, 3]) == -0.1875   # slope 2^-4 (2 heads) * distance 3
+    assert float(b[0, 0, 3, 0]) == -0.1875   # bidirectional: |i - j|
+    assert float(b[0, 0, 2, 2]) == 0.0
+    cache = {}
+    b2 = npu_bert._alibi_bias(cfg, 4, cache)
+    b3 = npu_bert._alibi_bias(cfg, 4, cache)
+    assert b2 is b3                          # cached per S
+
+
+def _jina_weights():
+    """BERT attention + geglu mlp keys, NO position embeddings (#227)."""
+    W = _bert_weights()
+    inter = W.pop("encoder.layer.0.intermediate.dense.weight")      # [1536, 384]
+    W.pop("encoder.layer.0.intermediate.dense.bias")                # gated: none
+    W["encoder.layer.0.mlp.gated_layers.weight"] = \
+        np.concatenate([inter, inter * 0.5], axis=0)                # [3072, 384]
+    for old, new in [("output.dense.weight", "mlp.wo.weight"),
+                     ("output.dense.bias", "mlp.wo.bias"),
+                     ("output.LayerNorm.weight", "mlp.layernorm.weight"),
+                     ("output.LayerNorm.bias", "mlp.layernorm.bias")]:
+        W[f"encoder.layer.0.{new}"] = W.pop(f"encoder.layer.0.{old}")
+    W.pop("embeddings.position_embeddings.weight", None)   # ALiBi: none
+    return W
+
+
+def test_jina_layout_normalizer_maps_mlp_keys_and_synthesizes_bias():
+    W = npu_bert._normalize_jina_layout(_jina_weights())
+    assert "encoder.layer.0.intermediate.dense.weight" in W
+    assert "encoder.layer.0.intermediate.dense.bias" in W    # synthesized
+    assert not W["encoder.layer.0.intermediate.dense.bias"].any()
+    assert "encoder.layer.0.output.dense.weight" in W
+    assert "encoder.layer.0.output.LayerNorm.weight" in W
+    # plain BERT passes through untouched (same keys, no synthesized bias)
+    plain = npu_bert._normalize_jina_layout(_bert_weights())
+    assert set(plain) == set(_bert_weights())
+    assert "encoder.layer.0.mlp.gated_layers.weight" not in plain
+
+
+def test_forward_alibi_geglu_runs_and_normalizes():
+    W = _jina_weights()
+    d = _write_ckpt(Path(tempfile.mkdtemp()), W)
+    manifest = {"family": "bert-384-3072", "M": 4096, "dir": str(d),
+                "hidden": 384, "intermediate": 1536, "shapes": []}
+    entry = {"alias": "j", "hf_id": "j", "pooling": "mean", "n_heads": 12,
+             "n_layers": 1, "vocab": 32, "activation": "geglu", "alibi": True,
+             "norm_order": "post"}
+    m = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    ids = np.array([[1, 2, 3, 4, 5, 6, 7, 0]], np.int64)
+    mask = (ids != 0).astype(np.int64)
+    out = npu_bert.forward(m, ids, mask)
+    assert out.shape == (1, 384)
+    assert np.isfinite(out).all()
+    norms = np.linalg.norm(out, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-2)
+    # a model WITHOUT alibi on the same weights must differ (the bias bites)
+    m2 = npu_bert.build_model(
+        str(d), manifest, {**entry, "alibi": False, "activation": "geglu"},
+        _stub_gemms)
+    assert not np.allclose(out, npu_bert.forward(m2, ids, mask))
+
+
+def test_embed_driver_derives_batch_from_the_spec_seq():
+    seen = []
+
+    def tok(chunk, **kw):
+        return {"input_ids": np.zeros((len(chunk), kw["max_length"]), np.int64),
+                "attention_mask": np.ones((len(chunk), kw["max_length"]), np.int64)}
+
+    def fwd(ids, mask):
+        seen.append(tuple(ids.shape))
+        return np.zeros((ids.shape[0], 384), np.float32)
+
+    spec = ModelSpec(alias="jina", hf_id="j", dim=384, max_seq=2048,
+                     pooling="mean", normalize=True, npu="bert-384-3072")
+    out = backends.embed_in_batches(tok, fwd, spec, ["a", "b", "c"])
+    assert seen == [(2, 2048), (2, 2048)]   # 3 texts -> chunk 2 + chunk 1
+    assert out.shape == (3, 384)
+
+
+def test_tile_guard_still_claims_a_non_tile_m(monkeypatch):
+    # (#227) the seq guard only claims seqs that do not divide M; a DIVIDING
+    # seq on a non-tile M still reaches the emitter's tile guard
+    monkeypatch.setattr(compile_mod, "NPU_COMPILED_M", 4097)
+    with pytest.raises(RuntimeError, match="not a multiple of the 64-row tile"):
+        geometry_from_config(CONFIG_384, max_seq=1)
+
+
+def test_validator_refuses_an_alibi_flag_contradiction(tmp_path, monkeypatch):
+    # config says alibi, the compiled manifest entry says otherwise -> refuse
+    _family_manifest(tmp_path, 64, 64, [
+        {"alias": "plain", "hf_id": "j", "pooling": "mean", "n_heads": 12,
+         "n_layers": 12, "max_seq": 64, "alibi": False}])
+    monkeypatch.setattr(compile_mod, "gemms_root", lambda: str(tmp_path))
+    spec = ModelSpec(alias="plain", hf_id="j", dim=384, max_seq=64,
+                     pooling="mean", normalize=True, npu="bert-384-1536")
+    with pytest.raises(ValueError, match=r"position_embedding_type='alibi' disagrees"):
+        validate_registered_geometry(
+            spec, dict(CONFIG_384, position_embedding_type="alibi"))
+    # and the reverse: config without alibi, entry compiled WITH alibi
+    with pytest.raises(ValueError, match=r"disagrees with the"):
+        validate_registered_geometry(
+            spec, dict(CONFIG_384, position_embedding_type="alibi"))
+
+
+def test_forward_alibi_hits_the_pre_ln_branch_too():
+    W = _jina_weights()
+    d = _write_ckpt(Path(tempfile.mkdtemp()), W)
+    manifest = {"family": "bert-384-3072", "M": 4096, "dir": str(d),
+                "hidden": 384, "intermediate": 1536, "shapes": []}
+    entry = {"alias": "j", "hf_id": "j", "pooling": "mean", "n_heads": 12,
+             "n_layers": 1, "vocab": 32, "activation": "geglu", "alibi": True,
+             "norm_order": "pre"}
+    m = npu_bert.build_model(str(d), manifest, entry, _stub_gemms)
+    ids = np.array([[1, 2, 3, 4]], np.int64)
+    out = npu_bert.forward(m, ids, np.ones_like(ids))
+    assert out.shape == (1, 384) and np.isfinite(out).all()
