@@ -134,6 +134,22 @@ is 0.991 (`--min-cos 0.991`). The vision tower is a separate tracked issue
 (pre-LN ViT with a conv patch-embed that must be unfolded into M=4096 GEMM
 rows on the host).
 
+**CLIP vision tower (#233).** `clip-vision` rides the #224 `bert-768-3072`
+family (no new xclbins): the patch-embed conv unfolds to [B*49, 3072] rows on
+the host and projects in fp32 (measured: the whole_array kernel's bf16
+accumulation over K=3072 on RAW PIXEL inputs costs ~0.45% per row — cos 0.9955
+vs CPU bf16 — which the encoder amplifies; as preprocessing it is one 49x3072
+fp32 matmul), cls_embedding becomes token 0, the 50-token tower pads to the
+family seq 64 with the tail masked, and the 12-layer encoder runs on the NPU.
+Measured vs transformers fp32 (9 synthetic probes, batch 64 at seq 64):
+**min 0.878843 / mean 0.908112** — and the first PER-LAYER trace of this
+kernel generation's error: token cosine vs the bf16 host mirror decays
+0.9978 (L0) -> 0.9885 -> 0.9722 -> 0.9395 -> 0.9053 -> 0.8909 (L5) as each
+layer's GEMM error compounds in the residual stream. The #224 text path hid
+the same noise under mean pooling (averaging 512 tokens); cls pooling exposes
+it. The vision floor is therefore KERNEL-BOUND (the #28 class): `--min-cos
+0.878` documents today's ceiling until the kernel-precision work lands.
+
 **Reranking (#223).** `qwen3-reranker` is a CROSS-ENCODER: the same base
 model and compiled kernels as the embedding model, but it scores each
 (query, document) pair directly — P("yes") at the final position of the

@@ -622,6 +622,11 @@ def compile_model(model: str, *, alias: str | None = None,
     entry = geom.model_entry(alias, hf_id, causal=causal,
                              activation=activation, norm_order=norm_order,
                              alibi=alibi, max_seq=geom.max_seq)
+    if config.get("image_size"):
+        # CLIP vision tower (#233): the entry carries the unfold geometry
+        entry["vision"] = True
+        entry["image_size"] = int(config["image_size"])
+        entry["patch_size"] = int(config["patch_size"])
     # entries compiled before per-entry seq existed (#227) carry no max_seq;
     # backfill them with the family default the manifest declares
     for m in models:
