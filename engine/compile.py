@@ -41,7 +41,7 @@ from xdna_npu.errors import StackNotReadyError
 from xdna_npu.timeouts import COMPILE_TIMEOUT
 
 from .models import REGISTRY, XDNA_HOME, ModelSpec, gemms_root
-from .npu_geometry import (HOST_KERNEL_TARGET, KERNEL_TARGETS, NPU_BATCH,
+from .npu_geometry import (HOST_KERNEL_TARGET, KERNEL_TARGETS,
                            NPU_COMPILED_M, NPU_MAX_SEQ)
 
 MANIFEST_NAME = "manifest.json"

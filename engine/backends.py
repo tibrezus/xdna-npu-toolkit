@@ -30,7 +30,7 @@ from torch.nn import functional as F
 from . import models
 from .models import ModelSpec
 from . import npu_geometry
-from .npu_geometry import (NPU_BATCH, NPU_COMPILED_M, check_npu_geometry,
+from .npu_geometry import (NPU_COMPILED_M, check_npu_geometry,
                            HOST_KERNEL_TARGET)
 
 # The frozen `serve/` measurement tree is reachable from engine ONLY through this

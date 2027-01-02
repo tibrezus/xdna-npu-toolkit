@@ -1187,7 +1187,8 @@ def test_model_entry_carries_seq_and_alibi():
 
 
 def _family_manifest(tmp_path, max_seq, batch, entries):
-    d = tmp_path / "fam"; d.mkdir(parents=True, exist_ok=True)
+    d = tmp_path / "fam"
+    d.mkdir(parents=True, exist_ok=True)
     man = {"schema": 1, "family": "f", "M": 4096, "batch": batch,
            "max_seq": max_seq,
            "hidden": 384, "intermediate": 1536, "shapes": [{"name": "qkvfused",
@@ -1212,7 +1213,7 @@ def test_read_manifest_accepts_long_seq_split(tmp_path):
 
 
 def test_compiled_specs_uses_the_entry_seq_over_the_family_default(tmp_path, monkeypatch):
-    p = _family_manifest(tmp_path, 64, 64, [
+    _family_manifest(tmp_path, 64, 64, [
         {"alias": "plain", "hf_id": "p", "pooling": "mean", "n_heads": 12,
          "n_layers": 12},
         {"alias": "jina", "hf_id": "j", "pooling": "mean", "n_heads": 12,
